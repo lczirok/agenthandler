@@ -4,7 +4,7 @@
 # Build with the oldest supported Python (3.10) so version-gated backports get bundled.
 set -eu
 cd "$(dirname "$0")/.."
-version=${1:-$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')}
+version=${1:-$(sed -n 's/^version = "\(.*\)"$/\1/p' pyproject.toml)}
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 lib="$root/usr/lib/agenthandler"
