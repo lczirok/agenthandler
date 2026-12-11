@@ -49,10 +49,18 @@ class DemoFlow(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(app.role, "review-1")
                 app.query_one("#message", MessageBox).value = "also check tests"
                 await pilot.press("enter")
+                # A message sent mid-turn waits; the working line says so and shows the elapsed time.
+                app.query_one("#message", MessageBox).value = "and the docs"
+                await pilot.press("enter")
+                await pilot.pause(0.3)
+                working = str(app.query_one("#working").render())
+                self.assertIn("1 queued", working)
+                self.assertRegex(working, r"working \d+m \d\ds")
                 await settle(app, pilot, lambda: not workspace.active)
                 reports = [body for author, body in workspace.history(project, "coordinator")
                            if author == "Worker review-1"]
-                self.assertIn("also check tests", reports[-1])
+                self.assertTrue(any("also check tests" in report for report in reports), reports)
+                self.assertIn("and the docs", reports[-1])  # the queued message ran after
 
                 # Replies render as Markdown; new messages are appended, not re-rendered.
                 chat = app.query_one("#chat")

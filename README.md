@@ -128,7 +128,12 @@ its delegation. They can be reused by name. Tab and Shift+Tab select an agent,
 F2 (or `/project`) opens the project picker: switch between open projects, browse
 folders from your home directory (**o** opens the highlighted one, **n** makes a new folder
 in it), or type any path; a missing folder is created after a second Enter. Page Up and Page Down scroll. Enter sends a message; Shift+Enter (or Ctrl+J) starts a new line, and long messages wrap as you type.
-Messages sent to busy workers queue in order. **F8** interrupts the current
+Messages sent to a busy agent queue in order; the working line shows how long the
+turn has run, its latest step and how many messages wait. To keep that wait short,
+the coordinator does only instant work itself and hands longer jobs to workers on a
+model that fits the task (e.g. haiku, sonnet or opus). `skills/background-delegation`
+holds the same rule as a skill for plain Claude Code or Codex sessions: link it into
+`~/.claude/skills` or `~/.codex/skills`. **F8** interrupts the current
 subprocess; queued follow-ups still run. Worker replies appear in the coordinator
 transcript and are included on its next turn. **F10** or **Ctrl+Q** quits.
 

@@ -11,6 +11,7 @@ import signal
 import sqlite3
 import subprocess
 import threading
+import time
 
 from . import providers
 
@@ -45,6 +46,7 @@ class Workspace:
         self.incoming = SimpleQueue()
         self.pending = defaultdict(deque)
         self.active = {}
+        self.started = {}  # when each active turn began, for the elapsed time on screen
         self.live = defaultdict(list)
         self.problems = {}
         self.stop = threading.Event()
@@ -151,6 +153,7 @@ class Workspace:
             self.add(project, role, "Error", str(error))
             return
         self.active[key] = identity
+        self.started[key] = time.monotonic()
         self.live[key].clear()
         self.problems.pop(key, None)
         self.pool.submit(self.run, key, provider, command, stdin)
@@ -166,6 +169,16 @@ class Workspace:
                 "letters, digits, or hyphens, up to 32 characters. Optional model overrides the "
                 "configured default. Reuse an existing worker by sending its name and task only. "
                 "Use a new name to change provider or model. Results appear in your chat."
+            )
+            # The user's next message waits until this turn ends, so the coordinator must end turns fast.
+            sections.append(
+                "Stay responsive: messages the user sends while you work wait until your turn ends. "
+                "Do only instant work yourself (a few seconds, a couple of tool calls). Delegate anything "
+                "longer (edits, tests, builds, research, reviews) to workers instead of your own subagents, "
+                "which would keep this turn busy. Match the model to the task, e.g. for claude: haiku for "
+                "mechanical work, sonnet for normal fixes and features, opus for design or hard bugs. "
+                "Workers do not see this chat, so give each a self-contained task, and never give two "
+                "workers the same files at once. Then reply in one or two lines."
             )
             roster = ", ".join(
                 f"{name} ({provider}, {model or 'CLI default'})"

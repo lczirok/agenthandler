@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import threading
+import time
 
 from markdown_it import MarkdownIt
 from rich.text import Text
@@ -585,7 +586,15 @@ class AgentHandler(App):
         self.query_one("#header", Static).update(Text.assemble(
             (f"{project.name} › ", "dim"), (role, "bold"), f"  {route_label(workspace, project, role)}  ",
             (f"{icon} {status}", style)))
-        self.query_one("#working", Static).display = key in workspace.active
+        working = self.query_one("#working", Static)
+        working.display = key in workspace.active
+        if working.display:
+            minutes, seconds = divmod(int(time.monotonic() - workspace.started[key]), 60)
+            last = next((value for kind, value in reversed(workspace.live[key]) if kind == "activity"), "thinking")
+            queued = len(workspace.pending[key])
+            working.update(Text.assemble(("● working ", "yellow"), (f"{minutes}m {seconds:02d}s", "bold yellow"),
+                                         ("  ·  ", "dim"), (last.split("\n")[0][:120], "cyan"),
+                                         (f"  ·  {queued} queued, sent when this turn ends" if queued else "", "magenta")))
         items = []
         for author, body in rows + live:
             if author == "Coordinator":
