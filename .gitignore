@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+build/
+dist/
+# Machine-specific skill links created by loading skills into this folder as a project
+.claude/
+.agents/
+# Separate repository that lives next to this one
+agentrove/
+# Internal working notes, not part of the release
+PRODUCT_SPEC.md

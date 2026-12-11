@@ -1,0 +1,117 @@
+# AgentHandler
+
+A local Linux TUI for project coordinators and their workers. Each provider runs
+through its own installed CLI (Claude Code, Codex, OpenCode) and your own accounts. No
+containers or always-running app service.
+
+## Install
+
+Requires Python 3.10+ and at least one provider CLI on `PATH`.
+
+```sh
+pipx install /path/to/agenthandler   # or: pip install --user /path/to/agenthandler
+```
+
+## Try it
+
+```sh
+agenthandler --demo
+```
+
+The project starts with the coordinator alone. Send **demo delegate 5** to start
+five worker chats. Tab to a worker and send a follow-up directly. Tab back to see
+its report in the coordinator chat. **F3** opens the provider settings. The demo
+uses simulated subprocesses and keeps its history and settings in memory.
+
+## Set up real agents
+
+```sh
+agenthandler /path/to/project /path/to/another-project
+```
+
+From **F3 Settings**, select a provider, then:
+
+- **L** opens the provider's own sign-in flow and returns to AgentHandler afterward.
+  For DeepSeek, select OpenCode and connect DeepSeek in its sign-in flow.
+- **R** refreshes local CLI authentication status (account, plan, stored keys).
+- **T** sends the selected provider one tiny real prompt with its default model and
+  shows whether it replied. This is the check that access actually works.
+- **M** picks the project's default model: Claude aliases, or every model your
+  OpenCode installation lists (for DeepSeek, e.g. `deepseek/deepseek-flash`).
+  Codex takes a typed model ID. "CLI default" lets the provider choose.
+- **C** makes the selected provider the project coordinator.
+- **P** opens an existing project directory and remembers it for future launches
+  without command-line project arguments.
+
+New workers use the defaults unless the coordinator specifies a model. Each worker
+retains its provider and model. Existing coordinator conversations resume when the
+coordinator returns to the same provider and model. Chat transcripts remain visible
+when switching routes.
+
+## Slash commands
+
+Type `/` in the message box to see every command. The list below the box is
+selectable: **↑/↓** move, **Enter** picks (and runs the command once nothing else is
+needed), **Tab** fills in without running, and a click works too. Typing filters it.
+Commands act on the selected agent and project.
+
+| Command | Does |
+| --- | --- |
+| `/model ID` | Switch the selected agent's model (`default` = CLI default) |
+| `/provider NAME [MODEL]` | Switch the selected agent to claude, codex or opencode |
+| `/default PROVIDER [MODEL]` | Model new workers get for that provider |
+| `/login PROVIDER [TARGET]` | Run the provider's sign-in in this terminal, then a test call. `/login opencode deepseek` goes straight to the DeepSeek key |
+| `/test [PROVIDER]` | Send one tiny real prompt to check access |
+| `/skill add PATH-OR-GIT-URL` | Copy every skill found there into the library and load it here |
+| `/skill new NAME` | Create a skill in the library, open it in `$EDITOR`, load it |
+| `/skill load NAME`, `/skill off NAME` | Load or offload a skill for this project |
+| `/skills`, `/agents`, `/memory` | Open the skills list, AGENTS.md or PROJECT_MEMORY.md |
+| `/remember TEXT` | Append a dated note to PROJECT_MEMORY.md for every agent |
+| `/project [PATH]` | Project picker, or open/create PATH directly |
+| `/settings`, `/interrupt` | Same as F3 and F8 |
+
+A switched agent keeps its local transcript; its next turn starts (or resumes) the
+session for the new provider and model and receives the recent conversation.
+
+## Work with agents
+
+Ask the coordinator to delegate, optionally specifying providers and roles, for
+example "Have Claude review the architecture and have two DeepSeek workers check
+the frontend and tests independently." Workers appear when the coordinator submits
+its delegation. They can be reused by name. Tab and Shift+Tab select an agent,
+F2 (or `/project`) opens the project picker: switch between open projects, browse
+folders from your home directory (**o** opens the highlighted one, **n** makes a new folder
+in it), or type any path; a missing folder is created after a second Enter. Page Up and Page Down scroll. Enter sends a message.
+Messages sent to busy workers queue in order. **F8** interrupts the current
+subprocess; queued follow-ups still run. Worker replies appear in the coordinator
+transcript and are included on its next turn. **F10** or **Ctrl+Q** quits.
+
+Workers share the checkout, so delegate parallel edits to different files. Keep
+common instructions in `AGENTS.md` and shared notes in `PROJECT_MEMORY.md` if you
+want project-wide memory. AgentHandler includes the notes on each turn. The
+provider CLIs resume their own sessions when they return a session ID. Local
+transcripts, session IDs, and settings are stored in SQLite under
+`$XDG_STATE_HOME/agenthandler/` (default `~/.local/state/agenthandler/`).
+Existing per-project `.agenthandler.json` routes serve as fallback defaults for
+the coordinator and earlier worker threads.
+
+## Skills and project knowledge
+
+**F4** (or `/skills`) opens the project screen. The Skills tab lists every skill the
+CLIs load: `~/.claude/skills` including skills synced from claude.ai, enabled Claude
+plugins, `~/.codex/skills` including Codex's built-in ones, `~/.agents/skills`, and the
+AgentHandler library `~/.local/share/agenthandler/skills`. Each row shows its state
+(*loaded* here, *global* for a CLI everywhere, *in repo*, or *off*) and where it comes
+from; the right pane previews the highlighted `SKILL.md`. **/** filters, **Space** loads
+or offloads, **a** browses to a folder and adds every skill in it, **e** edits.
+Loading symlinks the skill into the project's `.claude/skills` (Claude, OpenCode) and
+`.agents/skills` (Codex, OpenCode) and adds those paths to `.git/info/exclude`.
+Offloading only removes those symlinks. The AGENTS.md and PROJECT_MEMORY.md tabs show
+the files; **e** opens one in `$EDITOR`.
+
+Settings shows costs reported by OpenCode. Billing reconciliation, subscription
+quota meters, and inline provider approval prompts are pending.
+
+## License
+
+MIT. See [LICENSE](LICENSE). Provider subscriptions and API usage are billed to your own accounts.

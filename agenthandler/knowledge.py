@@ -1,0 +1,145 @@
+"""Project skills and shared knowledge files."""
+
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+
+# Where skills come from. The CLI-owned ones are already active everywhere for that CLI.
+SOURCES = {
+    "claude": "~/.claude/skills",
+    "codex": "~/.codex/skills",
+    "shared": "~/.agents/skills",
+    "library": "~/.local/share/agenthandler/skills",
+}
+# Measured: Claude reads .claude/skills, Codex reads .agents/skills, OpenCode reads both.
+PROJECT_DIRS = (".claude/skills", ".agents/skills")
+FILES = ("AGENTS.md", "PROJECT_MEMORY.md")
+
+
+def describe(folder):
+    try:
+        with (folder / "SKILL.md").open(errors="replace") as stream:
+            for line in stream.read(4000).splitlines():
+                if line.startswith("description:"):
+                    return line.partition(":")[2].strip().strip("\"'")
+    except OSError:
+        pass
+    return ""
+
+
+def global_manifests():
+    """(label, SKILL.md) for every skill a CLI loads on its own, in every project."""
+    for scope, root in SOURCES.items():
+        for manifest in sorted(Path(root).expanduser().rglob("SKILL.md")):
+            parts = manifest.parts
+            label = (f"{scope} · synced" if "synced" in parts else f"{scope} · built-in" if ".system" in parts
+                     else scope)
+            yield ("library" if scope == "library" else label), manifest
+    # Claude plugins: only installed ones that settings.json enables.
+    claude = Path("~/.claude").expanduser()
+    try:
+        installed = json.loads((claude / "plugins/installed_plugins.json").read_text()).get("plugins", {})
+        enabled = json.loads((claude / "settings.json").read_text()).get("enabledPlugins", {})
+    except (OSError, ValueError, AttributeError):
+        return
+    for plugin, installs in installed.items():
+        if enabled.get(plugin) and installs:
+            for manifest in sorted(Path(installs[0]["installPath"]).glob("skills/*/SKILL.md")):
+                yield f"claude · plugin {plugin.split('@')[0]}", manifest
+
+
+def skills(project):
+    """Every skill this project can see or load, with its state."""
+    found = {}
+    for label, manifest in global_manifests():
+        entry = found.setdefault(manifest.parent.name, {"path": manifest.parent, "global": []})
+        if label != "library" and label not in entry["global"]:
+            entry["global"].append(label)
+    for folder in PROJECT_DIRS:
+        for manifest in sorted((project / folder).glob("*/SKILL.md")):
+            link = manifest.parent
+            entry = found.setdefault(link.name, {"path": link.resolve(), "global": []})
+            entry["loaded" if link.is_symlink() else "repo"] = True
+    for name, entry in found.items():
+        entry["name"] = name
+        entry["description"] = describe(entry["path"])
+        entry["state"] = ("in repo" if entry.get("repo") else "loaded" if entry.get("loaded")
+                          else "global" if entry["global"] else "off")
+        entry["where"] = "; ".join(entry["global"]) or ("project" if entry["state"] != "off" else "library")
+    order = {"in repo": 0, "loaded": 1, "global": 2, "off": 3}
+    return sorted(found.values(), key=lambda entry: (order[entry["state"]], entry["name"]))
+
+
+def load(project, skill):
+    for folder in PROJECT_DIRS:
+        target = project / folder / skill["name"]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if not target.exists() and not target.is_symlink():
+            target.symlink_to(skill["path"])
+        exclude(project, f"/{folder}/{skill['name']}")
+
+
+def offload(project, skill):
+    for folder in PROJECT_DIRS:
+        target = project / folder / skill["name"]
+        if target.is_symlink():  # never delete a real skill folder that belongs to the repo
+            target.unlink()
+
+
+def exclude(project, pattern):
+    """Keep machine-specific symlinks out of commits without touching the repo's .gitignore."""
+    info = project / ".git" / "info"
+    if not info.is_dir():
+        return
+    path = info / "exclude"
+    text = path.read_text() if path.is_file() else ""
+    if pattern not in text.splitlines():
+        path.write_text(text + ("\n" if text and not text.endswith("\n") else "") + pattern + "\n")
+
+
+def editor_command(path):
+    return [*os.environ.get("VISUAL", os.environ.get("EDITOR", "nano")).split(), str(path)]
+
+
+def library():
+    path = Path(SOURCES["library"]).expanduser()
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def add(source):
+    """Copy every skill (folder with SKILL.md) from a folder or git URL into the library; return names."""
+    with tempfile.TemporaryDirectory() as scratch:
+        if re.match(r"(https?|ssh|git)://|git@", source):
+            root = Path(scratch) / re.sub(r"\.git$", "", source.rstrip("/").rsplit("/", 1)[-1])
+            result = subprocess.run(["git", "clone", "--depth", "1", source, str(root)],
+                                    capture_output=True, text=True, timeout=180)
+            if result.returncode:
+                raise ValueError(f"git clone failed: {result.stderr.strip()[-200:]}")
+        else:
+            root = Path(source).expanduser().resolve()
+        manifests = [m for m in root.rglob("SKILL.md") if ".git" not in m.relative_to(root).parts]
+        if not manifests:
+            raise ValueError(f"No SKILL.md found in {source}")
+        names = []
+        for manifest in manifests:
+            target = library() / manifest.parent.name
+            if not target.exists():
+                shutil.copytree(manifest.parent, target, ignore=shutil.ignore_patterns(".git"))
+            names.append(target.name)
+        return names
+
+
+def create(name):
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", name):
+        raise ValueError("Skill names use lowercase letters, digits and hyphens.")
+    folder = library() / name
+    if folder.exists():
+        raise ValueError(f"{name} already exists in the library.")
+    folder.mkdir()
+    (folder / "SKILL.md").write_text(f"---\nname: {name}\ndescription: Use when ...\n---\n\n# {name}\n\nInstructions.\n")
+    return folder / "SKILL.md"

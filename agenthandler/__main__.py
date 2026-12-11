@@ -1,0 +1,744 @@
+"""Run the AgentHandler terminal app."""
+
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import threading
+
+from rich.text import Text
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal, Vertical
+from textual.screen import ModalScreen
+from textual.widgets import (DataTable, DirectoryTree, Footer, Input, Markdown, OptionList, RichLog, Static,
+                             TabbedContent, TabPane, Tree)
+
+from . import commands, knowledge
+from .providers import AUTH_COMMANDS, connection_status, models, test
+from .workspace import DELEGATION, PROVIDERS, Workspace
+
+STATES = {"running": ("●", "yellow"), "done": ("✓", "green"), "failed": ("✗", "red"), "ready": ("○", "dim")}
+AUTHORS = {"You": "bold cyan", "Coordinator": "bold magenta", "Error": "bold red", "Delegated": "bold blue"}
+
+
+def route_label(workspace, project, role):
+    try:
+        provider, model = workspace.route(project, role)
+        return f"{provider} / {model or 'default'}"
+    except (OSError, ValueError, AttributeError):
+        return "config error"
+
+
+def agent_label(workspace, project, role):
+    icon, style = STATES[workspace.status(project, role)]
+    queued = len(workspace.pending[project, role])
+    return Text.assemble((f"{icon} ", style), (role, "bold" if role == "coordinator" else ""),
+                         (f"  {route_label(workspace, project, role)}", "dim"),
+                         (f"  +{queued} queued" if queued else "", "yellow"))
+
+
+def project_label(workspace, project):
+    cost = workspace.cost(project)
+    running = sum((project, role) in workspace.active for role in workspace.agents(project))
+    return Text.assemble((project.name, "bold"), (f"  {running} running" if running else "", "yellow"),
+                         (f"  ${cost:.4f}" if cost is not None else "", "green"))
+
+
+class Settings(ModalScreen):
+    BINDINGS = [("escape,f3", "dismiss", "Close"), ("m", "model", "Model"), ("c", "coordinator", "Coordinator"),
+                ("l", "sign_in", "Sign in"), ("r", "check", "Check"), ("t", "test", "Test call"),
+                ("p", "add_project", "Add project")]
+    CSS = """
+    Settings { align: center middle; }
+    #box { width: 124; height: auto; border: round $accent; padding: 1 2; background: $surface; }
+    #edit, #models { display: none; }
+    #models { max-height: 12; }
+    """
+
+    def __init__(self, project):
+        super().__init__()
+        self.project, self.editing, self.checks, self.tests, self.models = project, None, {}, {}, {}
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="box"):
+            yield Static(f"[b]Settings[/b] · {self.project.name}")
+            yield DataTable(cursor_type="row", id="providers")
+            yield Static(id="summary")
+            yield Input(id="edit")
+            yield OptionList(id="models")
+            yield Footer()
+
+    def on_mount(self):
+        self.query_one(DataTable).add_columns("Provider", "Default model", "Connection", "Test call")
+        self.action_check()
+        if not self.workspace.demo:
+            self.models = {name: self.workspace.pool.submit(models, name) for name in PROVIDERS}
+        self.render_rows()
+        self.set_interval(0.5, self.render_rows)
+
+    @property
+    def workspace(self):
+        return self.app.workspace
+
+    @property
+    def provider(self):
+        return PROVIDERS[self.query_one(DataTable).cursor_row]
+
+    def render_rows(self):
+        table = self.query_one(DataTable)
+        row = table.cursor_row
+        table.clear()
+        for name in PROVIDERS:
+            check = self.checks.get(name)
+            status = ("Demo · offline" if self.workspace.demo else "Unchecked" if check is None
+                      else check.result() if check.done() else "Checking…")
+            tested = self.tests.get(name)
+            result = "T to test" if tested is None else tested.result() if tested.done() else "Testing…"
+            table.add_row(name, self.workspace.setting(self.project, f"model:{name}") or "CLI default", status,
+                          Text(result, "green" if result.startswith("✓") else "red" if result.startswith("✗") else "dim"))
+        table.move_cursor(row=row)
+        cost = self.workspace.cost(self.project)
+        spend = f"${cost:.4f} reported by OpenCode" if cost is not None else "no OpenCode spend reported"
+        self.query_one("#summary", Static).update(
+            f"Coordinator: [b]{route_label(self.workspace, self.project, 'coordinator')}[/b]\n"
+            f"Usage: {spend} · subscription quotas unavailable")
+
+    def action_check(self):
+        if not self.workspace.demo:
+            self.checks = {name: self.workspace.pool.submit(connection_status, name, self.project)
+                           for name in PROVIDERS}
+
+    def action_test(self):
+        if self.workspace.demo:
+            return self.notify("Start without --demo to test providers.")
+        name = self.provider
+        self.tests[name] = self.workspace.pool.submit(
+            test, name, self.workspace.setting(self.project, f"model:{name}"), self.project)
+
+    def edit(self, kind, value, placeholder):
+        self.editing = kind
+        field = self.query_one("#edit", Input)
+        field.value, field.placeholder, field.display = value, placeholder, True
+        field.focus()
+
+    def action_model(self):
+        future = self.models.get(self.provider)
+        known = future.result() if future and future.done() else []
+        if known:
+            picker = self.query_one(OptionList)
+            picker.clear_options()
+            picker.add_options(["CLI default", *known, "Custom…"])
+            picker.display = True
+            return picker.focus()
+        self.edit("model", self.workspace.setting(self.project, f"model:{self.provider}"),
+                  f"Default {self.provider} model (blank = CLI default)")
+
+    def action_add_project(self):
+        self.edit("project", "", "Project folder path")
+
+    def on_option_list_option_selected(self, event):
+        event.option_list.display = False
+        choice = str(event.option.prompt)
+        if choice == "Custom…":
+            return self.edit("model", "", f"{self.provider} model ID")
+        self.workspace.save_setting(self.project, f"model:{self.provider}", "" if choice == "CLI default" else choice)
+        self.notify(f"{self.provider} default: {choice}. Press T to test it.")
+        self.query_one(DataTable).focus()
+        self.render_rows()
+
+    def on_input_submitted(self, event):
+        event.stop()
+        field = self.query_one("#edit", Input)
+        if self.editing == "project":
+            path = Path(event.value.strip()).expanduser().resolve()
+            if not event.value.strip() or not path.is_dir():
+                return self.notify("Enter an existing project directory.", severity="error")
+            self.app.open_project(path)
+        else:
+            self.workspace.save_setting(self.project, f"model:{self.provider}", event.value.strip())
+            self.notify("Default saved for new sessions.")
+        self.editing, field.display = None, False
+        self.query_one(DataTable).focus()
+        self.render_rows()
+
+    def action_coordinator(self):
+        try:
+            self.workspace.set_route(self.project, "coordinator", self.provider,
+                                     self.workspace.setting(self.project, f"model:{self.provider}"))
+        except ValueError as error:
+            return self.notify(str(error), severity="warning")
+        self.notify(f"Coordinator now uses {self.provider}.")
+        self.render_rows()
+
+    def action_sign_in(self):
+        self.app.run_login(self.provider, AUTH_COMMANDS[self.provider][1])
+        self.action_check()
+
+
+class ProjectScreen(ModalScreen):
+    """Browse skills (load, offload, add, edit) and the shared AGENTS.md / PROJECT_MEMORY.md."""
+    BINDINGS = [("escape,f4", "dismiss", "Close"), ("space", "toggle", "Load/offload"),
+                ("a", "add", "Add skill folder"), ("e", "edit", "Edit"), ("slash", "filter", "Filter")]
+    CSS = """
+    ProjectScreen { align: center middle; }
+    #box { width: 96%; height: 92%; border: round $accent; padding: 0 1; background: $surface; }
+    Markdown { height: 1fr; }
+    #skill-table { width: 1fr; height: 1fr; }
+    #preview { width: 1fr; height: 1fr; border-left: solid $primary-darken-2; padding: 0 1; }
+    #skill-path { height: auto; color: $text-muted; }
+    """
+
+    def __init__(self, project, tab="skills"):
+        super().__init__()
+        self.project, self.skills, self.listed, self.tab = project, [], [], tab
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="box"):
+            yield Static(f"[b]Project[/b] · {self.project}")
+            with TabbedContent(initial=self.tab):
+                with TabPane("Skills", id="skills"):
+                    yield Input(id="filter", placeholder="Filter by name, source or description")
+                    with Horizontal():
+                        yield DataTable(cursor_type="row", id="skill-table")
+                        with Vertical(id="preview"):
+                            yield Static(id="skill-path")
+                            yield Markdown(id="skill-preview")
+                for name in knowledge.FILES:
+                    with TabPane(name, id=name.replace(".", "-")):
+                        yield Markdown(id=f"view-{name.replace('.', '-')}")
+            yield Footer()
+
+    def on_mount(self):
+        self.query_one(DataTable).add_columns("State", "Skill", "Where")
+        self.refresh_view()
+        self.query_one(DataTable).focus()
+
+    def refresh_view(self):
+        self.skills = knowledge.skills(self.project)
+        self.render_table()
+        for name in knowledge.FILES:
+            path = self.project / name
+            text = (path.read_text(errors="replace") if path.is_file()
+                    else f"*{name} does not exist yet. Press E to create it.*")
+            self.query_one(f"#view-{name.replace('.', '-')}", Markdown).update(text)
+
+    def render_table(self):
+        table = self.query_one(DataTable)
+        row = table.cursor_row
+        words = self.query_one("#filter", Input).value.lower().split()
+        self.listed = [skill for skill in self.skills
+                        if all(w in f"{skill['name']} {skill['where']} {skill['description']}".lower() for w in words)]
+        table.clear()
+        colors = {"loaded": "green", "in repo": "cyan", "global": "yellow", "off": "dim"}
+        for skill in self.listed:
+            table.add_row(Text(skill["state"], colors[skill["state"]]), skill["name"], Text(skill["where"], "dim"))
+        table.move_cursor(row=min(row, max(0, len(self.listed) - 1)))
+        self.show_preview()
+
+    def current(self):
+        row = self.query_one(DataTable).cursor_row
+        return self.listed[row] if 0 <= row < len(self.listed) else None
+
+    def show_preview(self):
+        skill = self.current()
+        path = skill["path"] / "SKILL.md" if skill else None
+        self.query_one("#skill-path", Static).update(str(path) if path else "No skill matches the filter.")
+        try:
+            text = path.read_text(errors="replace")[:20000] if path else ""
+        except OSError as error:
+            text = f"*{error}*"
+        if text.startswith("---\n") and "\n---" in text[4:]:  # YAML front matter would render as a heading
+            header, _, body = text[4:].partition("\n---")
+            text = f"```yaml\n{header}\n```\n{body.lstrip('-').lstrip()}"
+        self.query_one("#skill-preview", Markdown).update(text)
+
+    def on_data_table_row_highlighted(self, _event):
+        self.show_preview()
+
+    def on_input_changed(self, event):
+        if event.input.id == "filter":
+            self.render_table()
+
+    def on_input_submitted(self, event):
+        event.stop()
+        self.query_one(DataTable).focus()
+
+    def action_filter(self):
+        self.query_one(TabbedContent).active = "skills"
+        self.query_one("#filter", Input).focus()
+
+    def action_toggle(self):
+        skill = self.current()
+        if self.query_one(TabbedContent).active != "skills" or not skill:
+            return
+        if skill["state"] == "in repo":
+            return self.notify("This skill is committed in the repo. Remove it there.", severity="warning")
+        try:
+            if skill["state"] == "loaded":
+                knowledge.offload(self.project, skill)
+                self.notify(f"Offloaded {skill['name']}. New agent turns no longer see it.")
+            else:
+                knowledge.load(self.project, skill)
+                self.notify(f"Loaded {skill['name']} for Claude, Codex and OpenCode in this project.")
+        except OSError as error:
+            self.notify(str(error), severity="error")
+        self.refresh_view()
+
+    def action_add(self):
+        def chosen(path):
+            if path:
+                self.app.run_skill_add(str(path), done=self.refresh_view)
+        self.app.push_screen(FolderPicker("Choose a skill folder (or a folder of skills)"), chosen)
+
+    def action_edit(self):
+        tab = self.query_one(TabbedContent).active
+        if tab == "skills":
+            skill = self.current()
+            if not skill:
+                return
+            if skill["state"] == "global" and "·" in skill["where"]:
+                self.notify("Synced, built-in and plugin skills are rewritten by their CLI; edits may not last.",
+                            severity="warning")
+            self.app.edit_file(skill["path"] / "SKILL.md")
+        else:
+            name = next(name for name in knowledge.FILES if name.replace(".", "-") == tab)
+            self.app.edit_file(self.project / name)
+        self.refresh_view()
+
+
+class FolderPicker(ModalScreen):
+    """Browse folders from home; returns the chosen Path (or None)."""
+    BINDINGS = [("escape", "dismiss", "Cancel"), ("o", "choose", "Choose highlighted")]
+    CSS = """
+    FolderPicker { align: center middle; }
+    #box { width: 100; height: 32; border: round $accent; padding: 0 1; background: $surface; }
+    Folders { height: 1fr; }
+    """
+
+    def __init__(self, title):
+        super().__init__()
+        self.title_text = title
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="box"):
+            yield Static(f"[b]{self.title_text}[/b]")
+            yield Input(str(Path.home()), id="path", placeholder="Folder path · Enter chooses it")
+            yield Folders(Path.home())
+            yield Footer()
+
+    def on_mount(self):
+        self.query_one(Folders).focus()
+
+    def on_tree_node_highlighted(self, event):
+        if event.node.data is not None:
+            self.query_one("#path", Input).value = str(event.node.data.path)
+
+    def on_input_submitted(self, event):
+        event.stop()
+        self.action_choose()
+
+    def action_choose(self):
+        path = Path(self.query_one("#path", Input).value.strip()).expanduser()
+        if not path.is_dir():
+            return self.notify("Choose an existing folder.", severity="error")
+        self.dismiss(path)
+
+
+class Folders(DirectoryTree):
+    def filter_paths(self, paths):
+        return [path for path in paths if path.is_dir() and not path.name.startswith(".")]
+
+
+class ProjectPicker(ModalScreen):
+    """Switch between open projects, browse folders, or create a new project folder."""
+    BINDINGS = [("escape,f2", "dismiss", "Close"), ("o", "open", "Open highlighted"),
+                ("n", "new", "New folder in highlighted")]
+    CSS = """
+    ProjectPicker { align: center middle; }
+    #box { width: 110; height: 36; border: round $accent; padding: 0 1; background: $surface; }
+    #open { height: auto; max-height: 8; }
+    #path { margin: 1 0 0 0; }
+    Folders { height: 1fr; }
+    """
+
+    def __init__(self, projects, current):
+        super().__init__()
+        self.projects, self.current, self.confirm = projects, current, None
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="box"):
+            yield Static("[b]Projects[/b]  open ones below · Enter switches")
+            yield OptionList(*(Text.assemble(("● " if p == self.current else "  ", "green"), (p.name, "bold"),
+                                             (f"  {p.parent}", "dim")) for p in self.projects), id="open")
+            yield Input(str(self.current.parent) + "/", id="path",
+                        placeholder="Folder path · Enter opens it · a missing folder is created after a second Enter")
+            yield Folders(Path.home())
+            yield Footer()
+
+    def on_mount(self):
+        self.query_one("#open", OptionList).highlighted = self.projects.index(self.current)
+        self.query_one(Folders).focus()
+
+    def on_option_list_option_selected(self, event):
+        event.stop()
+        self.app.select(self.projects[event.option_index], "coordinator")
+        self.dismiss()
+
+    def on_tree_node_highlighted(self, event):
+        if event.node.data is not None:
+            self.query_one("#path", Input).value = str(event.node.data.path)
+
+    def action_open(self):
+        self.choose(self.query_one("#path", Input).value)
+
+    def action_new(self):
+        field = self.query_one("#path", Input)
+        field.value = field.value.rstrip("/") + "/"
+        field.focus()
+        field.cursor_position = len(field.value)
+        self.notify("Type the new folder name, then press Enter twice.")
+
+    def on_input_submitted(self, event):
+        event.stop()
+        self.choose(event.value)
+
+    def choose(self, text):
+        if not text.strip():
+            return
+        path = Path(text.strip()).expanduser().resolve()
+        if path.is_file():
+            return self.notify("That is a file. Choose a folder.", severity="error")
+        if not path.exists():
+            if self.confirm != path:
+                self.confirm = path
+                return self.notify(f"{path} does not exist. Press Enter again to create it.", severity="warning")
+            try:
+                path.mkdir(parents=True)
+            except OSError as error:
+                return self.notify(str(error), severity="error")
+            self.notify(f"Created {path}")
+        self.app.open_project(path)
+        self.dismiss()
+
+
+class AgentHandler(App):
+    TITLE = "AgentHandler"
+    CSS = """
+    #side { width: 46; border-right: solid $primary-darken-2; }
+    #agents { height: 1fr; }
+    #knowledge { height: auto; padding: 0 1; border-top: solid $primary-darken-2; }
+    #header { height: 1; padding: 0 1; background: $boost; }
+    #chat { height: 1fr; padding: 0 1; }
+    #hints { height: auto; max-height: 14; background: $boost; border: none; display: none; }
+    """
+    BINDINGS = [
+        Binding("tab", "agent(1)", "Next agent", priority=True),
+        Binding("shift+tab", "agent(-1)", "Prev agent", priority=True),
+        Binding("f2", "projects", "Projects"),
+        Binding("f3", "settings", "Settings"),
+        Binding("f4", "project", "Skills & memory"),
+        Binding("f8", "interrupt", "Interrupt"),
+        Binding("up", "hint(-1)", show=False),
+        Binding("down", "hint(1)", show=False),
+        Binding("pageup", "scroll(-1)", show=False, priority=True),
+        Binding("pagedown", "scroll(1)", show=False, priority=True),
+        Binding("ctrl+q,f10", "quit", "Quit", priority=True),
+    ]
+
+    def __init__(self, workspace, projects):
+        super().__init__()
+        self.workspace, self.projects = workspace, projects
+        self.project, self.role = projects[0], "coordinator"
+        self.nodes, self.shown, self.completions, self.models = {}, None, [], {}
+
+    def compose(self) -> ComposeResult:
+        with Horizontal():
+            with Vertical(id="side"):
+                yield Tree("Projects", id="agents")
+                yield Static(id="knowledge")
+            with Vertical():
+                yield Static(id="header")
+                yield RichLog(id="chat", wrap=True, markup=False)
+                yield OptionList(id="hints")
+                yield Input(id="message", placeholder="Message the selected agent · / for commands")
+        yield Footer()
+
+    def on_mount(self):
+        if self.workspace.demo:
+            self.sub_title = "demo · simulated agents"
+        self.query_one(Tree).show_root = False
+        self.query_one("#hints", OptionList).can_focus = False  # typing stays in the message box
+        self.set_interval(0.2, self.tick)
+        self.set_interval(3, self.refresh_knowledge)
+        self.select(self.project, self.role)
+        self.refresh_knowledge()
+        for provider in PROVIDERS:
+            self.model_list(provider)  # prefetch so /model lists models at once
+        self.query_one("#message", Input).focus()
+
+    def open_project(self, path):
+        if path not in self.projects:
+            self.projects.append(path)
+            self.workspace.save_setting("", f"project:{path}", str(path))
+        self.select(path, "coordinator")
+
+    def refresh_knowledge(self):
+        project = self.project
+        files = [Text.assemble((f"{'✓' if (project / name).is_file() else '✗'} ", "green" if (project / name).is_file() else "red"),
+                               name, "\n") for name in knowledge.FILES]
+        found = knowledge.skills(project)
+        loaded = [skill["name"] for skill in found if skill["state"] in ("loaded", "in repo")]
+        globals_ = sum(skill["state"].startswith("global") for skill in found)
+        self.query_one("#knowledge", Static).update(Text.assemble(
+            ("Project knowledge  ", "bold"), ("F4\n", "dim"), *files,
+            f"Skills: {', '.join(loaded) if loaded else 'none loaded'}", (f"  +{globals_} global", "dim")))
+
+    def select(self, project, role):
+        changed = project != self.project
+        self.project, self.role = project, role
+        if changed:
+            self.refresh_knowledge()
+        self.tick()
+        self.query_one(Tree).move_cursor(self.nodes[project, role])
+
+    def tick(self):
+        if not self.is_running:
+            return
+        self.workspace.update()
+        tree = self.query_one(Tree)
+        for project in self.projects:
+            if (project, None) not in self.nodes:
+                self.nodes[project, None] = tree.root.add("", data=(project, None), expand=True)
+            parent = self.nodes[project, None]
+            parent.set_label(project_label(self.workspace, project))
+            for role in self.workspace.agents(project):
+                if (project, role) not in self.nodes:
+                    self.nodes[project, role] = parent.add_leaf("", data=(project, role))
+                self.nodes[project, role].set_label(agent_label(self.workspace, project, role))
+        self.render_chat()
+
+    def render_chat(self):
+        workspace, project, role = self.workspace, self.project, self.role
+        key = project, role
+        rows = workspace.history(project, role)
+        live = [("Tool" if kind == "activity" else role.capitalize(), value) for kind, value in workspace.live[key]]
+        status = workspace.status(project, role)
+        icon, style = STATES[status]
+        self.query_one("#header", Static).update(Text.assemble(
+            (f"{project.name} › ", "dim"), (role, "bold"), f"  {route_label(workspace, project, role)}  ",
+            (f"{icon} {status}", style)))
+        signature = key, len(rows), rows[-1:], len(live), key in workspace.active
+        if signature == self.shown:
+            return
+        self.shown = signature
+        # shortcut: redraws the whole transcript on every change; append-only writes if long chats get slow
+        chat = self.query_one(RichLog)
+        chat.clear()
+        if not rows and not live:
+            chat.write(Text("Type a message to start.", "dim"))
+        for author, body in rows + live:
+            if author == "Coordinator":
+                body = DELEGATION.sub("", body).strip()
+                if not body:
+                    continue
+            if author == "Tool":
+                chat.write(Text(f"  ▸ {body}", "dim"))
+                continue
+            chat.write(Text(author, AUTHORS.get(author, "bold green" if author.startswith("Worker") else "bold")))
+            chat.write(Text(body + "\n"))
+        if key in workspace.active:
+            chat.write(Text("● working…", "yellow"))
+
+    def on_tree_node_selected(self, event):
+        project, role = event.node.data
+        if project != self.project:
+            self.project = project
+            self.refresh_knowledge()
+        self.role = role or "coordinator"
+        self.query_one("#message", Input).focus()
+
+    def on_input_submitted(self, event):
+        if event.input.id == "message":
+            self.send(event.input)
+
+    def send(self, field):
+        text = field.value.strip()
+        if not text:
+            return
+        if self.completions:
+            return self.pick(self.query_one("#hints", OptionList).highlighted or 0, run=True)
+        if text.startswith("/"):
+            try:
+                message = commands.run(self, text)
+            except (ValueError, OSError) as error:
+                return self.notify(str(error), severity="error", timeout=8)
+            if message:
+                self.notify(message)
+        else:
+            self.workspace.submit(self.project, self.role, text)
+        field.value = ""
+        self.tick()
+
+    def on_input_changed(self, event):
+        if event.input.id == "message":
+            self.refresh_hints()
+
+    def refresh_hints(self):
+        value = self.query_one("#message", Input).value
+        hints = self.query_one("#hints", OptionList)
+        self.completions = commands.candidates(self, value) if value.startswith("/") else []
+        hints.display = bool(self.completions)
+        hints.clear_options()
+        hints.add_options(Text.assemble((label.split("  ")[0], "bold cyan"), ("  " + label.partition("  ")[2], "dim"))
+                          for _, label in self.completions)
+        if self.completions:
+            hints.highlighted = 0
+
+    def pick(self, index, run):
+        """Take completion INDEX; with RUN, execute it once it needs nothing more."""
+        field = self.query_one("#message", Input)
+        choice = self.completions[index][0]
+        field.value = choice
+        field.cursor_position = len(choice)
+        self.refresh_hints()
+        if run and not self.completions and commands.ready(choice):
+            self.send(field)
+
+    def on_option_list_option_selected(self, event):
+        if event.option_list.id == "hints":
+            self.pick(event.option_index, run=True)
+            self.query_one("#message", Input).focus()
+
+    def action_hint(self, step):
+        hints = self.query_one("#hints", OptionList)
+        if self.completions:
+            hints.action_cursor_down() if step > 0 else hints.action_cursor_up()
+
+    def action_agent(self, step):
+        if self.completions:
+            return self.pick(self.query_one("#hints", OptionList).highlighted or 0, run=False)
+        roles = self.workspace.agents(self.project)
+        self.select(self.project, roles[(roles.index(self.role) + step) % len(roles)])
+
+    def action_projects(self):
+        self.push_screen(ProjectPicker(self.projects, self.project))
+
+    def action_settings(self):
+        self.push_screen(Settings(self.project))
+
+    def action_project(self):
+        self.open_project_screen("skills")
+
+    def open_project_screen(self, tab):
+        self.push_screen(ProjectScreen(self.project, tab), lambda _: self.refresh_knowledge())
+
+    def model_list(self, provider):
+        if self.workspace.demo:
+            return []
+        if provider not in self.models:
+            self.models[provider] = self.workspace.pool.submit(models, provider)
+            # The list arrives in the background; redraw the hints when it does.
+            self.models[provider].add_done_callback(self.hints_from_any_thread)
+        future = self.models[provider]
+        return future.result() if future.done() else []
+
+    def hints_from_any_thread(self, _future=None):
+        if threading.current_thread() is threading.main_thread():
+            self.refresh_hints()
+        elif self.is_running:
+            self.call_from_thread(self.refresh_hints)
+
+    def edit_file(self, path):
+        with self.suspend():
+            try:
+                subprocess.call(knowledge.editor_command(path), cwd=self.project)
+            except OSError as error:
+                self.notify(str(error), severity="error")
+        self.refresh_knowledge()
+
+    def check_provider(self, provider):
+        project = self.project
+        model = self.workspace.setting(project, f"model:{provider}")
+        if self.workspace.demo:
+            return self.notify("Start without --demo to test providers.")
+
+        def report(future):
+            result = future.result()
+            self.call_from_thread(self.notify, f"{provider} / {model or 'CLI default'}: {result}",
+                                  severity="information" if result.startswith("✓") else "error", timeout=10)
+        self.workspace.pool.submit(test, provider, model, project).add_done_callback(report)
+
+    def run_login(self, provider, command):
+        if self.workspace.demo:
+            return self.notify("Start without --demo to sign in.")
+        with self.suspend():
+            print(f"\nAgentHandler: running {' '.join(command)}\n")
+            try:
+                status = subprocess.call(command, cwd=self.project)
+                message = "Sign-in finished." if status == 0 else f"Sign-in exited with status {status}."
+            except KeyboardInterrupt:
+                status, message = 1, "Sign-in canceled."
+            except OSError as error:
+                status, message = 1, str(error)
+        self.notify(message, severity="information" if status == 0 else "error")
+        if status == 0:
+            self.check_provider(provider)
+
+    def run_skill_add(self, source, done=None):
+        project = self.project
+
+        def work():
+            try:
+                names = knowledge.add(source)
+                found = {entry["name"]: entry for entry in knowledge.skills(project)}
+                for name in names:
+                    knowledge.load(project, found[name])
+                message, severity = f"Added and loaded: {', '.join(names)}", "information"
+            except (ValueError, OSError, subprocess.TimeoutExpired) as error:
+                message, severity = str(error), "error"
+            self.call_from_thread(self.notify, message, severity=severity, timeout=10)
+            self.call_from_thread(self.refresh_knowledge)
+            if done:
+                self.call_from_thread(done)
+        self.run_worker(work, thread=True)
+
+    def action_interrupt(self):
+        sent = self.workspace.interrupt(self.project, self.role)
+        self.notify("Interrupt sent." if sent else "No running turn to interrupt.")
+
+    def action_scroll(self, direction):
+        chat = self.query_one(RichLog)
+        chat.scroll_page_down() if direction > 0 else chat.scroll_page_up()
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Talk to a project coordinator and its workers.")
+    parser.add_argument("project", nargs="*", type=Path, help="Project directories (default: current directory)")
+    parser.add_argument("--demo", action="store_true", help="Run locally with simulated agent replies")
+    args = parser.parse_args()
+    projects = list(dict.fromkeys(path.resolve() for path in (args.project or [Path.cwd()])))
+    for path in projects:
+        if not path.is_dir():
+            parser.error(f"Project directory does not exist: {path}")
+    if args.demo:
+        database = ":memory:"
+    else:
+        state_home = os.environ.get("XDG_STATE_HOME")
+        state = (Path(state_home) if state_home else Path.home() / ".local" / "state") / "agenthandler"
+        state.mkdir(mode=0o700, parents=True, exist_ok=True)
+        database = state / "chat.sqlite3"
+    workspace = Workspace(database, demo=args.demo)
+    try:
+        if not args.project:
+            saved = workspace.db.execute(
+                "SELECT value FROM settings WHERE project='' AND name LIKE 'project:%' ORDER BY value"
+            )
+            projects.extend(path for (value,) in saved if (path := Path(value)).is_dir() and path not in projects)
+        AgentHandler(workspace, projects).run()
+    finally:
+        workspace.close()
+
+
+if __name__ == "__main__":
+    main()

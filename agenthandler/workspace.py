@@ -1,0 +1,328 @@
+"""Project conversations, subprocess lifecycle, and worker handoffs."""
+
+from collections import defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+from queue import Empty, SimpleQueue
+import re
+import signal
+import sqlite3
+import subprocess
+import threading
+
+from . import providers
+
+
+PROVIDERS = ("codex", "claude", "opencode")
+LEGACY_PROVIDERS = {"coordinator": "codex", "architect": "claude", "designer": "codex", "coder": "opencode"}
+WORKER_NAME = re.compile(r"[a-z][a-z0-9-]{0,31}")
+DELEGATION = re.compile(r"```delegate\s*\n(.*?)\n```", re.DOTALL)
+
+
+class Workspace:
+    def __init__(self, path, demo=False):
+        self.demo = demo
+        self.db = sqlite3.connect(path)
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY, project TEXT, role TEXT, author TEXT, body TEXT
+            );
+            CREATE TABLE IF NOT EXISTS sessions (
+                project TEXT, role TEXT, provider TEXT, model TEXT, session TEXT,
+                PRIMARY KEY (project, role, provider, model)
+            );
+            CREATE TABLE IF NOT EXISTS workers (
+                project TEXT, name TEXT, provider TEXT, model TEXT, PRIMARY KEY(project, name)
+            );
+            CREATE TABLE IF NOT EXISTS settings (
+                project TEXT, name TEXT, value TEXT, PRIMARY KEY(project, name)
+            );
+            CREATE TABLE IF NOT EXISTS costs (project TEXT, role TEXT, amount REAL);
+        """)
+        self.pool = ThreadPoolExecutor(max_workers=8)
+        self.incoming = SimpleQueue()
+        self.pending = defaultdict(deque)
+        self.active = {}
+        self.live = defaultdict(list)
+        self.problems = {}
+        self.stop = threading.Event()
+        self.lock = threading.Lock()
+        self.processes = {}
+
+    def setting(self, project, name, default=""):
+        row = self.db.execute("SELECT value FROM settings WHERE project=? AND name=?",
+                              (str(project), name)).fetchone()
+        return row[0] if row else default
+
+    def save_setting(self, project, name, value):
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO settings VALUES (?, ?, ?)", (str(project), name, value))
+
+    def agents(self, project):
+        rows = self.db.execute(
+            "SELECT name FROM workers WHERE project=? UNION "
+            "SELECT DISTINCT role FROM messages WHERE project=? AND role!='coordinator' ORDER BY 1",
+            (str(project), str(project)),
+        )
+        return ["coordinator", *(row[0] for row in rows)]
+
+    def route(self, project, role):
+        worker = self.db.execute("SELECT provider, model FROM workers WHERE project=? AND name=?",
+                                 (str(project), role)).fetchone()
+        if worker:
+            return tuple(worker)
+        config_path = project / ".agenthandler.json"
+        config = json.loads(config_path.read_text()) if config_path.is_file() else {}
+        settings = config.get(role, {})
+        provider = settings.get("provider", LEGACY_PROVIDERS.get(role, "codex"))
+        if role == "coordinator":
+            provider = self.setting(project, "coordinator", provider)
+        model = self.setting(project, f"model:{provider}", settings.get("model", ""))
+        if role == "coordinator":
+            model = self.setting(project, f"coordinator_model:{provider}", model)
+        if provider not in PROVIDERS or not isinstance(model, str):
+            raise ValueError(f"Invalid provider or model for {role}")
+        return provider, model
+
+    def set_route(self, project, role, provider, model):
+        """Switch one agent; its next turn starts (or resumes) the session for that provider and model."""
+        if (project, role) in self.active:
+            raise ValueError(f"{role} is running. Wait for it or interrupt it first.")
+        if provider not in PROVIDERS:
+            raise ValueError(f"Choose one of: {', '.join(PROVIDERS)}")
+        if role == "coordinator":
+            self.save_setting(project, "coordinator", provider)
+            self.save_setting(project, f"coordinator_model:{provider}", model)
+        else:
+            with self.db:
+                self.db.execute("INSERT OR REPLACE INTO workers VALUES (?, ?, ?, ?)",
+                                (str(project), role, provider, model))
+
+    def status(self, project, role):
+        if (project, role) in self.active:
+            return "running"
+        row = self.db.execute(
+            "SELECT author FROM messages WHERE project=? AND role=? AND author IN (?, 'Error') "
+            "ORDER BY id DESC LIMIT 1", (str(project), role, role.capitalize()),
+        ).fetchone()
+        return "ready" if not row else "failed" if row[0] == "Error" else "done"
+
+    def add(self, project, role, author, body):
+        with self.db:
+            self.db.execute("INSERT INTO messages(project, role, author, body) VALUES (?, ?, ?, ?)",
+                            (str(project), role, author, body))
+
+    def history(self, project, role, limit=120):
+        rows = self.db.execute(
+            "SELECT author, body FROM messages WHERE project=? AND role=? ORDER BY id DESC LIMIT ?",
+            (str(project), role, limit),
+        )
+        return list(reversed(rows.fetchall()))
+
+    def cost(self, project):
+        return self.db.execute("SELECT SUM(amount) FROM costs WHERE project=?",
+                               (str(project),)).fetchone()[0]
+
+    def submit(self, project, role, message, author="You"):
+        self.add(project, role, author, message)
+        self.pending[project, role].append((author, message))
+        self.start(project, role)
+
+    def start(self, project, role):
+        key = project, role
+        if key in self.active or not self.pending[key]:
+            return
+        author, message = self.pending[key].popleft()
+        try:
+            provider, model = self.route(project, role)
+            if self.demo:
+                provider, model = "demo", ""
+            identity = (str(project), role, provider, model)
+            existing = self.db.execute(
+                "SELECT session FROM sessions WHERE project=? AND role=? AND provider=? AND model=?",
+                identity,
+            ).fetchone()
+            prompt = self.prompt(project, role, author, message, bool(existing))
+            command, stdin = providers.command(provider, model, existing[0] if existing else None, prompt)
+        except (OSError, ValueError, AttributeError) as error:
+            self.add(project, role, "Error", str(error))
+            return
+        self.active[key] = identity
+        self.live[key].clear()
+        self.problems.pop(key, None)
+        self.pool.submit(self.run, key, provider, command, stdin)
+
+    def prompt(self, project, role, author, message, resumed):
+        sections = [f"Role: {role.capitalize()}"]
+        if role == "coordinator":
+            sections.append(
+                "Coordinate the project. Choose how many workers the task needs, including zero. "
+                "To delegate, include one fenced delegate block with a JSON list of objects. "
+                'Example: [{"worker":"docs-review","provider":"claude","task":"Review the documentation"}]. '
+                "Each worker name must start with a lowercase letter and contain only lowercase "
+                "letters, digits, or hyphens, up to 32 characters. Optional model overrides the "
+                "configured default. Reuse an existing worker by sending its name and task only. "
+                "Use a new name to change provider or model. Results appear in your chat."
+            )
+            roster = ", ".join(
+                f"{name} ({provider}, {model or 'CLI default'})"
+                for name in self.agents(project)[1:]
+                for provider, model in [self.route(project, name)]
+            )
+            sections.append("Current workers: " + (roster or "none"))
+            sections.append("Provider defaults: " + ", ".join(
+                f"{provider}={self.setting(project, f'model:{provider}') or 'CLI default'}"
+                for provider in PROVIDERS
+            ))
+            reports = [(name, body) for name, body in self.history(project, role, 24)
+                       if name.startswith("Worker ")]
+            if reports:
+                sections.append("Recent worker reports:\n" + "\n".join(
+                    f"{name}: {body[:3000]}" for name, body in reports[-6:]))
+        if not resumed:
+            sections.append("Use project instructions in AGENTS.md when present.")
+            # A new session (first turn, or after a provider/model switch) gets the local transcript.
+            earlier = [(name, body) for name, body in self.history(project, role, 13)[:-1] if name != "Tool"]
+            if earlier:
+                sections.append("Earlier conversation with this agent:\n" + "\n".join(
+                    f"{name}: {body[:1500]}" for name, body in earlier))
+        memory = project / "PROJECT_MEMORY.md"
+        if memory.is_file():
+            with memory.open(errors="replace") as stream:
+                sections.append("Shared project memory:\n" + stream.read(12000))
+        sections.append(f"Message from {author}.\nCurrent message:\n{message}")
+        return "\n\n".join(sections)
+
+    def run(self, key, provider, command, stdin):
+        try:
+            with self.lock:
+                if self.stop.is_set():
+                    return
+                process = subprocess.Popen(
+                    command, cwd=key[0], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT, text=True, errors="replace", start_new_session=True,
+                )
+                self.processes[key] = process
+            with process:
+                try:
+                    process.stdin.write(stdin)
+                    process.stdin.close()
+                except BrokenPipeError:
+                    pass
+                diagnostics = deque(maxlen=6)
+                for line in process.stdout:
+                    updates = list(providers.events(provider, line))
+                    if not updates and not line.lstrip().startswith("{"):
+                        diagnostics.append(line.rstrip()[:400])
+                    for kind, value in updates:
+                        self.incoming.put((key, kind, value))
+                status = process.wait()
+                if status:
+                    detail = "\n".join(diagnostics)
+                    self.incoming.put((key, "error", detail or f"{provider} exited with status {status}"))
+        except OSError as error:
+            self.incoming.put((key, "error", str(error)))
+        finally:
+            with self.lock:
+                self.processes.pop(key, None)
+            self.incoming.put((key, "done", None))
+
+    def update(self):
+        while True:
+            try:
+                key, kind, value = self.incoming.get_nowait()
+            except Empty:
+                return
+            project, role = key
+            if kind == "session":
+                with self.db:
+                    self.db.execute("INSERT OR REPLACE INTO sessions VALUES (?, ?, ?, ?, ?)",
+                                    (*self.active[key], value))
+            elif kind == "cost":
+                with self.db:
+                    self.db.execute("INSERT INTO costs VALUES (?, ?, ?)", (str(project), role, value))
+            elif kind == "error":
+                self.problems[key] = value
+            elif kind in {"text", "activity"} and value:
+                self.live[key].append((kind, value))
+            elif kind == "done":
+                self.finish(project, role)
+
+    def finish(self, project, role):
+        key = project, role
+        self.active.pop(key)
+        output = self.live[key]
+        for kind, entry in output:
+            self.add(project, role, role.capitalize() if kind == "text" else "Tool", entry)
+        reply = "\n".join(entry for kind, entry in output if kind == "text")
+        output.clear()
+        error = self.problems.pop(key, None)
+        if error or not reply:
+            self.add(project, role, "Error", error or "No response received. Check CLI login and model configuration.")
+        if role == "coordinator" and not error:
+            self.delegate(project, reply)
+        elif role != "coordinator":
+            self.add(project, "coordinator", f"Worker {role}", error or reply or "No response received.")
+        self.start(project, role)
+
+    def delegate(self, project, reply):
+        for block in DELEGATION.findall(reply):
+            try:
+                tasks = json.loads(block)
+                if not isinstance(tasks, list):
+                    raise ValueError("Expected a list")
+                routes = {name: self.route(project, name) for name in self.agents(project)[1:]}
+                jobs = []
+                for item in tasks:
+                    if not isinstance(item, dict):
+                        raise ValueError("Expected a worker object")
+                    name, task = item.get("worker"), item.get("task")
+                    if (not isinstance(name, str) or not WORKER_NAME.fullmatch(name)
+                            or name == "coordinator" or not isinstance(task, str) or not task.strip()):
+                        raise ValueError("Expected a valid worker name and a nonempty task")
+                    if name in routes:
+                        provider, model = routes[name]
+                        if item.get("provider", provider) != provider or item.get("model", model) != model:
+                            raise ValueError(f"Use a new name to change the route for {name}")
+                    else:
+                        provider = item.get("provider")
+                        if provider not in PROVIDERS:
+                            raise ValueError(f"Choose codex, claude or opencode for {name}")
+                        model = item.get("model", self.setting(project, f"model:{provider}"))
+                        if not isinstance(model, str):
+                            raise ValueError(f"Invalid model for {name}")
+                        routes[name] = provider, model
+                    jobs.append((name, provider, model, task))
+            except (ValueError, OSError, AttributeError) as error:
+                self.add(project, "coordinator", "Error", f"Invalid delegation: {error}")
+                continue
+            with self.db:
+                self.db.executemany("INSERT OR IGNORE INTO workers VALUES (?, ?, ?, ?)",
+                                    ((str(project), name, provider, model) for name, provider, model, _ in jobs))
+            for name, provider, _, task in jobs:
+                self.add(project, "coordinator", "Delegated", f"{name} ({provider}): {task}")
+                self.submit(project, name, task, "Coordinator")
+
+    def interrupt(self, project, role):
+        with self.lock:
+            process = self.processes.get((project, role))
+            if process and process.poll() is None:
+                try:
+                    os.killpg(process.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    return False
+                return True
+        return False
+
+    def close(self):
+        self.stop.set()
+        with self.lock:
+            for process in self.processes.values():
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        self.pool.shutdown(cancel_futures=True)
+        self.db.close()

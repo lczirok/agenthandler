@@ -1,0 +1,161 @@
+"""Slash commands typed in the message box: completion and execution."""
+
+import datetime
+from pathlib import Path
+
+from . import knowledge
+from .providers import AUTH_COMMANDS
+from .workspace import PROVIDERS
+
+COMMANDS = {
+    "model": ("/model ID", "switch the selected agent's model (default = CLI default)"),
+    "provider": ("/provider NAME [MODEL]", "switch the selected agent to claude, codex or opencode"),
+    "default": ("/default PROVIDER [MODEL]", "model new workers get for that provider"),
+    "login": ("/login PROVIDER [TARGET]", "sign in (opencode TARGET e.g. deepseek), then test it"),
+    "test": ("/test [PROVIDER]", "send one tiny real prompt to check access"),
+    "skill": ("/skill load|off|add|new NAME", "manage skills for this project"),
+    "skills": ("/skills", "show every skill and whether it is active"),
+    "remember": ("/remember TEXT", "append a note to PROJECT_MEMORY.md for all agents"),
+    "agents": ("/agents", "view or edit AGENTS.md"),
+    "memory": ("/memory", "view or edit PROJECT_MEMORY.md"),
+    "project": ("/project [PATH]", "switch, browse or create projects (PATH opens or creates it)"),
+    "settings": ("/settings", "connections, default models, coordinator"),
+    "interrupt": ("/interrupt", "stop the selected agent's current turn"),
+}
+REQUIRED = {"model": 1, "provider": 1, "default": 1, "login": 1, "skill": 2, "remember": 1}
+SKILL_ACTIONS = {"load": "load into this project", "off": "offload from this project",
+                 "add": "add from a folder path or git URL, then load", "new": "create one and open it in $EDITOR"}
+
+
+def options(app, head, done):
+    """Values for the next argument, as (value, note) pairs."""
+    project = app.project
+    if head in ("provider", "default", "login", "test") and not done:
+        return [(name, "") for name in PROVIDERS]
+    if head == "login" and done == ["opencode"]:
+        return [("deepseek", "API key"), ("openai", ""), ("anthropic", "")]
+    if (head == "model" and not done) or (head in ("provider", "default") and len(done) == 1):
+        provider = done[0] if done else app.workspace.route(project, app.role)[0]
+        return [("default", "CLI default"), *((model, "") for model in app.model_list(provider))]
+    if head == "skill" and not done:
+        return list(SKILL_ACTIONS.items())
+    if head == "skill" and len(done) == 1 and done[0] in ("load", "off"):
+        wanted = ("loaded",) if done[0] == "off" else ("off", "global")
+        return [(s["name"], f"{s['state']} · {s['where']}") for s in knowledge.skills(project) if s["state"] in wanted]
+    return []
+
+
+def candidates(app, text):
+    """Completions for TEXT (starting with /) as (full text, label) pairs."""
+    words = text[1:].split(" ")
+    if len(words) == 1:
+        found = [(f"/{name} ", f"{usage}  ·  {note}") for name, (usage, note) in COMMANDS.items()
+                 if name.startswith(words[0]) and name != words[0]]
+        # A complete command name already lists its first argument, e.g. "/model" shows the models.
+        return found + candidates(app, text + " ") if words[0] in COMMANDS else found
+    head, done, prefix = words[0], words[1:-1], words[-1]
+    try:
+        found = options(app, head, done)
+    except (OSError, ValueError):
+        return []
+    stem = "/" + " ".join([head, *done]) + " "
+    return [(stem + value + " ", f"{value}  {note}".rstrip()) for value, note in found if value.startswith(prefix)]
+
+
+def ready(text):
+    """True when TEXT has every argument its command needs, so picking it can run it."""
+    head, _, rest = text[1:].strip().partition(" ")
+    return head in COMMANDS and len(rest.split()) >= REQUIRED.get(head, 0)
+
+
+def switch(app, provider, model):
+    model = "" if model == "default" else model
+    app.workspace.set_route(app.project, app.role, provider, model)
+    return f"{app.role} now uses {provider} / {model or 'CLI default'}. The transcript carries over."
+
+
+def run(app, text):
+    """Execute a command; returns a message for the user. Raises ValueError on bad input."""
+    head, _, rest = text[1:].strip().partition(" ")
+    args = rest.split()
+    workspace, project = app.workspace, app.project
+    if head == "model":
+        if len(args) != 1:
+            raise ValueError("Usage: /model ID   (Tab completes, 'default' = CLI default)")
+        return switch(app, workspace.route(project, app.role)[0], args[0])
+    if head == "provider":
+        if not 1 <= len(args) <= 2 or args[0] not in PROVIDERS:
+            raise ValueError("Usage: /provider claude|codex|opencode [MODEL]")
+        return switch(app, args[0], args[1] if len(args) == 2 else workspace.setting(project, f"model:{args[0]}"))
+    if head == "default":
+        if not 1 <= len(args) <= 2 or args[0] not in PROVIDERS:
+            raise ValueError("Usage: /default claude|codex|opencode [MODEL]")
+        model = "" if len(args) == 1 or args[1] == "default" else args[1]
+        workspace.save_setting(project, f"model:{args[0]}", model)
+        return f"New {args[0]} workers use {model or 'the CLI default'}."
+    if head == "login":
+        if not 1 <= len(args) <= 2 or args[0] not in PROVIDERS:
+            raise ValueError("Usage: /login claude|codex|opencode [TARGET]")
+        command = AUTH_COMMANDS[args[0]][1] + args[1:2]
+        app.run_login(args[0], command)
+        return ""
+    if head == "test":
+        provider = args[0] if args else workspace.route(project, app.role)[0]
+        if provider not in PROVIDERS:
+            raise ValueError("Usage: /test [claude|codex|opencode]")
+        app.check_provider(provider)
+        return f"Testing {provider}…"
+    if head == "skill":
+        return skill(app, args)
+    if head in ("skills", "agents", "memory"):
+        app.open_project_screen({"skills": "skills", "agents": "AGENTS-md", "memory": "PROJECT_MEMORY-md"}[head])
+        return ""
+    if head == "remember":
+        if not rest.strip():
+            raise ValueError("Usage: /remember TEXT")
+        with (project / "PROJECT_MEMORY.md").open("a") as stream:
+            stream.write(f"- {datetime.date.today()} ({app.role}): {' '.join(rest.split())}\n")
+        app.refresh_knowledge()
+        return "Saved to PROJECT_MEMORY.md. Every agent reads it on its next turn."
+    if head == "project":
+        if not rest.strip():
+            app.action_projects()
+            return ""
+        path = Path(rest.strip()).expanduser().resolve()
+        if path.is_file():
+            raise ValueError(f"{path} is a file.")
+        created = not path.exists()
+        path.mkdir(parents=True, exist_ok=True)
+        app.open_project(path)
+        return f"{'Created and opened' if created else 'Opened'} {path}."
+    if head == "settings":
+        app.action_settings()
+        return ""
+    if head == "interrupt":
+        app.action_interrupt()
+        return ""
+    raise ValueError(f"Unknown command /{head}. Type / to see the commands.")
+
+
+def skill(app, args):
+    if len(args) != 2 or args[0] not in SKILL_ACTIONS:
+        raise ValueError("Usage: /skill load|off|add|new NAME   (add takes a folder or git URL)")
+    action, name = args
+    if action == "add":
+        app.run_skill_add(name)
+        return f"Adding skills from {name}…"
+    if action == "new":
+        path = knowledge.create(name)
+        app.edit_file(path)
+        action = "load"
+    found = {entry["name"]: entry for entry in knowledge.skills(app.project)}
+    if name not in found:
+        raise ValueError(f"No skill named {name}. /skills lists them; /skill add imports new ones.")
+    if action == "off":
+        if found[name]["state"] != "loaded":
+            raise ValueError(f"{name} is {found[name]['state']}; only skills loaded here can be offloaded.")
+        knowledge.offload(app.project, found[name])
+    else:
+        knowledge.load(app.project, found[name])
+    app.refresh_knowledge()
+    return f"{name} {'offloaded' if action == 'off' else 'loaded for Claude, Codex and OpenCode'} in this project."

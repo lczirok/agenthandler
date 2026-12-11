@@ -1,0 +1,215 @@
+"""Demo-mode walk through the UI: .venv/bin/python -m unittest agenthandler.test_app"""
+
+import asyncio
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+
+from textual.widgets import Input
+
+from . import commands
+from .__main__ import AgentHandler, FolderPicker, ProjectPicker, ProjectScreen, Settings
+from .workspace import Workspace
+
+
+async def settle(app, pilot, done):
+    for _ in range(100):
+        await pilot.pause(0.1)
+        if done():
+            return
+    raise AssertionError("timed out")
+
+
+class DemoFlow(unittest.IsolatedAsyncioTestCase):
+    async def test_delegate_follow_up_and_settings(self):
+        project, home = Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp())
+        patcher = mock.patch.dict(os.environ, {"HOME": str(home)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        workspace = Workspace(":memory:", demo=True)
+        app = AgentHandler(workspace, [project])
+        try:
+            async with app.run_test(size=(140, 40)) as pilot:
+                app.query_one("#message", Input).value = "demo delegate 3"
+                await pilot.press("enter")
+                await settle(app, pilot, lambda: len(workspace.agents(project)) == 4 and not workspace.active)
+                labels = [str(node.label) for node in app.nodes.values()]
+                self.assertTrue(any("review-1" in label and "claude" in label for label in labels), labels)
+
+                await pilot.press("tab")
+                self.assertEqual(app.role, "review-1")
+                app.query_one("#message", Input).value = "also check tests"
+                await pilot.press("enter")
+                await settle(app, pilot, lambda: not workspace.active)
+                reports = [body for author, body in workspace.history(project, "coordinator")
+                           if author == "Worker review-1"]
+                self.assertIn("also check tests", reports[-1])
+
+                await pilot.press("shift+tab")
+                self.assertEqual(app.role, "coordinator")
+                app.save_screenshot("demo.svg", str(project))
+                await pilot.press("f3")
+                self.assertIsInstance(app.screen, Settings)
+                await pilot.press("escape")
+
+                (project / "AGENTS.md").write_text("# Rules\nUse tabs.")
+                skill = home / ".local/share/agenthandler/skills/demo-skill"
+                skill.mkdir(parents=True)
+                (skill / "SKILL.md").write_text("---\ndescription: Demo skill.\n---\n")
+                await pilot.press("f4")
+                self.assertIsInstance(app.screen, ProjectScreen)
+                await pilot.pause(0.2)
+                await pilot.press("space")
+                await pilot.pause(0.2)
+                self.assertTrue((project / ".agents/skills/demo-skill").is_symlink())
+                screen = app.screen
+                self.assertIn("demo-skill/SKILL.md", str(screen.query_one("#skill-path").render()))
+
+                outside = home / "elsewhere/packs/review-kit"
+                outside.mkdir(parents=True)
+                (outside / "SKILL.md").write_text("---\ndescription: Review kit.\n---\n# Review kit\n")
+                await pilot.press("a")
+                self.assertIsInstance(app.screen, FolderPicker)
+                app.screen.query_one("#path", Input).value = str(home / "elsewhere")
+                app.screen.query_one("#path", Input).focus()
+                await pilot.press("enter")
+                await settle(app, pilot, lambda: (project / ".claude/skills/review-kit").is_symlink())
+                await pilot.pause(0.2)
+                await pilot.press("slash")
+                for key in "review":
+                    await pilot.press(key)
+                await pilot.pause(0.2)
+                self.assertEqual([skill["name"] for skill in screen.listed], ["review-kit"])
+                await pilot.press("enter")  # back to the list
+                app.save_screenshot("project.svg", str(project))
+                await pilot.press("escape")
+                await pilot.pause(0.2)
+                sidebar = str(app.query_one("#knowledge").render())
+                self.assertIn("demo-skill", sidebar)
+                self.assertIn("AGENTS.md", sidebar)
+                app.save_screenshot("main.svg", str(project))
+        finally:
+            workspace.close()
+        print("screenshot:", project / "demo.svg")
+
+
+    async def test_slash_commands(self):
+        project, home = Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp())
+        patcher = mock.patch.dict(os.environ, {"HOME": str(home)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        source = home / "downloads/pkg/skills/lint-rules"
+        source.mkdir(parents=True)
+        (source / "SKILL.md").write_text("---\ndescription: Lint rules.\n---\n")
+        workspace = Workspace(":memory:", demo=True)
+        app = AgentHandler(workspace, [project])
+        try:
+            async with app.run_test(size=(140, 40)) as pilot:
+                field = app.query_one("#message", Input)
+
+                async def command(text):
+                    field.value = text
+                    await pilot.press("enter")
+                    await pilot.pause(0.3)
+
+                field.value = "/"
+                await pilot.pause(0.1)
+                self.assertTrue(app.query_one("#hints").display)
+                self.assertEqual(len(app.completions), len(commands.COMMANDS))
+                field.value = "/mo"
+                await pilot.pause(0.1)
+                await pilot.press("tab")
+                self.assertEqual(field.value, "/model ")
+                field.value = "/skill l"
+                await pilot.pause(0.1)
+                await pilot.press("tab")
+                self.assertEqual(field.value, "/skill load ")
+                app.save_screenshot("hints.svg", str(project))
+
+                # Arrow + Enter picks from the list; Enter runs once nothing more is needed.
+                field.value = "/provider"
+                await pilot.pause(0.1)
+                await pilot.press("down", "enter")
+                self.assertEqual(field.value, "/provider claude ")  # list order: codex, claude, opencode
+                await pilot.pause(0.1)
+                await pilot.press("enter")  # "default" is highlighted and completes the command
+                await pilot.pause(0.3)
+                self.assertEqual(field.value, "")
+                self.assertEqual(workspace.route(project, "coordinator"), ("claude", ""))
+                field.value = "/skill"
+                await pilot.pause(0.1)
+                await pilot.press("down", "down", "down", "enter")  # /skills, load, off, add
+                self.assertEqual(field.value, "/skill add ")  # needs a path, so it waits
+
+                await command("/provider claude sonnet")
+                self.assertEqual(workspace.route(project, "coordinator"), ("claude", "sonnet"))
+                await command("/model default")
+                self.assertEqual(workspace.route(project, "coordinator"), ("claude", ""))
+                await command("/default opencode deepseek/deepseek-flash")
+                self.assertEqual(workspace.setting(project, "model:opencode"), "deepseek/deepseek-flash")
+
+                await command(f"/skill add {home / 'downloads/pkg'}")
+                await settle(app, pilot, lambda: (project / ".claude/skills/lint-rules").is_symlink())
+                field.value = "/skill off l"
+                await pilot.pause(0.1)
+                await pilot.press("tab")
+                self.assertEqual(field.value, "/skill off lint-rules ")
+                await pilot.press("enter")
+                await pilot.pause(0.3)
+                self.assertFalse((project / ".claude/skills/lint-rules").exists())
+
+                await command("/remember API v2 is frozen")
+                self.assertIn("API v2 is frozen", (project / "PROJECT_MEMORY.md").read_text())
+
+                await command("/nope")
+                self.assertEqual(field.value, "/nope")  # kept so it can be fixed
+
+                # After a switch the new session gets the earlier transcript.
+                await command("hello there")
+                await settle(app, pilot, lambda: not workspace.active)
+                await command("/provider codex")
+                prompt = workspace.prompt(project, "coordinator", "You", "next", False)
+                self.assertIn("hello there", prompt)
+        finally:
+            workspace.close()
+
+
+    async def test_project_picker(self):
+        first, second, base = (Path(tempfile.mkdtemp()) for _ in range(3))
+        workspace = Workspace(":memory:", demo=True)
+        app = AgentHandler(workspace, [first, second])
+        try:
+            async with app.run_test(size=(140, 40)) as pilot:
+                await pilot.press("f2")
+                self.assertIsInstance(app.screen, ProjectPicker)
+                app.screen.query_one("#open").focus()
+                await pilot.press("down", "enter")
+                await pilot.pause(0.2)
+                self.assertEqual(app.project, second)
+
+                await pilot.press("f2")
+                field = app.screen.query_one("#path", Input)
+                field.value = str(base / "brand-new")
+                field.focus()
+                await pilot.press("enter")
+                self.assertFalse((base / "brand-new").exists())  # first Enter only asks
+                await pilot.press("enter")
+                await pilot.pause(0.2)
+                self.assertTrue((base / "brand-new").is_dir())
+                self.assertEqual(app.project, base / "brand-new")
+                self.assertIn((base / "brand-new", "coordinator"), app.nodes)
+
+                app.query_one("#message", Input).value = f"/project {base / 'other'}"
+                await pilot.pause(0.1)
+                await pilot.press("enter")
+                await pilot.pause(0.2)
+                self.assertEqual(app.project, base / "other")
+                self.assertEqual(workspace.setting("", f"project:{base / 'other'}"), str(base / "other"))
+        finally:
+            workspace.close()
+
+
+if __name__ == "__main__":
+    asyncio.run(unittest.main())
