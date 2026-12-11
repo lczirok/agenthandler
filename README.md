@@ -67,6 +67,18 @@ retains its provider and model. Existing coordinator conversations resume when t
 coordinator returns to the same provider and model. Chat transcripts remain visible
 when switching routes.
 
+## Permissions
+
+Agent turns run headless, so nobody can approve an action mid-turn. Each project has
+one level, set with `/permissions`:
+
+- `project` (default): edit files and run commands in the project. Codex runs in its
+  `workspace-write` sandbox; Claude auto-accepts edits and may use Bash; OpenCode
+  auto-approves.
+- `read`: read and advise only. Edits and commands are refused for all three.
+- `full`: no permission checks or sandbox (`--dangerously-skip-permissions`,
+  `--dangerously-bypass-approvals-and-sandbox`). Only in a disposable environment.
+
 ## Slash commands
 
 Type `/` in the message box to see every command. The list below the box is
@@ -80,6 +92,7 @@ Commands act on the selected agent and project.
 | `/provider NAME [MODEL]` | Switch the selected agent to claude, codex or opencode |
 | `/default PROVIDER [MODEL]` | Model new workers get for that provider |
 | `/login PROVIDER [TARGET]` | Run the provider's sign-in in this terminal, then a test call. `/login opencode deepseek` goes straight to the DeepSeek key |
+| `/permissions read\|project\|full` | What agents may do in this project without asking (default `project`) |
 | `/test [PROVIDER]` | Send one tiny real prompt to check access |
 | `/skill add PATH-OR-GIT-URL` | Copy every skill found there into the library and load it here |
 | `/skill new NAME` | Create a skill in the library, open it in `$EDITOR`, load it |
@@ -128,8 +141,8 @@ Loading symlinks the skill into the project's `.claude/skills` (Claude, OpenCode
 Offloading only removes those symlinks. The AGENTS.md and PROJECT_MEMORY.md tabs show
 the files; **e** opens one in `$EDITOR`.
 
-Settings shows costs reported by OpenCode. Billing reconciliation, subscription
-quota meters, and inline provider approval prompts are pending.
+Settings shows costs reported by OpenCode. Billing reconciliation and subscription
+quota meters are pending.
 
 ## License
 

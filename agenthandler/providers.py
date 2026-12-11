@@ -97,21 +97,41 @@ def test(provider, model, cwd):
     return f"✓ OK in {time.monotonic() - start:.1f}s"
 
 
-def command(provider, model, session, prompt):
+# What an agent may do without anyone to approve it. Turns run headless, so nothing can be asked.
+ACCESS = {
+    "read": "read and advise only, no edits or commands",
+    "project": "edit files and run commands in the project",
+    "full": "no permission checks or sandbox at all",
+}
+ACCESS_ARGS = {
+    # Codex: -c works for new and resumed sessions alike (resume has no --sandbox flag).
+    "codex": {"read": ["-c", 'sandbox_mode="read-only"'], "project": ["-c", 'sandbox_mode="workspace-write"'],
+              "full": ["--dangerously-bypass-approvals-and-sandbox"]},
+    "claude": {"read": ["--permission-mode", "plan"],
+               "project": ["--permission-mode", "acceptEdits", "--allowedTools=Bash"],
+               "full": ["--dangerously-skip-permissions"]},
+    "opencode": {"read": [], "project": ["--auto"], "full": ["--auto"]},
+}
+OPENCODE_READ_ONLY = json.dumps({"permission": {"edit": "deny", "bash": "deny", "webfetch": "allow"}})
+
+
+def command(provider, model, session, prompt, access="project"):
     if provider == "demo":
         return [sys.executable, "-u", "-c", DEMO], prompt
     model_args = ["--model", model] if model else []
+    access_args = ACCESS_ARGS[provider][access]
     if provider == "codex":
-        args = ["codex", "exec"]
+        args = ["codex", "exec", *access_args]
         if session:
             args += ["resume", session]
         return args + ["--json", "--skip-git-repo-check", *model_args, "-"], prompt
     if provider == "claude":
-        args = ["claude", "-p", "--verbose", "--output-format", "stream-json"]
+        args = ["claude", "-p", "--verbose", "--output-format", "stream-json", *access_args]
         if session:
             args += ["--resume", session]
         return args + model_args, prompt
-    args = ["opencode", "--standalone", "run", "--format", "json", *model_args]
+    env = ["env", f"OPENCODE_CONFIG_CONTENT={OPENCODE_READ_ONLY}"] if access == "read" else []
+    args = [*env, "opencode", "--standalone", "run", "--format", "json", *access_args, *model_args]
     if session:
         args += ["--session", session]
     return args + ["--", prompt], ""

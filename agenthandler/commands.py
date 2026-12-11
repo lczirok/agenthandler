@@ -4,7 +4,7 @@ import datetime
 from pathlib import Path
 
 from . import knowledge
-from .providers import AUTH_COMMANDS
+from .providers import ACCESS, AUTH_COMMANDS
 from .workspace import PROVIDERS
 
 COMMANDS = {
@@ -13,6 +13,7 @@ COMMANDS = {
     "default": ("/default PROVIDER [MODEL]", "model new workers get for that provider"),
     "login": ("/login PROVIDER [TARGET]", "sign in (opencode TARGET e.g. deepseek), then test it"),
     "test": ("/test [PROVIDER]", "send one tiny real prompt to check access"),
+    "permissions": ("/permissions read|project|full", "what agents may do in this project without asking"),
     "skill": ("/skill load|off|add|new NAME", "manage skills for this project"),
     "skills": ("/skills", "show every skill and whether it is active"),
     "remember": ("/remember TEXT", "append a note to PROJECT_MEMORY.md for all agents"),
@@ -34,6 +35,8 @@ def options(app, head, done):
         return [(name, "") for name in PROVIDERS]
     if head == "login" and done == ["opencode"]:
         return [("deepseek", "API key"), ("openai", ""), ("anthropic", "")]
+    if head == "permissions" and not done:
+        return list(ACCESS.items())
     if (head == "model" and not done) or (head in ("provider", "default") and len(done) == 1):
         provider = done[0] if done else app.workspace.route(project, app.role)[0]
         return [("default", "CLI default"), *((model, "") for model in app.model_list(provider))]
@@ -105,6 +108,12 @@ def run(app, text):
             raise ValueError("Usage: /test [claude|codex|opencode]")
         app.check_provider(provider)
         return f"Testing {provider}…"
+    if head == "permissions":
+        if len(args) != 1 or args[0] not in ACCESS:
+            current = workspace.setting(project, "permissions", "project")
+            raise ValueError(f"Now: {current}. Usage: /permissions read|project|full")
+        workspace.save_setting(project, "permissions", args[0])
+        return f"Agents in {project.name}: {ACCESS[args[0]]}. Applies from their next turn."
     if head == "skill":
         return skill(app, args)
     if head in ("skills", "agents", "memory"):

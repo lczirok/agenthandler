@@ -145,7 +145,8 @@ class Workspace:
                 identity,
             ).fetchone()
             prompt = self.prompt(project, role, author, message, bool(existing))
-            command, stdin = providers.command(provider, model, existing[0] if existing else None, prompt)
+            command, stdin = providers.command(provider, model, existing[0] if existing else None, prompt,
+                                               self.setting(project, "permissions", "project"))
         except (OSError, ValueError, AttributeError) as error:
             self.add(project, role, "Error", str(error))
             return

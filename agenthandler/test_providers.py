@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from .providers import models
+from .providers import command, models
 
 
 class ModelListTest(unittest.TestCase):
@@ -35,6 +35,29 @@ class ModelListTest(unittest.TestCase):
         (self.home / ".codex/models_cache.json").write_text(json.dumps({"models": [
             {"slug": "gpt-a", "visibility": "list"}, {"slug": "gpt-hidden", "visibility": "hide"}]}))
         self.assertEqual(models("codex"), ["gpt-a"])
+
+
+class AccessTest(unittest.TestCase):
+    def test_project_access_lets_agents_edit_and_run(self):
+        self.assertIn('sandbox_mode="workspace-write"', command("codex", "", None, "p")[0])
+        resumed = command("codex", "", "sess-1", "p")[0]
+        self.assertLess(resumed.index('sandbox_mode="workspace-write"'), resumed.index("resume"))
+        claude = command("claude", "", "sess-1", "p")[0]
+        self.assertIn("acceptEdits", claude)
+        self.assertIn("--allowedTools=Bash", claude)
+        self.assertIn("--auto", command("opencode", "", None, "p")[0])
+
+    def test_read_access_blocks_changes(self):
+        self.assertIn('sandbox_mode="read-only"', command("codex", "", None, "p", "read")[0])
+        self.assertIn("plan", command("claude", "", None, "p", "read")[0])
+        argv = command("opencode", "", None, "p", "read")[0]
+        self.assertEqual(argv[0], "env")
+        self.assertIn('"edit": "deny"', argv[1])
+        self.assertNotIn("--auto", argv)
+
+    def test_full_access_skips_checks(self):
+        self.assertIn("--dangerously-bypass-approvals-and-sandbox", command("codex", "", None, "p", "full")[0])
+        self.assertIn("--dangerously-skip-permissions", command("claude", "", None, "p", "full")[0])
 
 
 if __name__ == "__main__":

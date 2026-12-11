@@ -160,6 +160,13 @@ class DemoFlow(unittest.IsolatedAsyncioTestCase):
                 await pilot.pause(0.3)
                 self.assertFalse((project / ".claude/skills/lint-rules").exists())
 
+                await command("/permissions read")
+                self.assertEqual(workspace.setting(project, "permissions"), "read")
+                await command("/permissions project")
+                self.assertEqual(workspace.setting(project, "permissions"), "project")
+                await command("/permissions everything")
+                self.assertEqual(field.value, "/permissions everything")  # rejected, kept to fix
+
                 await command("/remember API v2 is frozen")
                 self.assertIn("API v2 is frozen", (project / "PROJECT_MEMORY.md").read_text())
 
