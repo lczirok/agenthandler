@@ -127,7 +127,7 @@ the frontend and tests independently." Workers appear when the coordinator submi
 its delegation. They can be reused by name. Tab and Shift+Tab select an agent,
 F2 (or `/project`) opens the project picker: switch between open projects, browse
 folders from your home directory (**o** opens the highlighted one, **n** makes a new folder
-in it), or type any path; a missing folder is created after a second Enter. Page Up and Page Down scroll. Enter sends a message.
+in it), or type any path; a missing folder is created after a second Enter. Page Up and Page Down scroll. Enter sends a message; Shift+Enter (or Ctrl+J) starts a new line, and long messages wrap as you type.
 Messages sent to busy workers queue in order. **F8** interrupts the current
 subprocess; queued follow-ups still run. Worker replies appear in the coordinator
 transcript and are included on its next turn. **F10** or **Ctrl+Q** quits.

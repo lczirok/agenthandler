@@ -10,7 +10,7 @@ from unittest import mock
 from textual.widgets import Input, Markdown
 
 from . import commands
-from .__main__ import AgentHandler, FolderPicker, ProjectPicker, ProjectScreen, Settings
+from .__main__ import AgentHandler, FolderPicker, MessageBox, ProjectPicker, ProjectScreen, Settings
 from .workspace import Workspace
 
 
@@ -32,7 +32,14 @@ class DemoFlow(unittest.IsolatedAsyncioTestCase):
         app = AgentHandler(workspace, [project])
         try:
             async with app.run_test(size=(140, 40)) as pilot:
-                app.query_one("#message", Input).value = "demo delegate 3"
+                # Long prompts wrap and grow the box; Shift+Enter adds a line instead of sending.
+                box = app.query_one("#message", MessageBox)
+                box.value = "word " * 60
+                await pilot.press("shift+enter")
+                await pilot.pause(0.1)
+                self.assertTrue(box.value.endswith("\n"))
+                self.assertGreater(box.size.height, 3)
+                app.query_one("#message", MessageBox).value = "demo delegate 3"
                 await pilot.press("enter")
                 await settle(app, pilot, lambda: len(workspace.agents(project)) == 4 and not workspace.active)
                 labels = [str(node.label) for node in app.nodes.values()]
@@ -40,7 +47,7 @@ class DemoFlow(unittest.IsolatedAsyncioTestCase):
 
                 await pilot.press("tab")
                 self.assertEqual(app.role, "review-1")
-                app.query_one("#message", Input).value = "also check tests"
+                app.query_one("#message", MessageBox).value = "also check tests"
                 await pilot.press("enter")
                 await settle(app, pilot, lambda: not workspace.active)
                 reports = [body for author, body in workspace.history(project, "coordinator")
@@ -125,7 +132,7 @@ class DemoFlow(unittest.IsolatedAsyncioTestCase):
         app = AgentHandler(workspace, [project])
         try:
             async with app.run_test(size=(140, 40)) as pilot:
-                field = app.query_one("#message", Input)
+                field = app.query_one("#message", MessageBox)
 
                 async def command(text):
                     field.value = text
@@ -226,7 +233,7 @@ class DemoFlow(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(app.project, base / "brand-new")
                 self.assertIn((base / "brand-new", "coordinator"), app.nodes)
 
-                app.query_one("#message", Input).value = f"/project {base / 'other'}"
+                app.query_one("#message", MessageBox).value = f"/project {base / 'other'}"
                 await pilot.pause(0.1)
                 await pilot.press("enter")
                 await pilot.pause(0.2)

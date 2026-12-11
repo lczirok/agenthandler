@@ -14,7 +14,7 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import (DataTable, DirectoryTree, Footer, Input, Markdown, OptionList, Static,
-                             TabbedContent, TabPane, Tree)
+                             TabbedContent, TabPane, TextArea, Tree)
 
 from . import commands, knowledge
 from .providers import AUTH_COMMANDS, connection_status, models, test
@@ -22,6 +22,32 @@ from .workspace import DELEGATION, PROVIDERS, Workspace
 
 STATES = {"running": ("●", "yellow"), "done": ("✓", "green"), "failed": ("✗", "red"), "ready": ("○", "dim")}
 AUTHORS = {"You": "bold cyan", "Coordinator": "bold magenta", "Error": "bold red", "Delegated": "bold blue"}
+
+
+class MessageBox(TextArea):
+    """Prompt box that wraps and grows with the text. Enter sends; Shift+Enter or Ctrl+J adds a line."""
+
+    @property
+    def value(self):
+        return self.text
+
+    @value.setter
+    def value(self, text):
+        self.text = text
+        self.move_cursor(self.document.end)
+
+    async def _on_key(self, event):
+        if event.key == "enter":
+            event.stop(), event.prevent_default()
+            self.app.send(self)
+        elif event.key in ("shift+enter", "ctrl+j"):
+            event.stop(), event.prevent_default()
+            self.insert("\n")
+        elif event.key in ("up", "down") and self.app.completions:
+            event.stop(), event.prevent_default()  # arrows walk the / command list while it is open
+            self.app.action_hint(1 if event.key == "down" else -1)
+        else:
+            await super()._on_key(event)
 
 
 def markdown_parser():
@@ -460,6 +486,7 @@ class AgentHandler(App):
     }
     #working { height: 1; padding: 0 1; display: none; }
     #hints { height: auto; max-height: 14; background: $boost; border: none; display: none; }
+    #message { height: auto; max-height: 10; }
     """
     BINDINGS = [
         Binding("tab", "agent(1)", "Next agent", priority=True),
@@ -491,7 +518,7 @@ class AgentHandler(App):
                 yield VerticalScroll(id="chat")
                 yield Static(Text("● working…", "yellow"), id="working")
                 yield OptionList(id="hints")
-                yield Input(id="message", placeholder="Message the selected agent · / for commands")
+                yield MessageBox(id="message", placeholder="Message the selected agent · / for commands · Shift+Enter for a new line")
         yield Footer()
 
     def on_mount(self):
@@ -505,7 +532,7 @@ class AgentHandler(App):
         self.refresh_knowledge()
         for provider in PROVIDERS:
             self.model_list(provider)  # prefetch so /model lists models at once
-        self.query_one("#message", Input).focus()
+        self.query_one("#message", MessageBox).focus()
 
     def open_project(self, path):
         if path not in self.projects:
@@ -602,11 +629,7 @@ class AgentHandler(App):
             self.project = project
             self.refresh_knowledge()
         self.role = role or "coordinator"
-        self.query_one("#message", Input).focus()
-
-    def on_input_submitted(self, event):
-        if event.input.id == "message":
-            self.send(event.input)
+        self.query_one("#message", MessageBox).focus()
 
     def send(self, field):
         text = field.value.strip()
@@ -626,12 +649,12 @@ class AgentHandler(App):
         field.value = ""
         self.tick()
 
-    def on_input_changed(self, event):
-        if event.input.id == "message":
+    def on_text_area_changed(self, event):
+        if event.text_area.id == "message":
             self.refresh_hints()
 
     def refresh_hints(self):
-        value = self.query_one("#message", Input).value
+        value = self.query_one("#message", MessageBox).value
         hints = self.query_one("#hints", OptionList)
         self.completions = commands.candidates(self, value) if value.startswith("/") else []
         hints.display = bool(self.completions)
@@ -643,10 +666,9 @@ class AgentHandler(App):
 
     def pick(self, index, run):
         """Take completion INDEX; with RUN, execute it once it needs nothing more."""
-        field = self.query_one("#message", Input)
+        field = self.query_one("#message", MessageBox)
         choice = self.completions[index][0]
         field.value = choice
-        field.cursor_position = len(choice)
         self.refresh_hints()
         if run and not self.completions and commands.ready(choice):
             self.send(field)
@@ -654,7 +676,7 @@ class AgentHandler(App):
     def on_option_list_option_selected(self, event):
         if event.option_list.id == "hints":
             self.pick(event.option_index, run=True)
-            self.query_one("#message", Input).focus()
+            self.query_one("#message", MessageBox).focus()
 
     def action_hint(self, step):
         hints = self.query_one("#hints", OptionList)
