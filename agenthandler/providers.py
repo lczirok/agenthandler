@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -137,6 +138,30 @@ def command(provider, model, session, prompt, access="project"):
     return args + ["--", prompt], ""
 
 
+DETAIL_KEYS = ("command", "cmd", "file_path", "filePath", "path", "pattern", "url", "query", "description", "prompt")
+
+
+def tool_line(name, args):
+    """'Tool  what it acted on', e.g. 'Bash  pytest -q' or 'Read  src/app.py'."""
+    if isinstance(args, dict):
+        for key in DETAIL_KEYS:
+            value = args.get(key)
+            if isinstance(value, list):
+                value = " ".join(map(str, value))
+            if isinstance(value, str) and value.strip():
+                return f"{name}  {' '.join(value.split())[:300]}"
+    return name
+
+
+def shell_command(command):
+    """Codex wraps commands as /bin/bash -lc "..."; show the inner command."""
+    try:
+        parts = shlex.split(command)
+    except ValueError:
+        return command
+    return parts[2] if len(parts) == 3 and parts[1] in ("-lc", "-c") and parts[0].endswith("sh") else command
+
+
 def events(provider, line):
     try:
         event = json.loads(line)
@@ -155,15 +180,17 @@ def events(provider, line):
         if item.get("type") == "agent_message":
             yield "text", item.get("text", "")
         elif item.get("type") in {"command_execution", "file_change", "mcp_tool_call"}:
-            yield "activity", item.get("command") or item["type"].replace("_", " ")
+            yield "activity", (tool_line("shell", {"command": shell_command(item["command"])}) if item.get("command")
+                               else item["type"].replace("_", " "))
     elif kind == "assistant":
         for block in event.get("message", {}).get("content", []):
             if block.get("type") == "text":
                 yield "text", block.get("text", "")
             elif block.get("type") == "tool_use":
-                yield "activity", block.get("name", "tool")
+                yield "activity", tool_line(block.get("name", "tool"), block.get("input"))
     elif kind == "tool_use":
-        yield "activity", event.get("part", {}).get("tool", "tool")
+        part = event.get("part", {})
+        yield "activity", tool_line(part.get("tool", "tool"), (part.get("state") or {}).get("input"))
     elif kind in {"error", "turn.failed"} or event.get("is_error"):
         error = event.get("error") or event.get("message") or event.get("result") or kind
         yield "error", str(error.get("message", error) if isinstance(error, dict) else error)

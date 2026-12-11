@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from .providers import command, models
+from .providers import command, events, models, shell_command, tool_line
 
 
 class ModelListTest(unittest.TestCase):
@@ -58,6 +58,20 @@ class AccessTest(unittest.TestCase):
     def test_full_access_skips_checks(self):
         self.assertIn("--dangerously-bypass-approvals-and-sandbox", command("codex", "", None, "p", "full")[0])
         self.assertIn("--dangerously-skip-permissions", command("claude", "", None, "p", "full")[0])
+
+
+class ToolLineTest(unittest.TestCase):
+    def test_tool_lines_show_what_ran(self):
+        claude = json.dumps({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "name": "Bash", "input": {"command": "pytest -q\n  tests"}}]}})
+        self.assertEqual(list(events("claude", claude)), [("activity", "Bash  pytest -q tests")])
+        opencode = json.dumps({"type": "tool_use", "part": {"tool": "read", "state": {"input": {"path": "a.py"}}}})
+        self.assertEqual(list(events("opencode", opencode)), [("activity", "read  a.py")])
+        codex = json.dumps({"type": "item.completed", "item": {"type": "command_execution",
+                                                                "command": '/bin/bash -lc "ls && cat a"'}})
+        self.assertEqual(list(events("codex", codex)), [("activity", "shell  ls && cat a")])
+        self.assertEqual(tool_line("TodoWrite", {"todos": []}), "TodoWrite")
+        self.assertEqual(shell_command('unbalanced "quote'), 'unbalanced "quote')
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from textual.widgets import Input
+from textual.widgets import Input, Markdown
 
 from . import commands
 from .__main__ import AgentHandler, FolderPicker, ProjectPicker, ProjectScreen, Settings
@@ -46,6 +46,24 @@ class DemoFlow(unittest.IsolatedAsyncioTestCase):
                 reports = [body for author, body in workspace.history(project, "coordinator")
                            if author == "Worker review-1"]
                 self.assertIn("also check tests", reports[-1])
+
+                # Replies render as Markdown; new messages are appended, not re-rendered.
+                chat = app.query_one("#chat")
+                self.assertTrue(chat.query(Markdown))
+                first = chat.children[0]
+                workspace.add(project, "review-1", "Review-1", "## Notes\n\n- **one**\n- [docs](https://example.com)")
+                await pilot.pause(0.4)
+                self.assertIs(chat.children[0], first)
+                self.assertEqual(chat.query(Markdown).last()._markdown.split("\n")[0], "## Notes")
+
+                # Drag-select chat text, then Ctrl+C copies it.
+                copied = []
+                app.copy_to_clipboard = copied.append
+                await pilot.mouse_down(chat, offset=(1, 1))
+                await pilot.hover(chat, offset=(40, 3))
+                await pilot.mouse_up(chat, offset=(40, 3))
+                await pilot.press("ctrl+c")
+                self.assertTrue(copied and copied[0].strip(), copied)
 
                 await pilot.press("shift+tab")
                 self.assertEqual(app.role, "coordinator")
@@ -216,6 +234,14 @@ class DemoFlow(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(workspace.setting("", f"project:{base / 'other'}"), str(base / "other"))
         finally:
             workspace.close()
+
+
+class MarkdownTest(unittest.TestCase):
+    def test_only_real_urls_become_links(self):
+        from .__main__ import markdown_parser
+        html = markdown_parser().render("edit app.py, see https://example.com")
+        self.assertIn('<a href="https://example.com">', html)
+        self.assertNotIn('href="http://app.py"', html)
 
 
 if __name__ == "__main__":

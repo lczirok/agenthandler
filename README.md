@@ -72,6 +72,15 @@ retains its provider and model. Existing coordinator conversations resume when t
 coordinator returns to the same provider and model. Chat transcripts remain visible
 when switching routes.
 
+## Reading and copying
+
+Agent replies render as Markdown (headings, bullets, **bold**, `code`, syntax-highlighted
+code blocks, links in orange). Tool calls show what ran, e.g. `Bash  pytest -q` or
+`Read  src/app.py`. Drag with the mouse to select text and press **Ctrl+C** to copy;
+AgentHandler also hands the text to `wl-copy`, `xclip` or `xsel` when installed, since
+GNOME Terminal and other VTE terminals ignore the terminal clipboard sequence. Your
+terminal's own selection still works with **Shift**+drag. Click a link to open it.
+
 ## Permissions
 
 Agent turns run headless, so nobody can approve an action mid-turn. Each project has

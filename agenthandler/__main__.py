@@ -3,15 +3,17 @@
 import argparse
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import threading
 
+from markdown_it import MarkdownIt
 from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
-from textual.widgets import (DataTable, DirectoryTree, Footer, Input, Markdown, OptionList, RichLog, Static,
+from textual.widgets import (DataTable, DirectoryTree, Footer, Input, Markdown, OptionList, Static,
                              TabbedContent, TabPane, Tree)
 
 from . import commands, knowledge
@@ -20,6 +22,25 @@ from .workspace import DELEGATION, PROVIDERS, Workspace
 
 STATES = {"running": ("●", "yellow"), "done": ("✓", "green"), "failed": ("✗", "red"), "ready": ("○", "dim")}
 AUTHORS = {"You": "bold cyan", "Coordinator": "bold magenta", "Error": "bold red", "Delegated": "bold blue"}
+
+
+def markdown_parser():
+    """GitHub-style Markdown, but only real URLs become links: fuzzy linking turns app.py into a link."""
+    parser = MarkdownIt("gfm-like")
+    parser.linkify.set({"fuzzy_link": False})
+    return parser
+
+
+def message_widgets(author, body):
+    """An author line plus a Markdown body; tool calls are one highlighted line."""
+    if author == "Tool":
+        name, _, detail = body.partition("  ")
+        return [Static(Text.assemble(("▸ ", "dim"), (name, "bold yellow"), (f"  {detail}" if detail else "", "cyan")),
+                       classes="tool")]
+    style = AUTHORS.get(author, "bold green" if author.startswith("Worker") else "bold")
+    if author == "Error":
+        return [Static(Text(author, style), classes="author"), Static(Text(body, "red"))]
+    return [Static(Text(author, style), classes="author"), Markdown(body, parser_factory=markdown_parser)]
 
 
 def route_label(workspace, project, role):
@@ -430,6 +451,14 @@ class AgentHandler(App):
     #knowledge { height: auto; padding: 0 1; border-top: solid $primary-darken-2; }
     #header { height: 1; padding: 0 1; background: $boost; }
     #chat { height: 1fr; padding: 0 1; }
+    #chat .author { margin: 1 0 0 0; }
+    #chat Markdown { margin: 0; padding: 0; }
+    #chat MarkdownBlock { link-color: $accent; link-style: underline; }
+    /* Textual's default headings are underlined and colored like links; make them plain bold titles. */
+    #chat MarkdownH1, #chat MarkdownH2, #chat MarkdownH3, #chat MarkdownH4 {
+        text-style: bold; color: $text; background: transparent; margin: 1 0 0 0; content-align: left top;
+    }
+    #working { height: 1; padding: 0 1; display: none; }
     #hints { height: auto; max-height: 14; background: $boost; border: none; display: none; }
     """
     BINDINGS = [
@@ -450,7 +479,7 @@ class AgentHandler(App):
         super().__init__()
         self.workspace, self.projects = workspace, projects
         self.project, self.role = projects[0], "coordinator"
-        self.nodes, self.shown, self.completions, self.models = {}, None, [], {}
+        self.nodes, self.shown, self.rendered, self.completions, self.models = {}, None, [], [], {}
 
     def compose(self) -> ComposeResult:
         with Horizontal():
@@ -459,7 +488,8 @@ class AgentHandler(App):
                 yield Static(id="knowledge")
             with Vertical():
                 yield Static(id="header")
-                yield RichLog(id="chat", wrap=True, markup=False)
+                yield VerticalScroll(id="chat")
+                yield Static(Text("● working…", "yellow"), id="working")
                 yield OptionList(id="hints")
                 yield Input(id="message", placeholder="Message the selected agent · / for commands")
         yield Footer()
@@ -528,27 +558,43 @@ class AgentHandler(App):
         self.query_one("#header", Static).update(Text.assemble(
             (f"{project.name} › ", "dim"), (role, "bold"), f"  {route_label(workspace, project, role)}  ",
             (f"{icon} {status}", style)))
-        signature = key, len(rows), rows[-1:], len(live), key in workspace.active
-        if signature == self.shown:
-            return
-        self.shown = signature
-        # shortcut: redraws the whole transcript on every change; append-only writes if long chats get slow
-        chat = self.query_one(RichLog)
-        chat.clear()
-        if not rows and not live:
-            chat.write(Text("Type a message to start.", "dim"))
+        self.query_one("#working", Static).display = key in workspace.active
+        items = []
         for author, body in rows + live:
             if author == "Coordinator":
                 body = DELEGATION.sub("", body).strip()
-                if not body:
+            if body.strip():
+                items.append((author, body))
+        chat = self.query_one("#chat", VerticalScroll)
+        if key == self.shown and self.rendered and items[:len(self.rendered)] == self.rendered:
+            new = items[len(self.rendered):]  # only append; a full rebuild would lose the reader's place
+            if not new:
+                return
+            follow = chat.scroll_y >= chat.max_scroll_y - 2
+        else:
+            if key == self.shown and items == self.rendered:
+                return
+            chat.remove_children()
+            new, follow = items, True
+            if not items:
+                chat.mount(Static(Text("Type a message to start.", "dim")))
+        self.shown, self.rendered = key, items
+        chat.mount_all([widget for author, body in new for widget in message_widgets(author, body)])
+        if follow:
+            chat.call_after_refresh(chat.scroll_end, animate=False)
+
+    def copy_to_clipboard(self, text):
+        super().copy_to_clipboard(text)  # OSC 52, for terminals that support it
+        # VTE terminals (GNOME Terminal, Ptyxis) ignore OSC 52, so also use the desktop clipboard tool.
+        for tool in (["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]):
+            if shutil.which(tool[0]):
+                try:
+                    subprocess.run(tool, input=text, text=True, timeout=3,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    break
+                except (OSError, subprocess.TimeoutExpired):
                     continue
-            if author == "Tool":
-                chat.write(Text(f"  ▸ {body}", "dim"))
-                continue
-            chat.write(Text(author, AUTHORS.get(author, "bold green" if author.startswith("Worker") else "bold")))
-            chat.write(Text(body + "\n"))
-        if key in workspace.active:
-            chat.write(Text("● working…", "yellow"))
+        self.notify(f"Copied {len(text)} characters.")
 
     def on_tree_node_selected(self, event):
         project, role = event.node.data
@@ -708,7 +754,7 @@ class AgentHandler(App):
         self.notify("Interrupt sent." if sent else "No running turn to interrupt.")
 
     def action_scroll(self, direction):
-        chat = self.query_one(RichLog)
+        chat = self.query_one("#chat", VerticalScroll)
         chat.scroll_page_down() if direction > 0 else chat.scroll_page_up()
 
 
