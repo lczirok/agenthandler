@@ -66,11 +66,19 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write      # keyless signing for the attestation
+      attestations: write
     steps:
       - uses: actions/download-artifact@v4
         with:
           name: deb
+      - name: Checksums
+        run: sha256sum agenthandler_*_all.deb > SHA256SUMS
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: agenthandler_*_all.deb
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" agenthandler_*_all.deb --repo "$GITHUB_REPOSITORY" --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" agenthandler_*_all.deb SHA256SUMS --repo "$GITHUB_REPOSITORY" --generate-notes

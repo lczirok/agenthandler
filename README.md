@@ -17,6 +17,10 @@ Debian / Ubuntu: download the `.deb` from the
 sudo apt install ./agenthandler_*_all.deb
 ```
 
+To check the download first: `sha256sum -c SHA256SUMS` (both files from the release),
+and, with the GitHub CLI, `gh attestation verify agenthandler_*_all.deb --repo lczirok/agenthandler`
+to confirm it was built by this repository's release workflow.
+
 Anywhere else:
 
 ```sh
