@@ -17,6 +17,11 @@ Debian / Ubuntu: download the `.deb` from the
 sudo apt install ./agenthandler_*_all.deb
 ```
 
+If apt prints "Download is performed unsandboxed as root … couldn't be accessed by
+user '_apt'", the install still worked: apt could not read the file inside your private
+home folder with its restricted user and read it as root instead. Install from `/tmp`
+to avoid the notice.
+
 To check the download first: `sha256sum -c SHA256SUMS` (both files from the release),
 and, with GitHub CLI 2.49 or newer, `gh attestation verify agenthandler_*_all.deb --repo lczirok/agenthandler`
 to confirm it was built by this repository's release workflow.
