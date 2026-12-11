@@ -425,8 +425,8 @@ class ProjectPicker(ModalScreen):
 class AgentHandler(App):
     TITLE = "AgentHandler"
     CSS = """
-    #side { width: 46; border-right: solid $primary-darken-2; }
-    #agents { height: 1fr; }
+    #side { width: 62; border-right: solid $primary-darken-2; }
+    #agents { height: 1fr; scrollbar-size-horizontal: 0; }
     #knowledge { height: auto; padding: 0 1; border-top: solid $primary-darken-2; }
     #header { height: 1; padding: 0 1; background: $boost; }
     #chat { height: 1fr; padding: 0 1; }

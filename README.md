@@ -1,5 +1,7 @@
 # AgentHandler
 
+![AgentHandler with three projects: each coordinator's workers on Claude Code, Codex and OpenCode with their models and status, and a running worker's live conversation](docs/screenshot.png)
+
 A local Linux TUI for project coordinators and their workers. Each provider runs
 through its own installed CLI (Claude Code, Codex, OpenCode) and your own accounts. No
 containers or always-running app service.
@@ -8,9 +10,22 @@ containers or always-running app service.
 
 Requires Python 3.10+ and at least one provider CLI on `PATH`.
 
+Debian / Ubuntu: download the `.deb` from the
+[latest release](https://github.com/lczirok/agenthandler/releases/latest), then
+
+```sh
+sudo apt install ./agenthandler_*_all.deb
+```
+
+Anywhere else:
+
 ```sh
 pipx install git+https://github.com/lczirok/agenthandler
 ```
+
+To build the `.deb` yourself: `scripts/build-deb.sh` (needs `dpkg-deb`). Pushing a
+`vX.Y.Z` tag that matches `pyproject.toml` builds it in GitHub Actions, installs it
+on Ubuntu 22.04 and 24.04, and attaches it to a GitHub release.
 
 ## Try it
 

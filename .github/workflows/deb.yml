@@ -1,0 +1,64 @@
+name: deb
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"  # oldest supported: bundles the backports 3.10 needs
+      - name: Test
+        run: |
+          python -m pip install --quiet .
+          python -m unittest agenthandler.test_providers agenthandler.test_knowledge agenthandler.test_app
+      - name: Check tag matches pyproject version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          version=$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          test "v$version" = "$GITHUB_REF_NAME" || { echo "Tag $GITHUB_REF_NAME != pyproject $version"; exit 1; }
+      - name: Build .deb
+        run: scripts/build-deb.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deb
+          path: dist/*.deb
+
+  install:
+    needs: build
+    strategy:
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]  # Python 3.10 and 3.12
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: deb
+      - name: Install with apt and run
+        run: |
+          sudo apt-get install -y ./agenthandler_*_all.deb
+          agenthandler --help
+          cd /tmp && PYTHONPATH=/usr/lib/agenthandler /usr/bin/python3 -m unittest \
+            agenthandler.test_providers agenthandler.test_knowledge agenthandler.test_app
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: install
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: deb
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" agenthandler_*_all.deb --repo "$GITHUB_REPOSITORY" --generate-notes
