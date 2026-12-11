@@ -10,7 +10,7 @@ from unittest import mock
 from textual.widgets import Input, Markdown
 
 from . import commands
-from .__main__ import AgentHandler, FolderPicker, MessageBox, ProjectPicker, ProjectScreen, Settings
+from .__main__ import AgentHandler, ContextMenu, FolderPicker, MessageBox, ProjectPicker, ProjectScreen, Settings
 from .workspace import Workspace
 
 
@@ -206,6 +206,22 @@ class DemoFlow(unittest.IsolatedAsyncioTestCase):
                 await command("/nope")
                 self.assertEqual(field.value, "/nope")  # kept so it can be fixed
 
+                await command("/new reviewer codex gpt-x")
+                self.assertEqual(app.role, "reviewer")
+                self.assertEqual(workspace.route(project, "reviewer"), ("codex", "gpt-x"))
+                await command("/new reviewer")
+                self.assertEqual(field.value, "/new reviewer")  # duplicate, kept to fix
+                await command("/new Bad_Name")
+                self.assertEqual(field.value, "/new Bad_Name")
+                await command("/new coordinator")
+                self.assertEqual(field.value, "/new coordinator")
+                await pilot.press("f5")
+                self.assertEqual(field.value, "/new ")
+                await command("hi reviewer")
+                await settle(app, pilot, lambda: not workspace.active)
+                self.assertIn("hi reviewer", workspace.prompt(project, "reviewer", "You", "x", False))
+                app.select(project, "coordinator")
+
                 # After a switch the new session gets the earlier transcript.
                 await command("hello there")
                 await settle(app, pilot, lambda: not workspace.active)
@@ -215,6 +231,63 @@ class DemoFlow(unittest.IsolatedAsyncioTestCase):
         finally:
             workspace.close()
 
+
+    async def test_close_and_menu(self):
+        first, second = Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp())
+        workspace = Workspace(":memory:", demo=True)
+        app = AgentHandler(workspace, [first])
+        try:
+            async with app.run_test(size=(140, 40)) as pilot:
+                field = app.query_one("#message", MessageBox)
+
+                async def command(text):
+                    field.value = text
+                    await pilot.press("enter")
+                    await pilot.pause(0.3)
+
+                await command("/new helper")
+                await command("hello helper")
+                await settle(app, pilot, lambda: not workspace.active)
+                await command("/close")
+                self.assertEqual((app.role, workspace.agents(first)), ("coordinator", ["coordinator"]))
+                self.assertNotIn((first, "helper"), app.nodes)
+                self.assertTrue(workspace.history(first, "helper"))  # chat kept
+                await command("/close")
+                self.assertEqual(field.value, "/close")  # coordinator cannot be closed
+
+                # Right click: line 0 is the project, line 1 its coordinator.
+                await command("/new again")
+                await pilot.click("#agents", offset=(5, 0), button=3)
+                await pilot.pause(0.2)
+                self.assertIsInstance(app.screen, ContextMenu)
+                self.assertEqual((app.project, app.role), (first, "coordinator"))
+                self.assertEqual(len(app.screen.items), 2)  # New agent, Close project
+                await pilot.press("escape")
+                await pilot.pause(0.2)
+                await pilot.click("#agents", offset=(5, 2), button=3)
+                await pilot.pause(0.2)
+                self.assertEqual(app.role, "again")
+                self.assertEqual([action for _, action in app.screen.items], ["new", "agent"])
+                await pilot.press("down", "enter")  # Close agent
+                await pilot.pause(0.3)
+                self.assertEqual((app.role, workspace.agents(first)), ("coordinator", ["coordinator"]))
+                await pilot.press("f6")
+                await pilot.pause(0.2)
+                await pilot.press("enter")  # New agent
+                await pilot.pause(0.2)
+                self.assertEqual(field.value, "/new ")
+
+                # The last open project cannot be closed; with two, closing persists.
+                app.close_project(first)
+                self.assertEqual(app.projects, [first])
+                app.open_project(second)
+                app.close_project(first)
+                await pilot.pause(0.2)
+                self.assertEqual((app.projects, app.project), ([second], second))
+                self.assertEqual(workspace.setting("", f"closed:{first}"), "1")
+                self.assertEqual(workspace.setting("", f"project:{first}"), "")
+        finally:
+            workspace.close()
 
     async def test_project_picker(self):
         first, second, base = (Path(tempfile.mkdtemp()) for _ in range(3))

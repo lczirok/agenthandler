@@ -65,8 +65,9 @@ class Workspace:
     def agents(self, project):
         rows = self.db.execute(
             "SELECT name FROM workers WHERE project=? UNION "
-            "SELECT DISTINCT role FROM messages WHERE project=? AND role!='coordinator' ORDER BY 1",
-            (str(project), str(project)),
+            "SELECT DISTINCT role FROM messages WHERE project=? AND role!='coordinator' "
+            "AND 'closed:' || role NOT IN (SELECT name FROM settings WHERE project=?) ORDER BY 1",
+            (str(project), str(project), str(project)),
         )
         return ["coordinator", *(row[0] for row in rows)]
 
@@ -281,6 +282,13 @@ class Workspace:
             self.add(project, "coordinator", f"Worker {role}", error or reply or "No response received.")
         self.start(project, role)
 
+    def add_workers(self, project, workers):
+        with self.db:
+            self.db.executemany("DELETE FROM settings WHERE project=? AND name=?",
+                                ((str(project), f"closed:{name}") for name, _, _ in workers))
+            self.db.executemany("INSERT OR IGNORE INTO workers VALUES (?, ?, ?, ?)",
+                                ((str(project), name, provider, model) for name, provider, model in workers))
+
     def delegate(self, project, reply):
         for block in DELEGATION.findall(reply):
             try:
@@ -312,12 +320,22 @@ class Workspace:
             except (ValueError, OSError, AttributeError) as error:
                 self.add(project, "coordinator", "Error", f"Invalid delegation: {error}")
                 continue
-            with self.db:
-                self.db.executemany("INSERT OR IGNORE INTO workers VALUES (?, ?, ?, ?)",
-                                    ((str(project), name, provider, model) for name, provider, model, _ in jobs))
+            self.add_workers(project, [(name, provider, model) for name, provider, model, _ in jobs])
             for name, provider, _, task in jobs:
                 self.add(project, "coordinator", "Delegated", f"{name} ({provider}): {task}")
                 self.submit(project, name, task, "Coordinator")
+
+    def halt(self, project, role):
+        """Drop the queued messages for ROLE and stop its running turn."""
+        self.pending[project, role].clear()
+        self.interrupt(project, role)
+
+    def close_agent(self, project, name):
+        """Remove a worker from the sidebar; its chat stays in the messages table."""
+        self.halt(project, name)
+        with self.db:
+            self.db.execute("DELETE FROM workers WHERE project=? AND name=?", (str(project), name))
+        self.save_setting(project, f"closed:{name}", "1")
 
     def interrupt(self, project, role):
         with self.lock:

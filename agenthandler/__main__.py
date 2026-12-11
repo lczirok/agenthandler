@@ -470,6 +470,65 @@ class ProjectPicker(ModalScreen):
         self.dismiss()
 
 
+class AgentTree(Tree):
+    def on_click(self, event):
+        if event.button == 3:
+            event.prevent_default()  # a right click opens the menu; it must not also expand or select
+
+
+class ContextMenu(ModalScreen):
+    """Small popup list near AT (x, y), or centered; dismisses with the chosen key."""
+    BINDINGS = [("escape", "dismiss", "Close")]
+    CSS = """
+    ContextMenu { align: center middle; }
+    #menu { width: 24; height: auto; border: round $accent; background: $surface; }
+    """
+
+    def __init__(self, items, at=None):
+        super().__init__()
+        self.items, self.at = items, at
+
+    def compose(self) -> ComposeResult:
+        yield OptionList(*(label for label, _ in self.items), id="menu")
+
+    def on_mount(self):
+        menu = self.query_one("#menu", OptionList)
+        if self.at:
+            self.styles.align = "left", "top"
+            x, y = self.at
+            menu.styles.offset = (max(0, min(x, self.app.size.width - 26)),
+                                  max(0, min(y, self.app.size.height - len(self.items) - 2)))
+        menu.focus()
+
+    def on_option_list_option_selected(self, event):
+        event.stop()
+        self.dismiss(self.items[event.option_index][1])
+
+    def on_click(self, event):
+        if event.widget is self:
+            self.dismiss(None)
+
+
+class Confirm(ModalScreen):
+    BINDINGS = [("y", "answer(True)", "Yes"), ("n,escape", "answer(False)", "No")]
+    CSS = """
+    Confirm { align: center middle; }
+    #box { width: 70; height: auto; border: round $accent; padding: 1 2; background: $surface; }
+    """
+
+    def __init__(self, question):
+        super().__init__()
+        self.question = question
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="box"):
+            yield Static(self.question)
+            yield Footer()
+
+    def action_answer(self, yes):
+        self.dismiss(yes)
+
+
 class AgentHandler(App):
     TITLE = "AgentHandler"
     CSS = """
@@ -495,6 +554,8 @@ class AgentHandler(App):
         Binding("f2", "projects", "Projects"),
         Binding("f3", "settings", "Settings"),
         Binding("f4", "project", "Skills & memory"),
+        Binding("f5", "new_agent", "New agent"),
+        Binding("f6", "menu", "Menu"),
         Binding("f8", "interrupt", "Interrupt"),
         Binding("up", "hint(-1)", show=False),
         Binding("down", "hint(1)", show=False),
@@ -512,7 +573,7 @@ class AgentHandler(App):
     def compose(self) -> ComposeResult:
         with Horizontal():
             with Vertical(id="side"):
-                yield Tree("Projects", id="agents")
+                yield AgentTree("Projects", id="agents")
                 yield Static(id="knowledge")
             with Vertical():
                 yield Static(id="header")
@@ -539,7 +600,75 @@ class AgentHandler(App):
         if path not in self.projects:
             self.projects.append(path)
             self.workspace.save_setting("", f"project:{path}", str(path))
+            with self.workspace.db:
+                self.workspace.db.execute("DELETE FROM settings WHERE project='' AND name=?", (f"closed:{path}",))
         self.select(path, "coordinator")
+
+    def ask(self, question, then):
+        self.push_screen(Confirm(question), lambda yes: then() if yes else None)
+
+    def close_agent(self, project, name):
+        def close():
+            self.workspace.close_agent(project, name)
+            self.nodes.pop((project, name)).remove()
+            self.select(project, "coordinator")
+            self.notify(f"Closed {name}. Its chat is kept.")
+        if (project, name) in self.workspace.active:
+            self.ask(f"{name} is running. Stop it and close it? (y/n)", close)
+        else:
+            close()
+
+    def close_project(self, project):
+        if len(self.projects) == 1:
+            return self.notify("This is the only open project; open another first.", severity="error")
+
+        def close():
+            for role in self.workspace.agents(project):
+                self.workspace.halt(project, role)
+            self.projects.remove(project)
+            with self.workspace.db:
+                self.workspace.db.execute("DELETE FROM settings WHERE project='' AND name=?", (f"project:{project}",))
+            self.workspace.save_setting("", f"closed:{project}", "1")  # keeps the default cwd project closed too
+            self.nodes.pop((project, None)).remove()  # its agent nodes go with it
+            for key in [key for key in self.nodes if key[0] == project]:
+                del self.nodes[key]
+            self.select(self.projects[0], "coordinator")
+            self.notify(f"Closed {project.name}. Its files are untouched.")
+        if any((project, role) in self.workspace.active for role in self.workspace.agents(project)):
+            self.ask(f"Agents in {project.name} are running. Stop them and close the project? (y/n)", close)
+        else:
+            close()
+
+    def show_menu(self, node, at=None):
+        project, role = node.data
+        self.select(project, role or "coordinator")
+        items = [("New agent", "new")]
+        if role is None:
+            items.append(("Close project", "project"))
+        elif role != "coordinator":
+            items.append(("Close agent", "agent"))
+
+        def chosen(action):
+            if action == "new":
+                self.action_new_agent()
+            elif action == "agent":
+                self.close_agent(project, role)
+            elif action == "project":
+                self.close_project(project)
+        self.push_screen(ContextMenu(items, at), chosen)
+
+    def action_menu(self):
+        node = self.query_one(Tree).cursor_node
+        if node is not None and node.data is not None:
+            self.show_menu(node)
+
+    def on_click(self, event):
+        tree = self.query_one(Tree)
+        if event.button == 3 and event.widget is tree:
+            node = tree.get_node_at_line(tree.scroll_offset.y + event.y)
+            if node is not None and node.data is not None:
+                event.stop()
+                self.show_menu(node, (event.screen_x, event.screen_y))
 
     def refresh_knowledge(self):
         project = self.project
@@ -780,6 +909,12 @@ class AgentHandler(App):
                 self.call_from_thread(done)
         self.run_worker(work, thread=True)
 
+    def action_new_agent(self):
+        field = self.query_one("#message", MessageBox)
+        field.value = "/new "
+        field.focus()
+        field.cursor_position = len(field.value)
+
     def action_interrupt(self):
         sent = self.workspace.interrupt(self.project, self.role)
         self.notify("Interrupt sent." if sent else "No running turn to interrupt.")
@@ -812,6 +947,9 @@ def main():
                 "SELECT value FROM settings WHERE project='' AND name LIKE 'project:%' ORDER BY value"
             )
             projects.extend(path for (value,) in saved if (path := Path(value)).is_dir() and path not in projects)
+            closed = {name for (name,) in workspace.db.execute(
+                "SELECT name FROM settings WHERE project='' AND name LIKE 'closed:%'")}
+            projects = [path for path in projects if f"closed:{path}" not in closed] or projects[:1]
         AgentHandler(workspace, projects).run()
     finally:
         workspace.close()

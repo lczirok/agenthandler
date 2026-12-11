@@ -102,6 +102,8 @@ Commands act on the selected agent and project.
 
 | Command | Does |
 | --- | --- |
+| `/new NAME [PROVIDER] [MODEL]` | Start a new agent in this project that you talk to directly (F5); provider defaults to claude |
+| `/close [NAME]` | Close a worker (default: the selected one); its chat history is kept |
 | `/model ID` | Switch the selected agent's model (`default` = CLI default) |
 | `/provider NAME [MODEL]` | Switch the selected agent to claude, codex or opencode |
 | `/default PROVIDER [MODEL]` | Model new workers get for that provider |
@@ -124,7 +126,12 @@ session for the new provider and model and receives the recent conversation.
 Ask the coordinator to delegate, optionally specifying providers and roles, for
 example "Have Claude review the architecture and have two DeepSeek workers check
 the frontend and tests independently." Workers appear when the coordinator submits
-its delegation. They can be reused by name. Tab and Shift+Tab select an agent,
+its delegation. They can be reused by name. To skip the coordinator, press F5 (or
+type `/new NAME`) to start an agent yourself; it is selected, and your next message goes to it.
+Right-click an agent or project in the sidebar (or press F6 on the highlighted one)
+for a menu: **New agent**, **Close agent** (workers) or **Close project**. Closing
+asks first if something is running, never touches files, and a closed project stays
+closed on the next start. Tab and Shift+Tab select an agent,
 F2 (or `/project`) opens the project picker: switch between open projects, browse
 folders from your home directory (**o** opens the highlighted one, **n** makes a new folder
 in it), or type any path; a missing folder is created after a second Enter. Page Up and Page Down scroll. Enter sends a message; Shift+Enter (or Ctrl+J) starts a new line, and long messages wrap as you type.

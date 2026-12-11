@@ -5,9 +5,11 @@ from pathlib import Path
 
 from . import knowledge
 from .providers import ACCESS, AUTH_COMMANDS
-from .workspace import PROVIDERS
+from .workspace import PROVIDERS, WORKER_NAME
 
 COMMANDS = {
+    "new": ("/new NAME [PROVIDER] [MODEL]", "start a new agent in this project you talk to directly"),
+    "close": ("/close [NAME]", "close a worker (default: the selected one); its chat is kept"),
     "model": ("/model ID", "switch the selected agent's model (default = CLI default)"),
     "provider": ("/provider NAME [MODEL]", "switch the selected agent to claude, codex or opencode"),
     "default": ("/default PROVIDER [MODEL]", "model new workers get for that provider"),
@@ -23,7 +25,7 @@ COMMANDS = {
     "settings": ("/settings", "connections, default models, coordinator"),
     "interrupt": ("/interrupt", "stop the selected agent's current turn"),
 }
-REQUIRED = {"model": 1, "provider": 1, "default": 1, "login": 1, "skill": 2, "remember": 1}
+REQUIRED = {"new": 1, "model": 1, "provider": 1, "default": 1, "login": 1, "skill": 2, "remember": 1}
 SKILL_ACTIONS = {"load": "load into this project", "off": "offload from this project",
                  "add": "add from a folder path or git URL, then load", "new": "create one and open it in $EDITOR"}
 
@@ -31,14 +33,17 @@ SKILL_ACTIONS = {"load": "load into this project", "off": "offload from this pro
 def options(app, head, done):
     """Values for the next argument, as (value, note) pairs."""
     project = app.project
-    if head in ("provider", "default", "login", "test") and not done:
+    if head in ("provider", "default", "login", "test") and not done or head == "new" and len(done) == 1:
         return [(name, "") for name in PROVIDERS]
+    if head == "close" and not done:
+        return [(name, "") for name in app.workspace.agents(project)[1:]]
     if head == "login" and done == ["opencode"]:
         return [("deepseek", "API key"), ("openai", ""), ("anthropic", "")]
     if head == "permissions" and not done:
         return list(ACCESS.items())
-    if (head == "model" and not done) or (head in ("provider", "default") and len(done) == 1):
-        provider = done[0] if done else app.workspace.route(project, app.role)[0]
+    if (head == "model" and not done) or (head in ("provider", "default") and len(done) == 1) \
+            or (head == "new" and len(done) == 2):
+        provider = done[-1] if done and head != "model" else app.workspace.route(project, app.role)[0]
         return [("default", "CLI default"), *((model, "") for model in app.model_list(provider))]
     if head == "skill" and not done:
         return list(SKILL_ACTIONS.items())
@@ -86,6 +91,24 @@ def run(app, text):
         if len(args) != 1:
             raise ValueError("Usage: /model ID   (Tab completes, 'default' = CLI default)")
         return switch(app, workspace.route(project, app.role)[0], args[0])
+    if head == "new":
+        if not 1 <= len(args) <= 3 or (len(args) > 1 and args[1] not in PROVIDERS):
+            raise ValueError("Usage: /new NAME [claude|codex|opencode] [MODEL]")
+        name, provider = args[0], args[1] if len(args) > 1 else "claude"
+        if not WORKER_NAME.fullmatch(name) or name == "coordinator":
+            raise ValueError(f"{name!r} is not a valid agent name (lowercase letters, digits, '-'; max 32).")
+        if name in workspace.agents(project):
+            raise ValueError(f"An agent named {name} already exists.")
+        model = args[2] if len(args) > 2 else workspace.setting(project, f"model:{provider}")
+        workspace.add_workers(project, [(name, provider, "" if model == "default" else model)])
+        app.select(project, name)
+        return f"{name} ({provider}) is ready; your next message goes to it."
+    if head == "close":
+        name = args[0] if args else app.role
+        if len(args) > 1 or name not in workspace.agents(project)[1:]:
+            raise ValueError("Usage: /close [WORKER]   (the coordinator cannot be closed)")
+        app.close_agent(project, name)
+        return ""
     if head == "provider":
         if not 1 <= len(args) <= 2 or args[0] not in PROVIDERS:
             raise ValueError("Usage: /provider claude|codex|opencode [MODEL]")
