@@ -18,7 +18,7 @@ sudo apt install ./agenthandler_*_all.deb
 ```
 
 To check the download first: `sha256sum -c SHA256SUMS` (both files from the release),
-and, with the GitHub CLI, `gh attestation verify agenthandler_*_all.deb --repo lczirok/agenthandler`
+and, with GitHub CLI 2.49 or newer, `gh attestation verify agenthandler_*_all.deb --repo lczirok/agenthandler`
 to confirm it was built by this repository's release workflow.
 
 Anywhere else:
