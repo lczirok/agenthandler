@@ -618,6 +618,11 @@ class AgentHandler(App):
         else:
             close()
 
+    def renamed(self, project, old, new):
+        self.nodes[project, new] = self.nodes.pop((project, old))
+        self.nodes[project, new].data = (project, new)
+        self.select(project, new if self.role == old and self.project == project else self.role)
+
     def close_project(self, project):
         if len(self.projects) == 1:
             return self.notify("This is the only open project; open another first.", severity="error")
@@ -646,11 +651,13 @@ class AgentHandler(App):
         if role is None:
             items.append(("Close project", "project"))
         elif role != "coordinator":
-            items.append(("Close agent", "agent"))
+            items += [("Rename agent", "rename"), ("Close agent", "agent")]
 
         def chosen(action):
             if action == "new":
                 self.action_new_agent()
+            elif action == "rename":
+                self.prefill(f"/rename {role} ")
             elif action == "agent":
                 self.close_agent(project, role)
             elif action == "project":
@@ -910,8 +917,11 @@ class AgentHandler(App):
         self.run_worker(work, thread=True)
 
     def action_new_agent(self):
+        self.prefill("/new ")
+
+    def prefill(self, text):
         field = self.query_one("#message", MessageBox)
-        field.value = "/new "
+        field.value = text
         field.focus()
         field.cursor_position = len(field.value)
 

@@ -267,8 +267,8 @@ class DemoFlow(unittest.IsolatedAsyncioTestCase):
                 await pilot.click("#agents", offset=(5, 2), button=3)
                 await pilot.pause(0.2)
                 self.assertEqual(app.role, "again")
-                self.assertEqual([action for _, action in app.screen.items], ["new", "agent"])
-                await pilot.press("down", "enter")  # Close agent
+                self.assertEqual([action for _, action in app.screen.items], ["new", "rename", "agent"])
+                await pilot.press("down", "down", "enter")  # Close agent
                 await pilot.pause(0.3)
                 self.assertEqual((app.role, workspace.agents(first)), ("coordinator", ["coordinator"]))
                 await pilot.press("f6")
@@ -286,6 +286,60 @@ class DemoFlow(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((app.projects, app.project), ([second], second))
                 self.assertEqual(workspace.setting("", f"closed:{first}"), "1")
                 self.assertEqual(workspace.setting("", f"project:{first}"), "")
+        finally:
+            workspace.close()
+
+    async def test_rename(self):
+        project = Path(tempfile.mkdtemp())
+        workspace = Workspace(":memory:", demo=True)
+        app = AgentHandler(workspace, [project])
+        try:
+            async with app.run_test(size=(140, 40)) as pilot:
+                field = app.query_one("#message", MessageBox)
+
+                async def command(text):
+                    field.value = text
+                    await pilot.press("enter")
+                    await pilot.pause(0.3)
+
+                await command("/new draft codex gpt-x")
+                await command("/new other")
+                app.select(project, "draft")
+                await command("hello draft")
+                await settle(app, pilot, lambda: not workspace.active)
+                before = workspace.history(project, "draft")
+                await command("/rename final")
+                self.assertEqual((app.role, app.query_one("#agents").cursor_node.data), ("final", (project, "final")))
+                self.assertEqual(workspace.agents(project), ["coordinator", "final", "other"])
+                self.assertEqual(workspace.route(project, "final"), ("codex", "gpt-x"))
+                self.assertEqual([body for _, body in workspace.history(project, "final")], [b for _, b in before])
+                self.assertEqual(workspace.history(project, "draft"), [])
+                for bad in ("/rename final other", "/rename Bad_Name", "/rename coordinator"):
+                    await command(bad)
+                    self.assertEqual(field.value, bad)  # rejected, kept to fix
+                    field.value = ""
+                await command("/rename other another")  # a named one
+                self.assertIn("another", workspace.agents(project))
+                await command("/rename coordinator zed")
+                self.assertEqual(workspace.agents(project)[0], "coordinator")
+                self.assertEqual(field.value, "/rename coordinator zed")
+                field.value = ""
+
+                workspace.active[project, "final"] = ("x",)  # pretend a turn is running
+                with self.assertRaisesRegex(ValueError, "F8"):
+                    workspace.rename(project, "final", "nope")
+                del workspace.active[project, "final"]
+
+                await command("hello again")  # runs under the new name
+                await settle(app, pilot, lambda: not workspace.active)
+                self.assertIn("hello again", [body for _, body in workspace.history(project, "final")])
+
+                await pilot.click("#agents", offset=(5, 2), button=3)  # final
+                await pilot.pause(0.2)
+                self.assertEqual([action for _, action in app.screen.items], ["new", "rename", "agent"])
+                await pilot.press("down", "enter")
+                await pilot.pause(0.2)
+                self.assertEqual(field.value, "/rename final ")
         finally:
             workspace.close()
 

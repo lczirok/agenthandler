@@ -337,6 +337,33 @@ class Workspace:
             self.db.execute("DELETE FROM workers WHERE project=? AND name=?", (str(project), name))
         self.save_setting(project, f"closed:{name}", "1")
 
+    def rename(self, project, old, new):
+        """Rename a worker everywhere its name is a key. Old coordinator 'Delegated' lines keep the old name."""
+        if old == "coordinator" or old not in self.agents(project):
+            raise ValueError(f"{old} is not a worker.")
+        if not WORKER_NAME.fullmatch(new) or new == "coordinator":
+            raise ValueError(f"{new!r} is not a valid agent name (lowercase letters, digits, '-'; max 32).")
+        if new in self.agents(project) or self.setting(project, f"closed:{new}"):
+            raise ValueError(f"The name {new} is taken by an existing or closed agent.")
+        if (project, old) in self.active or self.pending[project, old]:
+            raise ValueError(f"{old} is busy. Wait for it, or interrupt it with F8, then rename.")
+        key = str(project)
+        with self.db:
+            for sql, args in (
+                ("UPDATE messages SET author=? WHERE project=? AND role=? AND author=?",
+                 (new.capitalize(), key, old, old.capitalize())),
+                ("UPDATE messages SET role=? WHERE project=? AND role=?", (new, key, old)),
+                ("UPDATE messages SET author=? WHERE project=? AND role='coordinator' AND author=?",
+                 (f"Worker {new}", key, f"Worker {old}")),
+                ("UPDATE sessions SET role=? WHERE project=? AND role=?", (new, key, old)),
+                ("UPDATE costs SET role=? WHERE project=? AND role=?", (new, key, old)),
+                ("UPDATE workers SET name=? WHERE project=? AND name=?", (new, key, old)),
+            ):
+                self.db.execute(sql, args)
+        for table in (self.live, self.problems, self.pending):
+            if (project, old) in table:
+                table[project, new] = table.pop((project, old))
+
     def interrupt(self, project, role):
         with self.lock:
             process = self.processes.get((project, role))

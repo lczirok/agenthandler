@@ -10,6 +10,7 @@ from .workspace import PROVIDERS, WORKER_NAME
 COMMANDS = {
     "new": ("/new NAME [PROVIDER] [MODEL]", "start a new agent in this project you talk to directly"),
     "close": ("/close [NAME]", "close a worker (default: the selected one); its chat is kept"),
+    "rename": ("/rename [OLD] NEW", "rename a worker (default: the selected one); its chat is kept"),
     "model": ("/model ID", "switch the selected agent's model (default = CLI default)"),
     "provider": ("/provider NAME [MODEL]", "switch the selected agent to claude, codex or opencode"),
     "default": ("/default PROVIDER [MODEL]", "model new workers get for that provider"),
@@ -25,7 +26,7 @@ COMMANDS = {
     "settings": ("/settings", "connections, default models, coordinator"),
     "interrupt": ("/interrupt", "stop the selected agent's current turn"),
 }
-REQUIRED = {"new": 1, "model": 1, "provider": 1, "default": 1, "login": 1, "skill": 2, "remember": 1}
+REQUIRED = {"new": 1, "rename": 2, "model": 1, "provider": 1, "default": 1, "login": 1, "skill": 2, "remember": 1}
 SKILL_ACTIONS = {"load": "load into this project", "off": "offload from this project",
                  "add": "add from a folder path or git URL, then load", "new": "create one and open it in $EDITOR"}
 
@@ -35,7 +36,7 @@ def options(app, head, done):
     project = app.project
     if head in ("provider", "default", "login", "test") and not done or head == "new" and len(done) == 1:
         return [(name, "") for name in PROVIDERS]
-    if head == "close" and not done:
+    if head == "close" and not done or head == "rename" and not done:
         return [(name, "") for name in app.workspace.agents(project)[1:]]
     if head == "login" and done == ["opencode"]:
         return [("deepseek", "API key"), ("openai", ""), ("anthropic", "")]
@@ -109,6 +110,13 @@ def run(app, text):
             raise ValueError("Usage: /close [WORKER]   (the coordinator cannot be closed)")
         app.close_agent(project, name)
         return ""
+    if head == "rename":
+        if not 1 <= len(args) <= 2:
+            raise ValueError("Usage: /rename [WORKER] NEW")
+        old, new = (app.role, args[0]) if len(args) == 1 else args
+        workspace.rename(project, old, new)
+        app.renamed(project, old, new)
+        return f"{old} is now {new}."
     if head == "provider":
         if not 1 <= len(args) <= 2 or args[0] not in PROVIDERS:
             raise ValueError("Usage: /provider claude|codex|opencode [MODEL]")
