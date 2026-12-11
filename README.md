@@ -9,7 +9,7 @@ containers or always-running app service.
 Requires Python 3.10+ and at least one provider CLI on `PATH`.
 
 ```sh
-pipx install /path/to/agenthandler   # or: pip install --user /path/to/agenthandler
+pipx install git+https://github.com/lczirok/agenthandler
 ```
 
 ## Try it
