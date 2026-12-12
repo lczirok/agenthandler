@@ -10,7 +10,7 @@ from unittest import mock
 from textual.widgets import Input, Markdown
 
 from . import commands
-from .__main__ import AgentHandler, ContextMenu, FolderPicker, MessageBox, ProjectPicker, ProjectScreen, Settings
+from .__main__ import AgentHandler, Confirm, ContextMenu, FolderPicker, MessageBox, ProjectPicker, ProjectScreen, Settings
 from .workspace import Workspace
 
 
@@ -47,15 +47,17 @@ class DemoFlow(unittest.IsolatedAsyncioTestCase):
 
                 await pilot.press("tab")
                 self.assertEqual(app.role, "review-1")
-                app.query_one("#message", MessageBox).value = "also check tests"
-                await pilot.press("enter")
                 # A message sent mid-turn waits; the working line says so and shows the elapsed time.
-                app.query_one("#message", MessageBox).value = "and the docs"
-                await pilot.press("enter")
-                await pilot.pause(0.3)
-                working = str(app.query_one("#working").render())
-                self.assertIn("1 queued", working)
-                self.assertRegex(working, r"working \d+m \d\ds")
+                # Freeze update() so the first turn cannot finish while the second message is sent.
+                with mock.patch.object(workspace, "update"):
+                    app.query_one("#message", MessageBox).value = "also check tests"
+                    await pilot.press("enter")
+                    app.query_one("#message", MessageBox).value = "and the docs"
+                    await pilot.press("enter")
+                    await pilot.pause(0.3)
+                    working = str(app.query_one("#working").render())
+                    self.assertIn("1 queued", working)
+                    self.assertRegex(working, r"working \d+m \d\ds")
                 await settle(app, pilot, lambda: not workspace.active)
                 reports = [body for author, body in workspace.history(project, "coordinator")
                            if author == "Worker review-1"]
@@ -261,7 +263,7 @@ class DemoFlow(unittest.IsolatedAsyncioTestCase):
                 await pilot.pause(0.2)
                 self.assertIsInstance(app.screen, ContextMenu)
                 self.assertEqual((app.project, app.role), (first, "coordinator"))
-                self.assertEqual(len(app.screen.items), 2)  # New agent, Close project
+                self.assertEqual(len(app.screen.items), 3)  # New agent, Close all workers, Close project
                 await pilot.press("escape")
                 await pilot.pause(0.2)
                 await pilot.click("#agents", offset=(5, 2), button=3)
@@ -340,6 +342,78 @@ class DemoFlow(unittest.IsolatedAsyncioTestCase):
                 await pilot.press("down", "enter")
                 await pilot.pause(0.2)
                 self.assertEqual(field.value, "/rename final ")
+        finally:
+            workspace.close()
+
+    async def test_close_keys(self):
+        project = Path(tempfile.mkdtemp())
+        workspace = Workspace(":memory:", demo=True)
+        app = AgentHandler(workspace, [project])
+        try:
+            async with app.run_test(size=(140, 40)) as pilot:
+                field = app.query_one("#message", MessageBox)
+
+                async def press(*keys):
+                    await pilot.press(*keys)
+                    await pilot.pause(0.2)
+
+                async def command(text):
+                    field.value = text
+                    await press("enter")
+
+                def workers():
+                    return workspace.agents(project)[1:]
+
+                for name in ("one", "two", "three"):
+                    await command(f"/new {name}")
+
+                # F9 on the selected worker always asks; "n" keeps it. The message box has focus.
+                app.select(project, "one")
+                await press("f9")
+                self.assertIsInstance(app.screen, Confirm)
+                self.assertIn("one", app.screen.question)
+                await press("f9")  # no second dialog on top
+                await press("n")
+                self.assertNotIsInstance(app.screen, Confirm)
+                self.assertEqual(workers(), ["one", "three", "two"])
+                await press("f9", "y")
+                self.assertEqual((workers(), app.role), (["three", "two"], "coordinator"))
+
+                await press("ctrl+t")  # the coordinator is never marked
+                self.assertEqual(app.marks, set())
+                await command("/new four")
+                for name in ("two", "four"):
+                    app.select(project, name)
+                    await press("ctrl+t")
+                self.assertTrue(str(app.nodes[project, "two"].label).startswith("◆ "))
+                await press("escape")
+                self.assertEqual(app.marks, set())
+                await press("ctrl+t")  # four
+                app.select(project, "two")
+                await press("ctrl+t")
+                app.select(project, "coordinator")
+                await press("f9")
+                self.assertIn("four, two", app.screen.question)
+                await press("y")
+                self.assertEqual((workers(), app.marks), (["three"], set()))
+
+                await command("/new five")
+                app.select(project, "coordinator")
+                await press("f9")
+                self.assertIn("all 2 workers", app.screen.question)
+                await press("y")
+                self.assertEqual(workspace.agents(project), ["coordinator"])
+                await press("f9")  # nothing left: only a notice
+                self.assertNotIsInstance(app.screen, Confirm)
+
+                await command("/new six")
+                await command("/close all")
+                await press("y")
+                self.assertEqual(workspace.agents(project), ["coordinator"])
+
+                field.focus()
+                await press("f6")  # also works while typing
+                self.assertIsInstance(app.screen, ContextMenu)
         finally:
             workspace.close()
 

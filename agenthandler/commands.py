@@ -9,7 +9,7 @@ from .workspace import PROVIDERS, WORKER_NAME
 
 COMMANDS = {
     "new": ("/new NAME [PROVIDER] [MODEL]", "start a new agent in this project you talk to directly"),
-    "close": ("/close [NAME]", "close a worker (default: the selected one); its chat is kept"),
+    "close": ("/close [NAME|all]", "close a worker (default: the selected one) or all; chats are kept"),
     "rename": ("/rename [OLD] NEW", "rename a worker (default: the selected one); its chat is kept"),
     "model": ("/model ID", "switch the selected agent's model (default = CLI default)"),
     "provider": ("/provider NAME [MODEL]", "switch the selected agent to claude, codex or opencode"),
@@ -36,8 +36,9 @@ def options(app, head, done):
     project = app.project
     if head in ("provider", "default", "login", "test") and not done or head == "new" and len(done) == 1:
         return [(name, "") for name in PROVIDERS]
-    if head == "close" and not done or head == "rename" and not done:
-        return [(name, "") for name in app.workspace.agents(project)[1:]]
+    if head in ("close", "rename") and not done:
+        names = [(name, "") for name in app.workspace.agents(project)[1:]]
+        return [*names, ("all", "every worker")] if head == "close" and names else names
     if head == "login" and done == ["opencode"]:
         return [("deepseek", "API key"), ("openai", ""), ("anthropic", "")]
     if head == "permissions" and not done:
@@ -105,9 +106,12 @@ def run(app, text):
         app.select(project, name)
         return f"{name} ({provider}) is ready; your next message goes to it."
     if head == "close":
+        if args == ["all"]:
+            app.close_all(project)
+            return ""
         name = args[0] if args else app.role
         if len(args) > 1 or name not in workspace.agents(project)[1:]:
-            raise ValueError("Usage: /close [WORKER]   (the coordinator cannot be closed)")
+            raise ValueError("Usage: /close [WORKER|all]   (the coordinator cannot be closed)")
         app.close_agent(project, name)
         return ""
     if head == "rename":

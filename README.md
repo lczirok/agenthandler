@@ -104,7 +104,7 @@ Commands act on the selected agent and project.
 | --- | --- |
 | `/new NAME [PROVIDER] [MODEL]` | Start a new agent in this project that you talk to directly (F5); provider defaults to claude |
 | `/rename [OLD] NEW` | Rename a worker (default: the selected one); chat, sessions and route carry over. Refused while it is running or has queued messages |
-| `/close [NAME]` | Close a worker (default: the selected one); its chat history is kept |
+| `/close [NAME\|all]` | Close a worker (default: the selected one) or every worker; chat history is kept |
 | `/model ID` | Switch the selected agent's model (`default` = CLI default) |
 | `/provider NAME [MODEL]` | Switch the selected agent to claude, codex or opencode |
 | `/default PROVIDER [MODEL]` | Model new workers get for that provider |
@@ -130,9 +130,12 @@ the frontend and tests independently." Workers appear when the coordinator submi
 its delegation. They can be reused by name. To skip the coordinator, press F5 (or
 type `/new NAME`) to start an agent yourself; it is selected, and your next message goes to it.
 Right-click an agent or project in the sidebar (or press F6 on the highlighted one)
-for a menu: **New agent**, **Rename agent**, **Close agent** (workers) or **Close project**. Closing
+for a menu: **New agent**, **Rename agent**, **Close agent**, **Close all workers** (workers) or **Close project**. Closing
 asks first if something is running, never touches files, and a closed project stays
-closed on the next start. Tab and Shift+Tab select an agent,
+closed on the next start.
+**F9** closes the selected worker after a confirmation; with the coordinator selected
+it offers to close all workers. **Ctrl+T** marks or unmarks a worker (◆) so F9 closes
+every marked one at once; **Escape** clears the marks. Tab and Shift+Tab select an agent,
 F2 (or `/project`) opens the project picker: switch between open projects, browse
 folders from your home directory (**o** opens the highlighted one, **n** makes a new folder
 in it), or type any path; a missing folder is created after a second Enter. Page Up and Page Down scroll. Enter sends a message; Shift+Enter (or Ctrl+J) starts a new line, and long messages wrap as you type.

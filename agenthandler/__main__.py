@@ -78,10 +78,10 @@ def route_label(workspace, project, role):
         return "config error"
 
 
-def agent_label(workspace, project, role):
+def agent_label(workspace, project, role, marked=False):
     icon, style = STATES[workspace.status(project, role)]
     queued = len(workspace.pending[project, role])
-    return Text.assemble((f"{icon} ", style), (role, "bold" if role == "coordinator" else ""),
+    return Text.assemble(("◆ " if marked else "", "bold magenta"), (f"{icon} ", style), (role, "bold" if role == "coordinator" else ""),
                          (f"  {route_label(workspace, project, role)}", "dim"),
                          (f"  +{queued} queued" if queued else "", "yellow"))
 
@@ -522,7 +522,7 @@ class Confirm(ModalScreen):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="box"):
-            yield Static(self.question)
+            yield Static(Text(self.question))
             yield Footer()
 
     def action_answer(self, yes):
@@ -555,8 +555,11 @@ class AgentHandler(App):
         Binding("f3", "settings", "Settings"),
         Binding("f4", "project", "Skills & memory"),
         Binding("f5", "new_agent", "New agent"),
-        Binding("f6", "menu", "Menu"),
+        Binding("f6", "menu", "Menu", priority=True),  # TextArea also uses F6
         Binding("f8", "interrupt", "Interrupt"),
+        Binding("f9", "close", "Close agent"),
+        Binding("ctrl+t", "mark", "Mark"),
+        Binding("escape", "clear_marks", show=False),
         Binding("up", "hint(-1)", show=False),
         Binding("down", "hint(1)", show=False),
         Binding("pageup", "scroll(-1)", show=False, priority=True),
@@ -569,6 +572,7 @@ class AgentHandler(App):
         self.workspace, self.projects = workspace, projects
         self.project, self.role = projects[0], "coordinator"
         self.nodes, self.shown, self.rendered, self.completions, self.models = {}, None, [], [], {}
+        self.marks = set()  # (project, worker) pairs picked for closing together
 
     def compose(self) -> ComposeResult:
         with Horizontal():
@@ -607,10 +611,14 @@ class AgentHandler(App):
     def ask(self, question, then):
         self.push_screen(Confirm(question), lambda yes: then() if yes else None)
 
+    def drop_agent(self, project, name):
+        self.workspace.close_agent(project, name)
+        self.marks.discard((project, name))
+        self.nodes.pop((project, name)).remove()
+
     def close_agent(self, project, name):
         def close():
-            self.workspace.close_agent(project, name)
-            self.nodes.pop((project, name)).remove()
+            self.drop_agent(project, name)
             self.select(project, "coordinator")
             self.notify(f"Closed {name}. Its chat is kept.")
         if (project, name) in self.workspace.active:
@@ -618,9 +626,54 @@ class AgentHandler(App):
         else:
             close()
 
+    def close_agents(self, project, names, title):
+        """Confirm once, naming every agent that will go, then close them all."""
+        def close():
+            for name in names:
+                self.drop_agent(project, name)
+            self.select(project, "coordinator")
+            self.notify(f"Closed {', '.join(names)}. Chats are kept.")
+        running = [name for name in names if (project, name) in self.workspace.active]
+        self.ask(f"{title}\n\nWill close: {', '.join(names)}\n"
+                 f"Running turns will be stopped{': ' + ', '.join(running) if running else ' (none running now)'}. "
+                 "Queued messages are dropped; chats are kept. (y/n)", close)
+
+    def close_all(self, project):
+        names = self.workspace.agents(project)[1:]
+        if not names:
+            return self.notify(f"{project.name} has no workers to close.")
+        self.close_agents(project, names, f"Close all {len(names)} workers in {project.name}?")
+
+    def action_close(self):
+        if isinstance(self.screen, ModalScreen):
+            return
+        project, role = self.project, self.role
+        marked = [name for name in self.workspace.agents(project) if (project, name) in self.marks]
+        if marked:
+            self.close_agents(project, marked, f"Close {len(marked)} marked worker(s)?")
+        elif role != "coordinator":
+            self.close_agents(project, [role], f"Close {role}?")
+        else:
+            self.close_all(project)
+
+    def action_mark(self):
+        if isinstance(self.screen, ModalScreen):
+            return
+        if self.role == "coordinator":
+            return self.notify("The coordinator cannot be marked; select a worker.")
+        self.marks ^= {(self.project, self.role)}
+        self.tick()
+
+    def action_clear_marks(self):
+        if not isinstance(self.screen, ModalScreen):
+            self.marks.clear()
+            self.tick()
+
     def renamed(self, project, old, new):
         self.nodes[project, new] = self.nodes.pop((project, old))
         self.nodes[project, new].data = (project, new)
+        if (project, old) in self.marks:
+            self.marks ^= {(project, old), (project, new)}
         self.select(project, new if self.role == old and self.project == project else self.role)
 
     def close_project(self, project):
@@ -631,6 +684,7 @@ class AgentHandler(App):
             for role in self.workspace.agents(project):
                 self.workspace.halt(project, role)
             self.projects.remove(project)
+            self.marks -= {key for key in self.marks if key[0] == project}
             with self.workspace.db:
                 self.workspace.db.execute("DELETE FROM settings WHERE project='' AND name=?", (f"project:{project}",))
             self.workspace.save_setting("", f"closed:{project}", "1")  # keeps the default cwd project closed too
@@ -649,7 +703,7 @@ class AgentHandler(App):
         self.select(project, role or "coordinator")
         items = [("New agent", "new")]
         if role is None:
-            items.append(("Close project", "project"))
+            items += [("Close all workers", "all"), ("Close project", "project")]
         elif role != "coordinator":
             items += [("Rename agent", "rename"), ("Close agent", "agent")]
 
@@ -660,12 +714,14 @@ class AgentHandler(App):
                 self.prefill(f"/rename {role} ")
             elif action == "agent":
                 self.close_agent(project, role)
+            elif action == "all":
+                self.close_all(project)
             elif action == "project":
                 self.close_project(project)
         self.push_screen(ContextMenu(items, at), chosen)
 
     def action_menu(self):
-        node = self.query_one(Tree).cursor_node
+        node = None if isinstance(self.screen, ModalScreen) else self.query_one(Tree).cursor_node
         if node is not None and node.data is not None:
             self.show_menu(node)
 
@@ -709,7 +765,8 @@ class AgentHandler(App):
             for role in self.workspace.agents(project):
                 if (project, role) not in self.nodes:
                     self.nodes[project, role] = parent.add_leaf("", data=(project, role))
-                self.nodes[project, role].set_label(agent_label(self.workspace, project, role))
+                self.nodes[project, role].set_label(agent_label(self.workspace, project, role,
+                                                              (project, role) in self.marks))
         self.render_chat()
 
     def render_chat(self):
