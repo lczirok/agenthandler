@@ -70,6 +70,96 @@ def message_widgets(author, body):
     return [Static(Text(author, style), classes="author"), Markdown(body, parser_factory=markdown_parser)]
 
 
+class Chat(VerticalScroll):
+    """Cache one agent's chat and initially mount only its most recent messages."""
+
+    TAIL = 20
+
+    def __init__(self, items):
+        self.items = items
+        self.hidden = max(0, len(items) - self.TAIL)
+        self.earlier = Static(classes="earlier", markup=False)
+        self.empty = Static(Text("Type a message to start.", "dim"))
+        self.message_groups = [message_widgets(author, body) for _, author, body in items[self.hidden:]]
+        super().__init__(self.earlier, self.empty, *(widget for group in self.message_groups for widget in group))
+        self.update_earlier()
+        self.empty.display = not items
+
+    def update_earlier(self):
+        self.earlier.display = bool(self.hidden)
+        self.earlier.update(f"▲ {self.hidden} earlier messages · click or PageUp at the top to show")
+
+    def update_messages(self, items):
+        if items == self.items:
+            return
+
+        # Find the retained rows by SQLite ID so identical messages can slide out independently.
+        dropped = len(self.items)
+        if items:
+            dropped = next((index for index, row in enumerate(self.items) if row[0] == items[0][0]), dropped)
+        shared = 0
+        for old, new in zip(self.items[dropped:], items):
+            # A live item can acquire its ID when the turn finishes without changing its text.
+            if old != new and (old[0] is not None or old[1:] != new[1:]):
+                break
+            shared += 1
+
+        if shared:
+            hidden = min(shared, max(0, self.hidden - dropped))
+        else:
+            hidden = max(0, len(items) - self.TAIL)
+        follow = self.scroll_y >= self.max_scroll_y - 2
+        retained_start = max(0, dropped - self.hidden)
+        retained_end = max(0, dropped + shared - self.hidden)
+        retained = self.message_groups[retained_start:retained_end]
+        top_changed = retained_start or bool(self.hidden) != bool(hidden)
+        retained_widget = retained[0][0] if retained and top_changed and not follow else None
+        old_y = retained_widget.virtual_region.y if retained_widget is not None else 0
+        old_scroll = self.scroll_y
+        expired = self.message_groups[:retained_start] + self.message_groups[retained_end:]
+        removed = None
+        if expired:
+            removed = self.remove_children(widget for group in expired for widget in group)
+
+        added = [message_widgets(author, body) for _, author, body in items[max(shared, hidden):]]
+        mounted = self.mount_all(widget for group in added for widget in group)
+        self.items, self.message_groups = items, retained + added
+        if self.hidden != hidden:
+            self.hidden = hidden
+            self.update_earlier()
+        self.empty.display = not items
+        if follow:
+            self.call_next(self.follow_messages, mounted, removed)
+        elif retained_widget is not None:
+            self.call_next(self.restore_reading_position, removed, retained_widget, old_y, old_scroll)
+
+    async def follow_messages(self, mounted, removed):
+        # Markdown mounts its blocks asynchronously, after the message widget is registered.
+        await mounted
+        if removed is not None:
+            await removed
+        self.call_after_refresh(self.scroll_end, animate=False)
+
+    async def restore_reading_position(self, removed, widget, old_y, old_scroll):
+        if removed is not None:
+            await removed
+        self.call_after_refresh(
+            lambda: self.scroll_to(y=old_scroll + widget.virtual_region.y - old_y, animate=False, immediate=True)
+        )
+
+    def show_earlier(self):
+        start = max(0, self.hidden - self.TAIL)
+        earlier = [message_widgets(author, body) for _, author, body in self.items[start:self.hidden]]
+        self.mount_all((widget for group in earlier for widget in group), after=self.earlier)
+        self.message_groups[:0] = earlier
+        self.hidden = start
+        self.update_earlier()
+
+    def on_click(self, event):
+        if event.widget is self.earlier:
+            self.show_earlier()
+
+
 def route_label(workspace, project, role):
     try:
         provider, model = workspace.route(project, role)
@@ -536,12 +626,14 @@ class AgentHandler(App):
     #agents { height: 1fr; scrollbar-size-horizontal: 0; }
     #knowledge { height: auto; padding: 0 1; border-top: solid $primary-darken-2; }
     #header { height: 1; padding: 0 1; background: $boost; }
-    #chat { height: 1fr; padding: 0 1; }
-    #chat .author { margin: 1 0 0 0; }
-    #chat Markdown { margin: 0; padding: 0; }
-    #chat MarkdownBlock { link-color: $accent; link-style: underline; }
+    #chats { height: 1fr; }
+    Chat { height: 1fr; padding: 0 1; }
+    Chat .author { margin: 1 0 0 0; }
+    Chat .earlier { color: $text-muted; }
+    Chat Markdown { margin: 0; padding: 0; }
+    Chat MarkdownBlock { link-color: $accent; link-style: underline; }
     /* Textual's default headings are underlined and colored like links; make them plain bold titles. */
-    #chat MarkdownH1, #chat MarkdownH2, #chat MarkdownH3, #chat MarkdownH4 {
+    Chat MarkdownH1, Chat MarkdownH2, Chat MarkdownH3, Chat MarkdownH4 {
         text-style: bold; color: $text; background: transparent; margin: 1 0 0 0; content-align: left top;
     }
     #working { height: 1; padding: 0 1; display: none; }
@@ -571,7 +663,7 @@ class AgentHandler(App):
         super().__init__()
         self.workspace, self.projects = workspace, projects
         self.project, self.role = projects[0], "coordinator"
-        self.nodes, self.shown, self.rendered, self.completions, self.models = {}, None, [], [], {}
+        self.nodes, self.chats, self.completions, self.models = {}, {}, [], {}
         self.marks = set()  # (project, worker) pairs picked for closing together
 
     def compose(self) -> ComposeResult:
@@ -581,7 +673,7 @@ class AgentHandler(App):
                 yield Static(id="knowledge")
             with Vertical():
                 yield Static(id="header")
-                yield VerticalScroll(id="chat")
+                yield Vertical(id="chats")
                 yield Static(Text("● working…", "yellow"), id="working")
                 yield OptionList(id="hints")
                 yield MessageBox(id="message", placeholder="Message the selected agent · / for commands · Shift+Enter for a new line")
@@ -615,6 +707,8 @@ class AgentHandler(App):
         self.workspace.close_agent(project, name)
         self.marks.discard((project, name))
         self.nodes.pop((project, name)).remove()
+        if chat := self.chats.pop((project, name), None):
+            chat.remove()
 
     def close_agent(self, project, name):
         def close():
@@ -672,6 +766,8 @@ class AgentHandler(App):
     def renamed(self, project, old, new):
         self.nodes[project, new] = self.nodes.pop((project, old))
         self.nodes[project, new].data = (project, new)
+        if chat := self.chats.pop((project, old), None):
+            self.chats[project, new] = chat
         if (project, old) in self.marks:
             self.marks ^= {(project, old), (project, new)}
         self.select(project, new if self.role == old and self.project == project else self.role)
@@ -691,6 +787,8 @@ class AgentHandler(App):
             self.nodes.pop((project, None)).remove()  # its agent nodes go with it
             for key in [key for key in self.nodes if key[0] == project]:
                 del self.nodes[key]
+            for key in [key for key in self.chats if key[0] == project]:
+                self.chats.pop(key).remove()
             self.select(self.projects[0], "coordinator")
             self.notify(f"Closed {project.name}. Its files are untouched.")
         if any((project, role) in self.workspace.active for role in self.workspace.agents(project)):
@@ -734,6 +832,8 @@ class AgentHandler(App):
                 self.show_menu(node, (event.screen_x, event.screen_y))
 
     def refresh_knowledge(self):
+        if not self.is_running:
+            return
         project = self.project
         files = [Text.assemble((f"{'✓' if (project / name).is_file() else '✗'} ", "green" if (project / name).is_file() else "red"),
                                name, "\n") for name in knowledge.FILES]
@@ -772,8 +872,9 @@ class AgentHandler(App):
     def render_chat(self):
         workspace, project, role = self.workspace, self.project, self.role
         key = project, role
-        rows = workspace.history(project, role)
-        live = [("Tool" if kind == "activity" else role.capitalize(), value) for kind, value in workspace.live[key]]
+        rows = workspace.history_rows(project, role)
+        live = [(None, "Tool" if kind == "activity" else role.capitalize(), value)
+                for kind, value in workspace.live[key]]
         status = workspace.status(project, role)
         icon, style = STATES[status]
         self.query_one("#header", Static).update(Text.assemble(
@@ -789,28 +890,20 @@ class AgentHandler(App):
                                          ("  ·  ", "dim"), (last.split("\n")[0][:120], "cyan"),
                                          (f"  ·  {queued} queued, sent when this turn ends" if queued else "", "magenta")))
         items = []
-        for author, body in rows + live:
+        for row_id, author, body in rows + live:
             if author == "Coordinator":
                 body = DELEGATION.sub("", body).strip()
             if body.strip():
-                items.append((author, body))
-        chat = self.query_one("#chat", VerticalScroll)
-        if key == self.shown and self.rendered and items[:len(self.rendered)] == self.rendered:
-            new = items[len(self.rendered):]  # only append; a full rebuild would lose the reader's place
-            if not new:
-                return
-            follow = chat.scroll_y >= chat.max_scroll_y - 2
-        else:
-            if key == self.shown and items == self.rendered:
-                return
-            chat.remove_children()
-            new, follow = items, True
-            if not items:
-                chat.mount(Static(Text("Type a message to start.", "dim")))
-        self.shown, self.rendered = key, items
-        chat.mount_all([widget for author, body in new for widget in message_widgets(author, body)])
-        if follow:
-            chat.call_after_refresh(chat.scroll_end, animate=False)
+                items.append((row_id, author, body))
+        chat = self.chats.get(key)
+        for other in self.chats.values():
+            other.display = other is chat
+        if chat is not None:
+            chat.update_messages(items)
+            return
+        chat = self.chats[key] = Chat(items)
+        self.query_one("#chats").mount(chat)
+        chat.call_after_refresh(chat.scroll_end, animate=False)
 
     def copy_to_clipboard(self, text):
         super().copy_to_clipboard(text)  # OSC 52, for terminals that support it
@@ -827,10 +920,7 @@ class AgentHandler(App):
 
     def on_tree_node_selected(self, event):
         project, role = event.node.data
-        if project != self.project:
-            self.project = project
-            self.refresh_knowledge()
-        self.role = role or "coordinator"
+        self.select(project, role or "coordinator")
         self.query_one("#message", MessageBox).focus()
 
     def send(self, field):
@@ -987,7 +1077,9 @@ class AgentHandler(App):
         self.notify("Interrupt sent." if sent else "No running turn to interrupt.")
 
     def action_scroll(self, direction):
-        chat = self.query_one("#chat", VerticalScroll)
+        chat = self.chats[self.project, self.role]
+        if direction < 0 and chat.scroll_y == 0 and chat.hidden:
+            return chat.show_earlier()
         chat.scroll_page_down() if direction > 0 else chat.scroll_page_up()
 
 

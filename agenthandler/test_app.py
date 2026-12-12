@@ -7,10 +7,10 @@ import tempfile
 import unittest
 from unittest import mock
 
-from textual.widgets import Input, Markdown
+from textual.widgets import Input, Markdown, Tree
 
 from . import commands
-from .__main__ import AgentHandler, Confirm, ContextMenu, FolderPicker, MessageBox, ProjectPicker, ProjectScreen, Settings
+from .__main__ import AgentHandler, Chat, Confirm, ContextMenu, FolderPicker, MessageBox, ProjectPicker, ProjectScreen, Settings
 from .workspace import Workspace
 
 
@@ -23,6 +23,70 @@ async def settle(app, pilot, done):
 
 
 class DemoFlow(unittest.IsolatedAsyncioTestCase):
+    async def test_long_chat_paging_switching_and_retention(self):
+        project = Path(tempfile.mkdtemp())
+        workspace = Workspace(":memory:", demo=True)
+        self.addCleanup(workspace.close)
+        for _ in range(120):
+            workspace.add(project, "coordinator", "You", "Repeated message")
+        workspace.add(project, "review", "You", "Review request")
+        app = AgentHandler(workspace, [project])
+
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            chat = app.chats[project, "coordinator"]
+            original = list(chat.query(Markdown))
+            self.assertEqual(len(original), Chat.TAIL)
+            self.assertEqual(chat.scroll_y, chat.max_scroll_y)
+
+            chat.scroll_home(animate=False)
+            await pilot.pause()
+            await pilot.press("pageup")
+            await pilot.pause()
+            self.assertEqual(len(chat.query(Markdown)), Chat.TAIL * 2)
+            self.assertEqual(chat.hidden, 80)
+            await pilot.click(chat.earlier)
+            self.assertEqual(len(chat.query(Markdown)), Chat.TAIL * 3)
+
+            chat.scroll_to(y=12, animate=False, immediate=True)
+            await pilot.pause()
+            tree = app.query_one(Tree)
+            await pilot.click(tree, offset=(6, app.nodes[project, "review"].line - tree.scroll_offset.y))
+            self.assertEqual(app.role, "review")
+            await pilot.press("shift+tab")
+            self.assertIs(app.chats[project, "coordinator"], chat)
+            self.assertEqual(chat.scroll_y, 12)
+
+            workspace.add(project, "coordinator", "You", "Repeated message")
+            app.tick()
+            await pilot.pause()
+            self.assertEqual(chat.hidden, 59)
+            self.assertIs(list(chat.query(Markdown))[-2], original[-1])
+            self.assertEqual(chat.scroll_y, 12)
+
+            chat.scroll_end(animate=False)
+            await settle(app, pilot, lambda: chat.scroll_y == chat.max_scroll_y)
+            workspace.add(project, "coordinator", "You", "Latest message")
+            app.tick()
+            await settle(app, pilot, lambda: chat.scroll_y == chat.max_scroll_y)
+            self.assertEqual(chat.scroll_y, chat.max_scroll_y)
+            self.assertEqual(chat.query(Markdown).last()._markdown, "Latest message")
+
+            while chat.hidden:
+                chat.show_earlier()
+            await pilot.pause()
+            chat.scroll_to(y=20, animate=False, immediate=True)
+            await pilot.pause()
+            first, second, *_ = chat.query(Markdown)
+            second_y = second.region.y
+            workspace.add(project, "coordinator", "You", "One more message")
+            app.tick()
+            await settle(app, pilot, lambda: first not in chat.children and second.region.y == second_y)
+            self.assertEqual(len(chat.query(Markdown)), 120)
+            self.assertIs(chat.query(Markdown).first(), second)
+            self.assertNotIn(first, chat.children)
+            self.assertEqual(second.region.y, second_y)
+
     async def test_delegate_follow_up_and_settings(self):
         project, home = Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp())
         patcher = mock.patch.dict(os.environ, {"HOME": str(home)})
@@ -65,12 +129,12 @@ class DemoFlow(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("and the docs", reports[-1])  # the queued message ran after
 
                 # Replies render as Markdown; new messages are appended, not re-rendered.
-                chat = app.query_one("#chat")
+                chat = app.chats[project, "review-1"]
                 self.assertTrue(chat.query(Markdown))
-                first = chat.children[0]
+                first = chat.query(Markdown).first()
                 workspace.add(project, "review-1", "Review-1", "## Notes\n\n- **one**\n- [docs](https://example.com)")
                 await pilot.pause(0.4)
-                self.assertIs(chat.children[0], first)
+                self.assertIs(chat.query(Markdown).first(), first)
                 self.assertEqual(chat.query(Markdown).last()._markdown.split("\n")[0], "## Notes")
 
                 # Drag-select chat text, then Ctrl+C copies it.

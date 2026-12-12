@@ -118,8 +118,11 @@ class Workspace:
                             (str(project), role, author, body))
 
     def history(self, project, role, limit=120):
+        return [(author, body) for _, author, body in self.history_rows(project, role, limit)]
+
+    def history_rows(self, project, role, limit=120):
         rows = self.db.execute(
-            "SELECT author, body FROM messages WHERE project=? AND role=? ORDER BY id DESC LIMIT ?",
+            "SELECT id, author, body FROM messages WHERE project=? AND role=? ORDER BY id DESC LIMIT ?",
             (str(project), role, limit),
         )
         return list(reversed(rows.fetchall()))
