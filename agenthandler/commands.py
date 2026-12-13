@@ -180,7 +180,6 @@ def run(app, text):
             raise ValueError("Usage: /compact [NAME]")
         if (project, name) in workspace.active:
             raise ValueError(f"{name} is running. Wait for it or interrupt it first.")
-        workspace.compacting[(project, name)] = True
         workspace.submit(project, name, SUMMARIZE, "System")
         return ""
     if head == "autocompact":

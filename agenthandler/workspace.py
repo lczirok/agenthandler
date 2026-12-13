@@ -146,6 +146,8 @@ class Workspace:
         """Drop ROLE's session rows so its next turn starts fresh; chat history is kept."""
         with self.db:
             self.db.execute("DELETE FROM sessions WHERE project=? AND role=?", (str(project), role))
+            self.db.execute("DELETE FROM settings WHERE project=? AND name=?", (str(project), f"context:{role}"))
+        self.context.pop((project, role), None)
 
     def autocompact_limit(self):
         """The global auto-compact threshold in tokens; 0 means never."""
@@ -162,7 +164,6 @@ class Workspace:
             return
         tokens = self.context_tokens(project, role)
         if tokens is not None and tokens > limit:
-            self.compacting[(project, role)] = True
             self.add(project, role, "System", f"Auto-compacting: context {tokens} tokens passed {limit}.")
             self.submit(project, role, SUMMARIZE, "System")
 
@@ -343,6 +344,8 @@ class Workspace:
         if key in self.active or not self.pending[key]:
             return
         author, message = self.pending[key].popleft()
+        # Only the turn that really carries the summary prompt is a compaction, not one queued before it.
+        self.compacting[key] = author == "System" and message == SUMMARIZE
         try:
             provider, model = self.route(project, role)
             if self.demo:
@@ -482,15 +485,18 @@ class Workspace:
                     process.stdin.close()
                 except BrokenPipeError:
                     pass
-                diagnostics, reported = deque(maxlen=6), False
+                diagnostics, reported, session = deque(maxlen=6), False, None
                 for line in process.stdout:
                     updates = list(providers.events(provider, line))
                     if not updates and not line.lstrip().startswith("{"):
                         diagnostics.append(line.rstrip()[:400])
                     for kind, value in updates:
                         reported = reported or kind == "error"
+                        session = value if kind == "session" else session
                         self.incoming.put((key, kind, value))
                 status = process.wait()
+                if provider == "codex" and (tokens := providers.codex_context(session)) is not None:
+                    self.incoming.put((key, "context", tokens))
                 if status and not reported:  # the CLI's own error event says more than the status
                     detail = "\n".join(diagnostics)
                     self.incoming.put((key, "error", providers.hint(detail) if detail
@@ -547,8 +553,8 @@ class Workspace:
                 self.clear_session(project, role)
                 self.add(project, role, "System",
                          "Compacted: the next message starts a fresh session with the summary.")
-            elif error:
-                self.add(project, role, "Error", error or "Compaction failed.")
+            else:
+                self.add(project, role, "Error", f"Compaction failed, the session is kept: {error or 'no summary received.'}")
             self.start(project, role)
             return
         if error or not reply:
@@ -738,9 +744,11 @@ class Workspace:
                 ("UPDATE children SET role=? WHERE project=? AND role=?", (new, key, old)),
                 ("UPDATE tasks SET owner=? WHERE project=? AND owner=?", (new, key, old)),
                 ("UPDATE workers SET name=? WHERE project=? AND name=?", (new, key, old)),
+                ("UPDATE settings SET name=substr(name, 1, instr(name, ':')) || ? WHERE project=? AND name IN (?, ?)",
+                 (new, key, f"context:{old}", f"summary:{old}")),
             ):
                 self.db.execute(sql, args)
-        for table in (self.live, self.problems, self.pending):
+        for table in (self.live, self.problems, self.pending, self.context):
             if (project, old) in table:
                 table[project, new] = table.pop((project, old))
 

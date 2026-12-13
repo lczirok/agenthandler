@@ -283,14 +283,9 @@ def input_tokens(event):
             return None
         cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
         values = (tokens.get("input"), cache.get("read"), cache.get("write"))
-    elif kind == "turn.completed":  # codex
-        usage = event.get("usage")
-        if not isinstance(usage, dict):
-            return None
-        values = (usage.get("input_tokens"), usage.get("cached_input_tokens"), usage.get("cache_write_input_tokens"))
-    elif kind == "result" or (kind == "assistant" and not event.get("parent_tool_use_id")):
-        # claude: the final result event, or the last top-level assistant message's usage.
-        usage = event.get("usage") if kind == "result" else (event.get("message") or {}).get("usage")
+    elif kind == "assistant" and not event.get("parent_tool_use_id"):
+        # claude: each top-level API call's usage. The result event sums the whole turn, so it is skipped.
+        usage = (event.get("message") or {}).get("usage")
         if not isinstance(usage, dict):
             return None
         values = (usage.get("input_tokens"), usage.get("cache_read_input_tokens"),
@@ -299,6 +294,25 @@ def input_tokens(event):
         return None
     numbers = [value for value in values if isinstance(value, (int, float))]
     return int(sum(numbers)) if numbers else None
+
+
+def codex_context(session):
+    """Input tokens of the last model call in a Codex session, from its rollout file; None if unknown.
+    Codex's turn.completed usage is a running total for the whole session, so it cannot be used."""
+    if not session:
+        return None
+    root = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")) / "sessions"
+    tokens = None
+    for path in root.glob(f"*/*/*/rollout-*-{session}.jsonl"):
+        try:
+            with path.open(errors="replace") as stream:
+                for line in stream:
+                    if '"last_token_usage"' in line:
+                        found = re.search(r'"last_token_usage":\s*\{"input_tokens":\s*(\d+)', line)
+                        tokens = int(found.group(1)) if found else tokens
+        except OSError:
+            return None
+    return tokens  # input_tokens already includes the cached part
 
 
 def events(provider, line):

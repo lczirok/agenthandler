@@ -11,7 +11,7 @@ from concurrent.futures import Future
 from unittest import mock
 
 from .__main__ import project_label
-from .providers import cli_child, command, events, input_tokens, models, shell_command, tool_line
+from .providers import cli_child, codex_context, command, events, input_tokens, models, shell_command, tool_line
 from .workspace import Workspace
 
 
@@ -147,12 +147,74 @@ class ContextTest(unittest.TestCase):
     def contexts(self, provider, line):
         return [value for kind, value in events(provider, line) if kind == "context"]
 
-    def test_each_provider_sums_the_input_the_model_saw(self):
-        self.assertEqual(self.contexts("claude", CLAUDE_RESULT), [22314])    # 2 + 12321 + 9991
-        self.assertEqual(self.contexts("claude", CLAUDE_MESSAGE), [22314])   # the assistant message's usage too
-        self.assertEqual(self.contexts("codex", CODEX_RESULT), [29870])      # 18606 + 11264 + 0
+    def test_each_provider_reports_the_last_calls_input(self):
+        self.assertEqual(self.contexts("claude", CLAUDE_MESSAGE), [22314])   # 2 + 12321 + 9991
         self.assertEqual(self.contexts("opencode", OPENCODE_RESULT), [7575])  # 5655 + 1920 + 0
-        self.assertEqual(input_tokens(json.loads(CLAUDE_RESULT)), 22314)
+        self.assertEqual(input_tokens(json.loads(CLAUDE_MESSAGE)), 22314)
+        # Claude's result and Codex's turn.completed sum the whole turn or session: not a context size.
+        self.assertEqual(self.contexts("claude", CLAUDE_RESULT), [])
+        self.assertEqual(self.contexts("codex", CODEX_RESULT), [])
+
+    def test_codex_context_is_the_last_call_in_its_rollout(self):
+        home = Path(tempfile.mkdtemp())
+        day = home / "sessions/2026/12/13"
+        day.mkdir(parents=True)
+        calls = [{"type": "event_msg", "payload": {"type": "token_count", "info": {
+            "total_token_usage": {"input_tokens": total}, "last_token_usage": {"input_tokens": last}}}}
+            for total, last in ((18637, 18637), (37366, 18729))]
+        (day / "rollout-2026-12-13T21-38-53-abc.jsonl").write_text("".join(json.dumps(c) + "\n" for c in calls))
+        with mock.patch.dict(os.environ, {"CODEX_HOME": str(home)}):
+            self.assertEqual(codex_context("abc"), 18729)
+            self.assertIsNone(codex_context("other"))
+            self.assertIsNone(codex_context(None))
+
+    def test_autocompact_never_takes_over_a_queued_message(self):
+        project = Path(tempfile.mkdtemp())
+        workspace = Workspace(":memory:", demo=True)
+        self.addCleanup(workspace.close)
+        workspace.save_setting("", "autocompact", "1000")
+        key = project, "coordinator"
+        workspace.active[key] = (str(project), "coordinator", "demo", "")
+        workspace.context[key] = 5000
+        workspace.pending[key].append(("You", "next question"))  # sent while the turn ran
+        workspace.live[key].append(("text", "first answer"))
+        workspace.finish(project, "coordinator")
+        self.assertFalse(workspace.compacting[key])  # the user's turn runs first, as a normal turn
+        for _ in range(200):
+            workspace.update()
+            if not workspace.active and not workspace.pending[key]:
+                break
+            time.sleep(0.05)
+        summary = workspace.setting(project, "summary:coordinator")
+        self.assertTrue(summary.startswith("Demo response to: Summarize"), summary)
+        self.assertIsNone(workspace.context_tokens(project, "coordinator"))  # fresh session, no old size
+
+    def test_rename_carries_context_and_summary(self):
+        project = Path(tempfile.mkdtemp())
+        workspace = Workspace(":memory:", demo=True)
+        self.addCleanup(workspace.close)
+        workspace.add_workers(project, [("old", "claude", "")])
+        workspace.save_setting(project, "context:old", "4000")
+        workspace.save_setting(project, "summary:old", "the plan")
+        workspace.rename(project, "old", "new")
+        self.assertEqual((workspace.context_tokens(project, "new"), workspace.setting(project, "summary:new")),
+                         (4000, "the plan"))
+
+    def test_failed_compaction_keeps_the_session(self):
+        project = Path(tempfile.mkdtemp())
+        workspace = Workspace(":memory:", demo=True)
+        self.addCleanup(workspace.close)
+        key = project, "docs"
+        with workspace.db:
+            workspace.db.execute("INSERT INTO sessions VALUES (?, 'docs', 'demo', '', 's1')", (str(project),))
+        workspace.active[key] = (str(project), "docs", "demo", "")
+        workspace.compacting[key] = True
+        workspace.problems[key] = "interrupted"
+        workspace.finish(project, "docs")
+        self.assertEqual(workspace.history(project, "docs")[-1][0], "Error")
+        self.assertEqual(workspace.setting(project, "summary:docs"), "")
+        self.assertTrue(workspace.db.execute("SELECT 1 FROM sessions WHERE role='docs'").fetchone())
+        self.assertEqual(workspace.history(project, "coordinator"), [])  # no worker report
 
     def test_no_usage_means_no_context(self):
         plain = json.dumps({"type": "assistant", "parent_tool_use_id": None,
