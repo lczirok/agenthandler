@@ -439,6 +439,35 @@ class DemoFlow(unittest.IsolatedAsyncioTestCase):
         finally:
             workspace.close()
 
+    async def test_sidebar_arrow_keys(self):
+        project = Path(tempfile.mkdtemp())
+        workspace = Workspace(":memory:", demo=True)
+        workspace.add_workers(project, [("w1", "claude", ""), ("w2", "claude", "")])
+        app = AgentHandler(workspace, [project])
+        try:
+            async with app.run_test(size=(140, 40)) as pilot:
+                tree = app.query_one(Tree)
+                await pilot.click("#agents", offset=(5, 2))  # line 0 project, 1 coordinator, 2 w1
+                await pilot.pause(0.2)
+                self.assertIs(app.focused, tree)  # a click leaves the arrows in the list
+                self.assertEqual((tree.cursor_line, app.role), (2, "w1"))
+                await pilot.press("down")
+                self.assertEqual(tree.cursor_line, 3)
+                await pilot.press("up", "up")
+                self.assertEqual(tree.cursor_line, 1)
+                await pilot.press("left")  # on an agent: to its project
+                self.assertEqual(tree.cursor_line, 0)
+                await pilot.press("left")  # on an open project: collapse
+                self.assertFalse(app.nodes[project, None].is_expanded)
+                await pilot.press("right")
+                self.assertTrue(app.nodes[project, None].is_expanded)
+                await pilot.press("down", "down", "down", "enter")  # Enter picks w2 and goes to the message box
+                await pilot.pause(0.2)
+                self.assertEqual(app.role, "w2")
+                self.assertIsInstance(app.focused, MessageBox)
+        finally:
+            workspace.close()
+
     async def test_close_keys(self):
         project = Path(tempfile.mkdtemp())
         workspace = Workspace(":memory:", demo=True)

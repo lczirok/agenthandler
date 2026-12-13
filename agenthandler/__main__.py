@@ -784,7 +784,24 @@ class TasksScreen(ModalScreen):
 
 class AgentTree(Tree):
     BINDINGS = [Binding("shift+up", "app.extend(-1)", show=False), Binding("shift+down", "app.extend(1)", show=False),
-                Binding("delete,backspace", "app.delete_marked", show=False)]
+                Binding("delete,backspace", "app.delete_marked", show=False),
+                Binding("left", "collapse_or_parent", show=False), Binding("right", "expand", show=False),
+                Binding("enter", "pick", show=False)]
+
+    def action_pick(self):
+        self.action_select_cursor()
+        self.app.query_one("#message").focus()  # Enter picks the agent to talk to; a click keeps the arrows here
+
+    def action_collapse_or_parent(self):
+        node = self.cursor_node
+        if node is not None and node.is_expanded and node.children:
+            node.collapse()
+        else:
+            self.action_cursor_parent()
+
+    def action_expand(self):
+        if (node := self.cursor_node) is not None and node.allow_expand:
+            node.expand()
 
     def on_click(self, event):
         if event.button == 3 or event.ctrl or event.shift:
@@ -1352,7 +1369,6 @@ class AgentHandler(App):
     def on_tree_node_selected(self, event):
         project, role, *child = event.node.data
         self.select(project, role or "coordinator", *child)
-        self.query_one("#message", MessageBox).focus()
 
     def send(self, field):
         text = field.value.strip()
