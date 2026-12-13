@@ -11,6 +11,7 @@ COMMANDS = {
     "new": ("/new NAME [PROVIDER] [MODEL]", "start a new agent in this project you talk to directly"),
     "close": ("/close [NAME|all]", "close a worker (default: the selected one) or all; chats are kept"),
     "rename": ("/rename [OLD] NEW", "rename a worker (default: the selected one); its chat is kept"),
+    "merge": ("/merge NAME", "merge worker NAME's worktree branch ah/NAME into the project"),
     "model": ("/model ID", "switch the selected agent's model (default = CLI default)"),
     "provider": ("/provider NAME [MODEL]", "switch the selected agent to claude, codex or opencode"),
     "default": ("/default PROVIDER [MODEL]", "model new workers get for that provider"),
@@ -26,7 +27,7 @@ COMMANDS = {
     "settings": ("/settings", "connections, default models, coordinator"),
     "interrupt": ("/interrupt", "stop the selected agent's current turn"),
 }
-REQUIRED = {"new": 1, "rename": 2, "model": 1, "provider": 1, "default": 1, "login": 1, "skill": 2, "remember": 1}
+REQUIRED = {"merge": 1, "new": 1, "rename": 2, "model": 1, "provider": 1, "default": 1, "login": 1, "skill": 2, "remember": 1}
 SKILL_ACTIONS = {"load": "load into this project", "off": "offload from this project",
                  "add": "add from a folder path or git URL, then load", "new": "create one and open it in $EDITOR"}
 
@@ -39,6 +40,8 @@ def options(app, head, done):
     if head in ("close", "rename") and not done:
         names = [(name, "") for name in app.workspace.agents(project)[1:]]
         return [*names, ("all", "every worker")] if head == "close" and names else names
+    if head == "merge" and not done:
+        return [(name, "") for name in app.workspace.agents(project)[1:] if app.workspace.worktree(project, name)]
     if head == "login" and done == ["opencode"]:
         return [("deepseek", "API key"), ("openai", ""), ("anthropic", "")]
     if head == "permissions" and not done:
@@ -117,6 +120,10 @@ def run(app, text):
             raise ValueError("Usage: /close [WORKER|all]   (the coordinator cannot be closed)")
         app.close_agent(project, name)
         return ""
+    if head == "merge":
+        if len(args) != 1:
+            raise ValueError("Usage: /merge WORKER")
+        return workspace.merge(project, args[0])
     if head == "rename":
         if not 1 <= len(args) <= 2:
             raise ValueError("Usage: /rename [WORKER] NEW")

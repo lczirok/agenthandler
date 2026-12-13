@@ -24,6 +24,11 @@ WORKER_NAME = re.compile(r"[a-z][a-z0-9-]{0,31}")
 DELEGATION = re.compile(r"```delegate\s*\n(.*?)\n```", re.DOTALL)
 
 
+def git(cwd, *args):
+    """Run git in CWD with an argv list (never a shell); returns the CompletedProcess."""
+    return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, timeout=60)
+
+
 class Workspace:
     def __init__(self, path, demo=False):
         self.demo = demo
@@ -190,6 +195,7 @@ class Workspace:
                 identity,
             ).fetchone()
             prompt = self.prompt(project, role, author, message, bool(existing))
+            cwd = self.worktree(project, role) or project
             command, stdin = providers.command(provider, model, existing[0] if existing else None, prompt,
                                                self.setting(project, "permissions", "project"))
         except (OSError, ValueError, AttributeError) as error:
@@ -199,7 +205,7 @@ class Workspace:
         self.started[key] = time.monotonic()
         self.live[key].clear()
         self.problems.pop(key, None)
-        self.pool.submit(self.run, key, provider, command, stdin)
+        self.pool.submit(self.run, key, provider, command, stdin, cwd)
 
     def prompt(self, project, role, author, message, resumed):
         sections = [f"Role: {role.capitalize()}"]
@@ -220,8 +226,12 @@ class Workspace:
                 "longer (edits, tests, builds, research, reviews) to workers instead of your own subagents, "
                 "which would keep this turn busy. Match the model to the task, e.g. for claude: haiku for "
                 "mechanical work, sonnet for normal fixes and features, opus for design or hard bugs. "
-                "Workers do not see this chat, so give each a self-contained task, and never give two "
-                "workers the same files at once. Then reply in one or two lines."
+                "Workers do not see this chat, so give each a self-contained task. Workers share the project "
+                'folder; to run workers on overlapping files in parallel, add "isolation":"worktree" to '
+                "each such item: that worker gets its own git worktree on branch ah/NAME. You cannot merge "
+                "those branches; when a worktree worker's report looks done, ask the user to run /merge NAME, "
+                "one branch at a time. Never give two workers without isolation the same files at once. "
+                "Then reply in one or two lines."
             )
             sections.append(
                 "When the user states a lasting decision or preference (providers, models, rules, things to "
@@ -229,7 +239,8 @@ class Workspace:
                 "project root, creating it if missing; every agent reads that file."
             )
             roster = ", ".join(
-                f"{name} ({provider}, {model or 'CLI default'})"
+                f"{name} ({provider}, {model or 'CLI default'}"
+                f"{', worktree ah/' + name if self.worktree(project, name) else ''})"
                 for name in self.agents(project)[1:]
                 for provider, model in [self.route(project, name)]
             )
@@ -268,13 +279,13 @@ class Workspace:
         sections.append(f"Message from {author}.\nCurrent message:\n{message}")
         return "\n\n".join(sections)
 
-    def run(self, key, provider, command, stdin):
+    def run(self, key, provider, command, stdin, cwd):
         try:
             with self.lock:
                 if self.stop.is_set():
                     return
                 process = subprocess.Popen(
-                    command, cwd=key[0], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    command, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT, text=True, errors="replace", start_new_session=True,
                 )
                 self.processes[key] = process
@@ -339,7 +350,8 @@ class Workspace:
         if role == "coordinator" and not error:
             self.delegate(project, reply)
         elif role != "coordinator":
-            self.add(project, "coordinator", f"Worker {role}", error or reply or "No response received.")
+            self.add(project, "coordinator", f"Worker {role}",
+                     (error or reply or "No response received.") + self.worktree_report(project, role))
         self.start(project, role)
 
     def add_workers(self, project, workers):
@@ -377,14 +389,106 @@ class Workspace:
                             raise ValueError(f"Invalid model for {name}")
                         self.check_model(project, provider, model)
                         routes[name] = provider, model
-                    jobs.append((name, provider, model, task))
+                    if item.get("isolation", "worktree") != "worktree":
+                        raise ValueError(f'isolation must be "worktree" for {name}')
+                    jobs.append((name, provider, model, task, "isolation" in item))
             except (ValueError, OSError, AttributeError) as error:
                 self.add(project, "coordinator", "Error", f"Invalid delegation: {error}")
                 continue
-            self.add_workers(project, [(name, provider, model) for name, provider, model, _ in jobs])
-            for name, provider, _, task in jobs:
+            for job in [job for job in jobs if job[4]]:
+                try:
+                    self.make_worktree(project, job[0])
+                except (ValueError, OSError, subprocess.SubprocessError) as error:
+                    self.add(project, "coordinator", "Error", f"{job[0]} not started: {error}")
+                    jobs.remove(job)
+            self.add_workers(project, [(name, provider, model) for name, provider, model, _, _ in jobs])
+            for name, provider, _, task, _ in jobs:
                 self.add(project, "coordinator", "Delegated", f"{name} ({provider}): {task}")
                 self.submit(project, name, task, "Coordinator")
+
+    def worktree(self, project, name):
+        """The git worktree path this worker runs in, or ''."""
+        return self.setting(project, f"worktree:{name}")
+
+    def make_worktree(self, project, name):
+        """Give NAME its own worktree on branch ah/NAME next to the project, once; later tasks reuse it."""
+        if not WORKER_NAME.fullmatch(name):  # the name becomes part of a path and a branch
+            raise ValueError(f"Invalid worker name {name!r}")
+        path = self.worktree(project, name)
+        if path and Path(path).is_dir():
+            return path
+        top = git(project, "rev-parse", "--show-toplevel")
+        if top.returncode or Path(top.stdout.strip()).resolve() != Path(project).resolve():
+            raise ValueError(f"{project} is not the root of a git repository, so it cannot have worktrees.")
+        path = Path(project).resolve().parent / f"{Path(project).name}-wt-{name}"
+        branch = f"ah/{name}"
+        # A branch kept from an earlier, removed worktree still holds that worker's commits: reuse it.
+        exists = not git(project, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}").returncode
+        made = git(project, "worktree", "add", str(path), *([branch] if exists else ["-b", branch, "HEAD"]))
+        if made.returncode:
+            raise ValueError(f"git worktree add failed: {(made.stderr or made.stdout).strip()}")
+        self.save_setting(project, f"worktree:{name}", str(path))
+        return str(path)
+
+    def worktree_report(self, project, name):
+        path = self.worktree(project, name)
+        if not path:
+            return ""
+        status = git(path, "status", "--short").stdout.strip() or "clean"
+        diff = git(path, "diff", "--stat", "HEAD").stdout.strip() or "no uncommitted changes"
+        ahead = git(project, "rev-list", "--count", f"HEAD..ah/{name}").stdout.strip() or "?"
+        return (f"\n\nWorktree {path}, branch ah/{name} ({ahead} commit(s) not merged yet). "
+                f"Merge with /merge {name}.\n```\n{status}\n\n{diff}\n```")
+
+    def commit_worktree(self, path, name):
+        if git(path, "status", "--porcelain").stdout.strip():
+            for args in (("add", "-A"), ("commit", "-q", "-m", f"Work from {name}")):
+                done = git(path, *args)
+                if done.returncode:
+                    raise ValueError(f"git {args[0]} in {path} failed: {(done.stderr or done.stdout).strip()}")
+
+    def merge(self, project, name):
+        """Merge ah/NAME into the project's current branch; on conflict abort and list the files."""
+        path = self.worktree(project, name)
+        if not path:
+            raise ValueError(f"{name} has no worktree to merge.")
+        if (project, name) in self.active:
+            raise ValueError(f"{name} is running. Wait for its turn to end, then /merge.")
+        self.commit_worktree(path, name)
+        merged = git(project, "merge", "--no-ff", "--no-edit", f"ah/{name}")
+        if merged.returncode:
+            conflicts = git(project, "diff", "--name-only", "--diff-filter=U").stdout.split()
+            if git(project, "rev-parse", "-q", "--verify", "MERGE_HEAD").returncode == 0:
+                git(project, "merge", "--abort")  # never leave the main checkout mid-merge
+            if conflicts:
+                raise ValueError(f"Merging ah/{name} conflicts in {', '.join(conflicts)}; merge aborted, "
+                                 "nothing changed. Resolve in the worktree (e.g. merge your branch into it), then /merge again.")
+            raise ValueError(f"git merge ah/{name} failed: {(merged.stderr or merged.stdout).strip()}")
+        return f"Merged ah/{name} into the project's current branch."
+
+    def unmerged(self, project, name):
+        """Why removing NAME's worktree would lose work, or '' when everything is merged."""
+        path = self.worktree(project, name)
+        dirty = git(path, "status", "--porcelain").stdout.strip()
+        ahead = git(project, "rev-list", "--count", f"HEAD..ah/{name}").stdout.strip()
+        return ", ".join(filter(None, ["uncommitted changes" if dirty else "",
+                                       f"{ahead} unmerged commit(s)" if ahead not in ("", "0") else ""]))
+
+    def remove_worktree(self, project, name, confirmed=False):
+        """git worktree remove; refuses unmerged work unless CONFIRMED. Unmerged work stays on branch ah/NAME."""
+        path = self.worktree(project, name)
+        if not path:
+            return
+        if self.unmerged(project, name):
+            if not confirmed:
+                raise ValueError(f"{name}'s worktree has {self.unmerged(project, name)}.")
+            self.commit_worktree(path, name)  # keep it on the branch instead of deleting it
+        removed = git(project, "worktree", "remove", "--force", path)
+        if removed.returncode and Path(path).exists():
+            raise ValueError(f"git worktree remove failed: {(removed.stderr or removed.stdout).strip()}")
+        git(project, "branch", "-d", f"ah/{name}")  # -d keeps a branch with unmerged commits
+        with self.db:
+            self.db.execute("DELETE FROM settings WHERE project=? AND name=?", (str(project), f"worktree:{name}"))
 
     def halt(self, project, role):
         """Drop the queued messages for ROLE and stop its running turn."""
@@ -406,6 +510,8 @@ class Workspace:
             raise ValueError(f"{new!r} is not a valid agent name (lowercase letters, digits, '-'; max 32).")
         if new in self.agents(project) or self.setting(project, f"closed:{new}"):
             raise ValueError(f"The name {new} is taken by an existing or closed agent.")
+        if self.worktree(project, old):
+            raise ValueError(f"{old} has a git worktree on branch ah/{old}; merge or remove it, then rename.")
         if (project, old) in self.active or self.pending[project, old]:
             raise ValueError(f"{old} is busy. Wait for it, or interrupt it with F8, then rename.")
         key = str(project)
