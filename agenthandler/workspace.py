@@ -223,6 +223,17 @@ class Workspace:
                 "Workers do not see this chat, so give each a self-contained task, and never give two "
                 "workers the same files at once. Then reply in one or two lines."
             )
+            coder = self.setting("", "coder")
+            if coder:
+                provider, _, model = coder.partition(" ")
+                sections.append(
+                    "Coding route: send all implementation work (code edits, tests, refactors) to workers on "
+                    f"provider {provider} with model {model or 'CLI default'}. Write each coding brief so a "
+                    "less capable model can follow it: goal, exact files, functions to change, interfaces to "
+                    "keep, acceptance criteria, exact test command, no commit or push. Keep design, debugging "
+                    "hard problems and review on stronger models. After a coding worker reports, have a review "
+                    "worker on a stronger model check the diff before you call it done."
+                )
             sections.append(
                 "When the user states a lasting decision or preference (providers, models, rules, things to "
                 "avoid), append one line `- YYYY-MM-DD (coordinator): ...` to PROJECT_MEMORY.md in the "
