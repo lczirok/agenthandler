@@ -15,6 +15,7 @@ COMMANDS = {
     "model": ("/model ID", "switch the selected agent's model (default = CLI default)"),
     "provider": ("/provider NAME [MODEL]", "switch the selected agent to claude, codex or opencode"),
     "default": ("/default PROVIDER [MODEL]", "model new workers get for that provider"),
+    "coder": ("/coder [PROVIDER MODEL|off]", "route implementation work to a cheap model"),
     "login": ("/login PROVIDER [TARGET]", "sign in (opencode TARGET e.g. deepseek), then test it"),
     "test": ("/test [PROVIDER] [MODEL]", "send one tiny real prompt (default: the selected agent's model)"),
     "permissions": ("/permissions read|project|full", "what agents may do in this project without asking"),
@@ -35,6 +36,8 @@ SKILL_ACTIONS = {"load": "load into this project", "off": "offload from this pro
 def options(app, head, done):
     """Values for the next argument, as (value, note) pairs."""
     project = app.project
+    if head == "coder" and not done:
+        return [("off", "clear the coder route"), *((name, "") for name in PROVIDERS)]
     if head in ("provider", "default", "login", "test") and not done or head == "new" and len(done) == 1:
         return [(name, "") for name in PROVIDERS]
     if head in ("close", "rename") and not done:
@@ -46,7 +49,7 @@ def options(app, head, done):
         return [("deepseek", "API key"), ("openai", ""), ("anthropic", "")]
     if head == "permissions" and not done:
         return list(ACCESS.items())
-    if (head == "model" and not done) or (head in ("provider", "default", "test") and len(done) == 1) \
+    if (head == "model" and not done) or (head in ("provider", "default", "coder", "test") and len(done) == 1) \
             or (head == "new" and len(done) == 2):
         provider = done[-1] if done and head != "model" else app.workspace.route(project, app.role)[0]
         return [("default", "CLI default"), *((model, "") for model in app.model_list(provider))]
@@ -143,6 +146,20 @@ def run(app, text):
         model = "" if len(args) == 1 or args[1] == "default" else args[1]
         workspace.save_setting(project, f"model:{args[0]}", model)
         return f"New {args[0]} workers use {model or 'the CLI default'}."
+    if head == "coder":
+        if args == ["off"]:
+            workspace.save_setting("", "coder", "")
+            return "Coder route off."
+        if not args:
+            current = workspace.setting("", "coder")
+            return f"Coder route: {current}" if current else "Coder route off."
+        if not 1 <= len(args) <= 2 or args[0] not in PROVIDERS:
+            raise ValueError("Usage: /coder [claude|codex|opencode [MODEL]|off]")
+        provider, model = args[0], args[1] if len(args) == 2 else ""
+        model = "" if model == "default" else model
+        workspace.check_model(project, provider, model)
+        workspace.save_setting("", "coder", f"{provider} {model}".strip())
+        return f"Coder route: {provider} {model or 'CLI default'}."
     if head == "login":
         if not 1 <= len(args) <= 2 or args[0] not in PROVIDERS:
             raise ValueError("Usage: /login claude|codex|opencode [TARGET]")

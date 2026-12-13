@@ -262,6 +262,21 @@ class DemoFlow(unittest.IsolatedAsyncioTestCase):
                 await command("/default opencode deepseek/deepseek-flash")
                 self.assertEqual(workspace.setting(project, "model:opencode"), "deepseek/deepseek-flash")
 
+                # Global coder route: sets where implementation work goes.
+                known = Future()
+                known.set_result(["deepseek/deepseek-v4-pro"])
+                workspace.models["opencode"] = known
+                await command("/coder opencode nope")
+                self.assertEqual(field.value, "/coder opencode nope")  # refused, kept to fix
+                self.assertEqual(workspace.setting("", "coder"), "")
+                await command("/coder opencode deepseek/deepseek-v4-pro")
+                self.assertEqual(workspace.setting("", "coder"), "opencode deepseek/deepseek-v4-pro")
+                prompt = workspace.prompt(project, "coordinator", "You", "x", False)
+                self.assertIn("Coding route:", prompt)
+                await command("/coder off")
+                self.assertEqual(workspace.setting("", "coder"), "")
+                self.assertNotIn("Coding route:", workspace.prompt(project, "coordinator", "You", "x", False))
+
                 await command(f"/skill add {home / 'downloads/pkg'}")
                 await settle(app, pilot, lambda: (project / ".claude/skills/lint-rules").is_symlink())
                 field.value = "/skill off l"

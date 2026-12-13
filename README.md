@@ -134,6 +134,7 @@ Commands act on the selected agent and project.
 | `/model ID` | Switch the selected agent's model (`default` = CLI default) |
 | `/provider NAME [MODEL]` | Switch the selected agent to claude, codex or opencode |
 | `/default PROVIDER [MODEL]` | Model new workers get for that provider |
+| `/coder [PROVIDER MODEL\|off]` | Route implementation work to a cheap model (e.g. `opencode deepseek/deepseek-v4-pro`); `off` clears it |
 | `/login PROVIDER [TARGET]` | Run the provider's sign-in in this terminal, then a test call. `/login opencode deepseek` goes straight to the DeepSeek key |
 | `/permissions read\|project\|full` | What agents may do in this project without asking (default `project`) |
 | `/test [PROVIDER] [MODEL]` | Send one tiny real prompt to check access; without MODEL it tests the selected agent's model (or the provider default) and says which |
