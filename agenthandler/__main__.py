@@ -228,6 +228,12 @@ def route_label(workspace, project, role):
         return "config error"
 
 
+def context_label(n):
+    """'ctx 85k' with a style that warns as the context grows."""
+    style = "red" if n > 150000 else "yellow" if n > 100000 else "dim"
+    return f"ctx {n // 1000}k", style
+
+
 def agent_label(workspace, project, role, marked=False):
     icon, style = STATES[workspace.status(project, role)]
     queued = len(workspace.pending[project, role])
@@ -1285,9 +1291,14 @@ class AgentHandler(App):
                 for kind, value in workspace.live[key]]
         status = workspace.status(project, role)
         icon, style = STATES[status]
-        self.query_one("#header", Static).update(Text.assemble(
+        header = Text.assemble(
             (f"{project.name} › ", "dim"), (role, "bold"), f"  {route_label(workspace, project, role)}  ",
-            (f"{icon} {status}", style)))
+            (f"{icon} {status}", style))
+        ctx = workspace.context_tokens(project, role)
+        if ctx is not None:
+            label, ctx_style = context_label(ctx)
+            header.append(f"  {label}", ctx_style)
+        self.query_one("#header", Static).update(header)
         working = self.query_one("#working", Static)
         working.display = key in workspace.active
         if working.display:

@@ -274,6 +274,47 @@ def child_events(event):
                         status="error" if item.get("status") == "failed" else None)
 
 
+def input_tokens(event):
+    """The input tokens the model saw this call, from each CLI's usage; None when it reports none."""
+    kind = event.get("type")
+    if kind == "step_finish":  # opencode: sum input + cache read + cache write
+        tokens = event.get("part", {}).get("tokens")
+        if not isinstance(tokens, dict):
+            return None
+        cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
+        values = (tokens.get("input"), cache.get("read"), cache.get("write"))
+    elif kind == "assistant" and not event.get("parent_tool_use_id"):
+        # claude: each top-level API call's usage. The result event sums the whole turn, so it is skipped.
+        usage = (event.get("message") or {}).get("usage")
+        if not isinstance(usage, dict):
+            return None
+        values = (usage.get("input_tokens"), usage.get("cache_read_input_tokens"),
+                  usage.get("cache_creation_input_tokens"))
+    else:
+        return None
+    numbers = [value for value in values if isinstance(value, (int, float))]
+    return int(sum(numbers)) if numbers else None
+
+
+def codex_context(session):
+    """Input tokens of the last model call in a Codex session, from its rollout file; None if unknown.
+    Codex's turn.completed usage is a running total for the whole session, so it cannot be used."""
+    if not session:
+        return None
+    root = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")) / "sessions"
+    tokens = None
+    for path in root.glob(f"*/*/*/rollout-*-{session}.jsonl"):
+        try:
+            with path.open(errors="replace") as stream:
+                for line in stream:
+                    if '"last_token_usage"' in line:
+                        found = re.search(r'"last_token_usage":\s*\{"input_tokens":\s*(\d+)', line)
+                        tokens = int(found.group(1)) if found else tokens
+        except OSError:
+            return None
+    return tokens  # input_tokens already includes the cached part
+
+
 def events(provider, line):
     try:
         event = json.loads(line)
@@ -315,6 +356,9 @@ def events(provider, line):
         cost = event.get("part", {}).get("cost")
         if isinstance(cost, (int, float)):
             yield "cost", cost
+    tokens = input_tokens(event)
+    if tokens is not None:
+        yield "context", tokens
 
 
 DEMO = r"""

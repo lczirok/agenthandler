@@ -135,6 +135,9 @@ Commands act on the selected agent and project.
 | `/provider NAME [MODEL]` | Switch the selected agent to claude, codex or opencode |
 | `/default PROVIDER [MODEL]` | Model new workers get for that provider |
 | `/coder [PROVIDER MODEL\|off]` | Route implementation work to a cheap model (e.g. `opencode deepseek/deepseek-v4-pro`); `off` clears it |
+| `/clear [NAME]` | Start a fresh session for the selected agent (or NAME); chat history is kept |
+| `/compact [NAME]` | Summarize the conversation, then start a fresh session with the summary |
+| `/autocompact TOKENS\|off` | Auto-compact when an agent's context passes TOKENS (default 150000; `off` disables) |
 | `/login PROVIDER [TARGET]` | Run the provider's sign-in in this terminal, then a test call. `/login opencode deepseek` goes straight to the DeepSeek key |
 | `/permissions read\|project\|full` | What agents may do in this project without asking (default `project`) |
 | `/test [PROVIDER] [MODEL]` | Send one tiny real prompt to check access; without MODEL it tests the selected agent's model (or the provider default) and says which |
@@ -148,6 +151,17 @@ Commands act on the selected agent and project.
 
 A switched agent keeps its local transcript; its next turn starts (or resumes) the
 session for the new provider and model and receives the recent conversation.
+
+## Context and compacting
+
+The header shows each agent's context size (`ctx 85k` = about 85,000 input tokens;
+it turns yellow past 100k and red past 150k). The provider CLIs report the input
+tokens they saw on each turn, and AgentHandler keeps the latest count per agent.
+A resumed session keeps the whole conversation, so context grows every turn:
+`/compact NAME` asks the agent to summarize it and starts a fresh session with
+that summary, and `/clear NAME` just drops the session so the next turn starts
+over. `/autocompact TOKENS` compacts any agent automatically once its context
+passes the limit (`/autocompact off` disables it; the default is 150000).
 
 ## Work with agents
 
