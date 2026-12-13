@@ -69,6 +69,7 @@ jobs:
       id-token: write      # keyless signing for the attestation
       attestations: write
     steps:
+      - uses: actions/checkout@v4  # for CHANGELOG.md; before the download, which checkout would clean
       - uses: actions/download-artifact@v4
         with:
           name: deb
@@ -81,4 +82,9 @@ jobs:
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" agenthandler_*_all.deb SHA256SUMS --repo "$GITHUB_REPOSITORY" --generate-notes
+        run: |
+          # Notes are this version's CHANGELOG.md section; GitHub's generated notes if it has none.
+          awk -v v="${GITHUB_REF_NAME#v}" '/^\[[0-9.]+\]: /{f=0} /^## \[/{f = index($0, "## [" v "]") == 1; next} f' \
+            CHANGELOG.md > notes.md
+          if grep -q '[^[:space:]]' notes.md; then notes=(--notes-file notes.md); else notes=(--generate-notes); fi
+          gh release create "$GITHUB_REF_NAME" agenthandler_*_all.deb SHA256SUMS --repo "$GITHUB_REPOSITORY" "${notes[@]}"

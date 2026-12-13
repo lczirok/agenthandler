@@ -11,7 +11,8 @@ containers or always-running app service.
 Requires Python 3.10+ and at least one provider CLI on `PATH`.
 
 Debian / Ubuntu: download the `.deb` from the
-[latest release](https://github.com/lczirok/agenthandler/releases/latest), then
+[latest release](https://github.com/lczirok/agenthandler/releases/latest)
+(what changed: [CHANGELOG.md](CHANGELOG.md)), then
 
 ```sh
 sudo apt install ./agenthandler_*_all.deb
