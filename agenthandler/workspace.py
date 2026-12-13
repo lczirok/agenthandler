@@ -18,6 +18,7 @@ from . import providers
 
 PROVIDERS = ("codex", "claude", "opencode")
 LEGACY_PROVIDERS = {"coordinator": "codex", "architect": "claude", "designer": "codex", "coder": "opencode"}
+CLAUDE_ALIASES = ("haiku", "sonnet", "opus")
 WORKER_NAME = re.compile(r"[a-z][a-z0-9-]{0,31}")
 DELEGATION = re.compile(r"```delegate\s*\n(.*?)\n```", re.DOTALL)
 
@@ -52,6 +53,34 @@ class Workspace:
         self.stop = threading.Event()
         self.lock = threading.Lock()
         self.processes = {}
+        self.models = {}  # provider -> future with its model ids, shared with the /model hints
+
+    def model_list(self, provider, when_done=None):
+        """Known model ids, or [] while unknown. The first call fetches them in the background."""
+        future = self.models.get(provider)
+        if future is None:
+            if self.demo:
+                return []
+            future = self.models[provider] = self.pool.submit(providers.models, provider)
+            if when_done:
+                future.add_done_callback(when_done)
+        return future.result() if future.done() and not future.exception() else []
+
+    def preferred_models(self, project, provider, limit):
+        """Up to LIMIT known ids: the configured default, then Claude's aliases, then the CLI's order."""
+        known = self.model_list(provider)
+        first = [self.setting(project, f"model:{provider}"), *(CLAUDE_ALIASES if provider == "claude" else ())]
+        return list(dict.fromkeys([*(model for model in first if model in known), *known]))[:limit]
+
+    def check_model(self, project, provider, model):
+        """Refuse an id the CLI does not list. No list (offline, CLI missing) allows anything."""
+        known = self.model_list(provider)
+        if not model or not known or model in known:
+            return
+        if provider == "claude" and (model in CLAUDE_ALIASES or model.startswith("claude-")):
+            return
+        raise ValueError(f"Unknown {provider} model {model!r}. Try: "
+                         f"{', '.join(self.preferred_models(project, provider, 5))}")
 
     def setting(self, project, name, default=""):
         row = self.db.execute("SELECT value FROM settings WHERE project=? AND name=?",
@@ -194,6 +223,11 @@ class Workspace:
                 f"{provider}={self.setting(project, f'model:{provider}') or 'CLI default'}"
                 for provider in PROVIDERS
             ))
+            available = [f"{provider}: {', '.join(ids)}" for provider in PROVIDERS
+                         if (ids := self.preferred_models(project, provider, 12))]
+            if available:
+                sections.append("Model ids you may set (never invent one; omit model for the default): "
+                                + "; ".join(available))
             reports = [(name, body) for name, body in self.history(project, role, 24)
                        if name.startswith("Worker ")]
             if reports:
@@ -229,17 +263,19 @@ class Workspace:
                     process.stdin.close()
                 except BrokenPipeError:
                     pass
-                diagnostics = deque(maxlen=6)
+                diagnostics, reported = deque(maxlen=6), False
                 for line in process.stdout:
                     updates = list(providers.events(provider, line))
                     if not updates and not line.lstrip().startswith("{"):
                         diagnostics.append(line.rstrip()[:400])
                     for kind, value in updates:
+                        reported = reported or kind == "error"
                         self.incoming.put((key, kind, value))
                 status = process.wait()
-                if status:
+                if status and not reported:  # the CLI's own error event says more than the status
                     detail = "\n".join(diagnostics)
-                    self.incoming.put((key, "error", detail or f"{provider} exited with status {status}"))
+                    self.incoming.put((key, "error", providers.hint(detail) if detail
+                                       else f"{provider} exited with status {status}"))
         except OSError as error:
             self.incoming.put((key, "error", str(error)))
         finally:
@@ -318,6 +354,7 @@ class Workspace:
                         model = item.get("model", self.setting(project, f"model:{provider}"))
                         if not isinstance(model, str):
                             raise ValueError(f"Invalid model for {name}")
+                        self.check_model(project, provider, model)
                         routes[name] = provider, model
                     jobs.append((name, provider, model, task))
             except (ValueError, OSError, AttributeError) as error:

@@ -3,11 +3,15 @@
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
+import time
 import unittest
+from concurrent.futures import Future
 from unittest import mock
 
 from .providers import command, events, models, shell_command, tool_line
+from .workspace import Workspace
 
 
 class ModelListTest(unittest.TestCase):
@@ -72,6 +76,90 @@ class ToolLineTest(unittest.TestCase):
         self.assertEqual(list(events("codex", codex)), [("activity", "shell  ls && cat a")])
         self.assertEqual(tool_line("TodoWrite", {"todos": []}), "TodoWrite")
         self.assertEqual(shell_command('unbalanced "quote'), 'unbalanced "quote')
+
+
+UNAVAILABLE = json.dumps({"type": "error", "sessionID": "s", "error": {
+    "type": "provider.no-route", "message": "Model unavailable: deepseek/deepseek-chat"}})
+
+
+def listed(*ids):
+    future = Future()
+    future.set_result(list(ids))
+    return future
+
+
+class ModelCheckTest(unittest.TestCase):
+    def setUp(self):
+        self.project = Path(tempfile.mkdtemp())
+        self.workspace = Workspace(":memory:", demo=True)
+        self.addCleanup(self.workspace.close)
+        self.workspace.models["opencode"] = listed("deepseek/deepseek-flash", "deepseek/deepseek-v4-pro")
+
+    def delegate(self, **worker):
+        worker = {"worker": "docs", "provider": "opencode", "task": "t", **worker}
+        self.workspace.delegate(self.project, f"```delegate\n{json.dumps([worker])}\n```")
+        return self.workspace.agents(self.project)[1:]
+
+    def test_delegating_an_unknown_model_creates_no_worker(self):
+        self.assertEqual(self.delegate(model="deepseek/deepseek-chat"), [])
+        author, body = self.workspace.history(self.project, "coordinator")[-1]
+        self.assertEqual(author, "Error")
+        for text in ("deepseek/deepseek-chat", "deepseek/deepseek-flash"):
+            self.assertIn(text, body)
+        prompt = self.workspace.prompt(self.project, "coordinator", "You", "hi", False)
+        self.assertIn("opencode: deepseek/deepseek-flash, deepseek/deepseek-v4-pro", prompt)
+        self.assertNotIn("codex:", prompt)  # unknown list is left out
+
+    def test_known_empty_and_unlisted_providers_pass(self):
+        self.assertEqual(self.delegate(model="deepseek/deepseek-flash"), ["docs"])
+        self.assertIn("other", self.delegate(worker="other", model=""))
+        self.assertIn("free", self.delegate(worker="free", provider="codex", model="anything"))
+        self.workspace.models["claude"] = listed("fable")
+        for model in ("haiku", "claude-opus-9", "fable"):
+            self.workspace.check_model(self.project, "claude", model)
+        with self.assertRaises(ValueError):
+            self.workspace.check_model(self.project, "claude", "gpt-4")
+
+
+class ErrorTest(unittest.TestCase):
+    def errors(self, provider, event):
+        return [value for kind, value in events(provider, json.dumps(event)) if kind == "error"]
+
+    def test_error_events_carry_the_message_and_a_model_hint(self):
+        self.assertEqual(self.errors("opencode", json.loads(UNAVAILABLE)),
+                         ["Model unavailable: deepseek/deepseek-chat\nPick another with /model."])
+        # The rest are trimmed from real CLI output.
+        invalid = {"type": "error", "sessionID": "",
+                   "error": {"type": "unknown", "message": "Invalid model reference: nope"}}
+        self.assertIn("/model", self.errors("opencode", invalid)[0])
+        unsupported = "The 'nope' model is not supported when using Codex with a ChatGPT account."
+        for event in ({"type": "error", "message": unsupported},
+                      {"type": "turn.failed", "error": {"message": unsupported}}):
+            self.assertEqual(self.errors("codex", event), [unsupported + "\nPick another with /model."])
+        warning = {"type": "item.completed", "item": {"type": "error", "message": "Model metadata not found."}}
+        self.assertEqual(list(events("codex", json.dumps(warning))), [])  # a warning, not a failed turn
+        issue = "There's an issue with the selected model (nope). It may not exist or you may not have access to it."
+        reply = {"type": "assistant", "error": "model_not_found", "is_api_error_message": True,
+                 "message": {"model": "<synthetic>", "content": [{"type": "text", "text": issue}]}}
+        self.assertEqual(list(events("claude", json.dumps(reply))), [])
+        result = {"type": "result", "subtype": "success", "is_error": True, "result": issue}
+        self.assertEqual(self.errors("claude", result), [issue + "\nPick another with /model."])
+        self.assertEqual(self.errors("claude", {"type": "result", "is_error": True, "errors": ["boom"]}), ["boom"])
+
+    def test_cli_error_reaches_the_chat_instead_of_the_exit_status(self):
+        project = Path(tempfile.mkdtemp())
+        workspace = Workspace(":memory:")
+        self.addCleanup(workspace.close)
+        workspace.models = {name: listed() for name in ("codex", "claude", "opencode")}  # no real CLI calls
+        script = f"print({UNAVAILABLE!r}); raise SystemExit(1)"
+        with mock.patch("agenthandler.providers.command", return_value=([sys.executable, "-c", script], "")):
+            workspace.submit(project, "coordinator", "hi")
+            deadline = time.monotonic() + 20
+            while workspace.active and time.monotonic() < deadline:
+                time.sleep(0.02)
+                workspace.update()
+        errors = [body for author, body in workspace.history(project, "coordinator") if author == "Error"]
+        self.assertEqual(errors, ["Model unavailable: deepseek/deepseek-chat\nPick another with /model."])
 
 
 if __name__ == "__main__":

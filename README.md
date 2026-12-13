@@ -67,7 +67,9 @@ From **F3 Settings**, select a provider, then:
 - **P** opens an existing project directory and remembers it for future launches
   without command-line project arguments.
 
-New workers use the defaults unless the coordinator specifies a model. Each worker
+New workers use the defaults unless the coordinator specifies a model. The coordinator is told
+which model IDs exist, and a delegation, `/new`, `/model` or `/provider` naming one
+the provider's CLI does not list is refused (anything is allowed while the list is unknown). Each worker
 retains its provider and model. Existing coordinator conversations resume when the
 coordinator returns to the same provider and model. Chat transcripts remain visible
 when switching routes.
@@ -110,7 +112,7 @@ Commands act on the selected agent and project.
 | `/default PROVIDER [MODEL]` | Model new workers get for that provider |
 | `/login PROVIDER [TARGET]` | Run the provider's sign-in in this terminal, then a test call. `/login opencode deepseek` goes straight to the DeepSeek key |
 | `/permissions read\|project\|full` | What agents may do in this project without asking (default `project`) |
-| `/test [PROVIDER]` | Send one tiny real prompt to check access |
+| `/test [PROVIDER] [MODEL]` | Send one tiny real prompt to check access; without MODEL it tests the selected agent's model (or the provider default) and says which |
 | `/skill add PATH-OR-GIT-URL` | Copy every skill found there into the library and load it here |
 | `/skill new NAME` | Create a skill in the library, open it in `$EDITOR`, load it |
 | `/skill load NAME`, `/skill off NAME` | Load or offload a skill for this project |

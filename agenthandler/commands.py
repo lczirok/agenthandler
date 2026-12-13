@@ -15,7 +15,7 @@ COMMANDS = {
     "provider": ("/provider NAME [MODEL]", "switch the selected agent to claude, codex or opencode"),
     "default": ("/default PROVIDER [MODEL]", "model new workers get for that provider"),
     "login": ("/login PROVIDER [TARGET]", "sign in (opencode TARGET e.g. deepseek), then test it"),
-    "test": ("/test [PROVIDER]", "send one tiny real prompt to check access"),
+    "test": ("/test [PROVIDER] [MODEL]", "send one tiny real prompt (default: the selected agent's model)"),
     "permissions": ("/permissions read|project|full", "what agents may do in this project without asking"),
     "skill": ("/skill load|off|add|new NAME", "manage skills for this project"),
     "skills": ("/skills", "show every skill and whether it is active"),
@@ -43,7 +43,7 @@ def options(app, head, done):
         return [("deepseek", "API key"), ("openai", ""), ("anthropic", "")]
     if head == "permissions" and not done:
         return list(ACCESS.items())
-    if (head == "model" and not done) or (head in ("provider", "default") and len(done) == 1) \
+    if (head == "model" and not done) or (head in ("provider", "default", "test") and len(done) == 1) \
             or (head == "new" and len(done) == 2):
         provider = done[-1] if done and head != "model" else app.workspace.route(project, app.role)[0]
         return [("default", "CLI default"), *((model, "") for model in app.model_list(provider))]
@@ -80,6 +80,7 @@ def ready(text):
 
 def switch(app, provider, model):
     model = "" if model == "default" else model
+    app.workspace.check_model(app.project, provider, model)
     app.workspace.set_route(app.project, app.role, provider, model)
     return f"{app.role} now uses {provider} / {model or 'CLI default'}. The transcript carries over."
 
@@ -102,7 +103,9 @@ def run(app, text):
         if name in workspace.agents(project):
             raise ValueError(f"An agent named {name} already exists.")
         model = args[2] if len(args) > 2 else workspace.setting(project, f"model:{provider}")
-        workspace.add_workers(project, [(name, provider, "" if model == "default" else model)])
+        model = "" if model == "default" else model
+        workspace.check_model(project, provider, model)
+        workspace.add_workers(project, [(name, provider, model)])
         app.select(project, name)
         return f"{name} ({provider}) is ready; your next message goes to it."
     if head == "close":
@@ -139,9 +142,10 @@ def run(app, text):
         return ""
     if head == "test":
         provider = args[0] if args else workspace.route(project, app.role)[0]
-        if provider not in PROVIDERS:
-            raise ValueError("Usage: /test [claude|codex|opencode]")
-        app.check_provider(provider)
+        if len(args) > 2 or provider not in PROVIDERS:
+            raise ValueError("Usage: /test [claude|codex|opencode] [MODEL]")
+        model = args[1] if len(args) == 2 else None
+        app.check_provider(provider, "" if model == "default" else model)
         return f"Testing {provider}…"
     if head == "permissions":
         if len(args) != 1 or args[0] not in ACCESS:

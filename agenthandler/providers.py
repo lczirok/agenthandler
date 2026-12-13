@@ -94,7 +94,7 @@ def test(provider, model, cwd):
     found = [item for line in result.stdout.splitlines() for item in events(provider, line)]
     errors = [value for kind, value in found if kind == "error"]
     if errors or result.returncode or not any(kind == "text" for kind, _ in found):
-        return "✗ " + (errors[0] if errors else (result.stderr or result.stdout).strip()[-200:] or "no reply")
+        return "✗ " + (errors[-1] if errors else hint((result.stderr or result.stdout).strip()[-200:] or "no reply"))
     return f"✓ OK in {time.monotonic() - start:.1f}s"
 
 
@@ -162,6 +162,14 @@ def shell_command(command):
     return parts[2] if len(parts) == 3 and parts[1] in ("-lc", "-c") and parts[0].endswith("sh") else command
 
 
+BAD_MODEL = re.compile(r"model\b.*(unavailable|unknown|not found|not supported|not exist)|"
+                       r"(unknown|invalid|unsupported) model|issue with the selected model", re.IGNORECASE)
+
+
+def hint(error):
+    return f"{error}\nPick another with /model." if BAD_MODEL.search(error) else error
+
+
 def events(provider, line):
     try:
         event = json.loads(line)
@@ -182,7 +190,7 @@ def events(provider, line):
         elif item.get("type") in {"command_execution", "file_change", "mcp_tool_call"}:
             yield "activity", (tool_line("shell", {"command": shell_command(item["command"])}) if item.get("command")
                                else item["type"].replace("_", " "))
-    elif kind == "assistant":
+    elif kind == "assistant" and not event.get("error"):  # else Claude's error posing as a reply
         for block in event.get("message", {}).get("content", []):
             if block.get("type") == "text":
                 yield "text", block.get("text", "")
@@ -192,8 +200,11 @@ def events(provider, line):
         part = event.get("part", {})
         yield "activity", tool_line(part.get("tool", "tool"), (part.get("state") or {}).get("input"))
     elif kind in {"error", "turn.failed"} or event.get("is_error"):
-        error = event.get("error") or event.get("message") or event.get("result") or kind
-        yield "error", str(error.get("message", error) if isinstance(error, dict) else error)
+        error = (event.get("error") or event.get("message") or event.get("result")
+                 or "; ".join(map(str, event.get("errors") or [])) or kind)
+        if isinstance(error, dict):
+            error = error.get("message") or (error.get("data") or {}).get("message") or error
+        yield "error", hint(str(error))
     if kind == "step_finish":
         cost = event.get("part", {}).get("cost")
         if isinstance(cost, (int, float)):

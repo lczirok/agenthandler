@@ -663,7 +663,7 @@ class AgentHandler(App):
         super().__init__()
         self.workspace, self.projects = workspace, projects
         self.project, self.role = projects[0], "coordinator"
-        self.nodes, self.chats, self.completions, self.models = {}, {}, [], {}
+        self.nodes, self.chats, self.completions = {}, {}, []
         self.marks = set()  # (project, worker) pairs picked for closing together
 
     def compose(self) -> ComposeResult:
@@ -994,14 +994,8 @@ class AgentHandler(App):
         self.push_screen(ProjectScreen(self.project, tab), lambda _: self.refresh_knowledge())
 
     def model_list(self, provider):
-        if self.workspace.demo:
-            return []
-        if provider not in self.models:
-            self.models[provider] = self.workspace.pool.submit(models, provider)
-            # The list arrives in the background; redraw the hints when it does.
-            self.models[provider].add_done_callback(self.hints_from_any_thread)
-        future = self.models[provider]
-        return future.result() if future.done() else []
+        # The list arrives in the background; redraw the hints when it does.
+        return self.workspace.model_list(provider, self.hints_from_any_thread)
 
     def hints_from_any_thread(self, _future=None):
         if threading.current_thread() is threading.main_thread():
@@ -1017,9 +1011,13 @@ class AgentHandler(App):
                 self.notify(str(error), severity="error")
         self.refresh_knowledge()
 
-    def check_provider(self, provider):
+    def check_provider(self, provider, model=None):
+        """Test MODEL, else what the selected agent uses, else the provider's default."""
         project = self.project
-        model = self.workspace.setting(project, f"model:{provider}")
+        if model is None:
+            used, model = self.workspace.route(project, self.role)
+            if used != provider:
+                model = self.workspace.setting(project, f"model:{provider}")
         if self.workspace.demo:
             return self.notify("Start without --demo to test providers.")
 
@@ -1043,6 +1041,8 @@ class AgentHandler(App):
                 status, message = 1, str(error)
         self.notify(message, severity="information" if status == 0 else "error")
         if status == 0:
+            self.workspace.models.pop(provider, None)  # signing in can add models
+            self.model_list(provider)
             self.check_provider(provider)
 
     def run_skill_add(self, source, done=None):

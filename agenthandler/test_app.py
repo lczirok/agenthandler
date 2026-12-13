@@ -1,6 +1,7 @@
 """Demo-mode walk through the UI: .venv/bin/python -m unittest agenthandler.test_app"""
 
 import asyncio
+from concurrent.futures import Future
 import os
 from pathlib import Path
 import tempfile
@@ -246,6 +247,16 @@ class DemoFlow(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(workspace.route(project, "coordinator"), ("claude", "sonnet"))
                 await command("/model default")
                 self.assertEqual(workspace.route(project, "coordinator"), ("claude", ""))
+                known = Future()
+                known.set_result(["haiku"])
+                workspace.models["claude"] = known
+                for bad in ("/model nope", "/provider claude nope", "/new x claude nope"):
+                    await command(bad)
+                    self.assertEqual(field.value, bad)  # refused, kept to fix
+                self.assertEqual(workspace.route(project, "coordinator"), ("claude", ""))
+                self.assertNotIn("x", workspace.agents(project))
+                del workspace.models["claude"]
+                field.value = ""
                 await command("/default opencode deepseek/deepseek-flash")
                 self.assertEqual(workspace.setting(project, "model:opencode"), "deepseek/deepseek-flash")
 
