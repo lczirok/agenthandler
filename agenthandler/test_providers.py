@@ -113,6 +113,21 @@ class CostTest(unittest.TestCase):
         self.assertIn("$0.0002", project_label(workspace, project).plain)
 
 
+class CoordinatorContextTest(unittest.TestCase):
+    def test_coordinator_sees_what_the_user_told_workers(self):
+        project = Path(tempfile.mkdtemp())
+        workspace = Workspace(":memory:", demo=True)
+        self.addCleanup(workspace.close)
+        workspace.add(project, "docs", "You", "deepseek is not available, use codex " + "x" * 600)
+        workspace.add(project, "docs", "Coordinator", "delegated task")
+        prompt = workspace.prompt(project, "coordinator", "You", "go", True)
+        self.assertIn("to docs: deepseek is not available, use codex", prompt)
+        self.assertNotIn("x" * 500, prompt)
+        self.assertNotIn("delegated task", prompt)
+        self.assertIn("PROJECT_MEMORY.md", prompt)
+        self.assertNotIn("Recent messages from the user", workspace.prompt(project, "docs", "You", "go", True))
+
+
 class ModelCheckTest(unittest.TestCase):
     def setUp(self):
         self.project = Path(tempfile.mkdtemp())

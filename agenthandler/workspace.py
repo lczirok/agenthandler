@@ -223,6 +223,11 @@ class Workspace:
                 "Workers do not see this chat, so give each a self-contained task, and never give two "
                 "workers the same files at once. Then reply in one or two lines."
             )
+            sections.append(
+                "When the user states a lasting decision or preference (providers, models, rules, things to "
+                "avoid), append one line `- YYYY-MM-DD (coordinator): ...` to PROJECT_MEMORY.md in the "
+                "project root, creating it if missing; every agent reads that file."
+            )
             roster = ", ".join(
                 f"{name} ({provider}, {model or 'CLI default'})"
                 for name in self.agents(project)[1:]
@@ -243,6 +248,12 @@ class Workspace:
             if reports:
                 sections.append("Recent worker reports:\n" + "\n".join(
                     f"{name}: {body[:3000]}" for name, body in reports[-6:]))
+            direct = self.db.execute(
+                "SELECT role, body FROM messages WHERE project=? AND role!='coordinator' AND author='You' "
+                "ORDER BY id DESC LIMIT 8", (str(project),)).fetchall()
+            if direct:
+                sections.append("Recent messages from the user to workers:\n" + "\n".join(
+                    f"to {name}: {body[:500]}" for name, body in reversed(direct)))
         if not resumed:
             sections.append("Use project instructions in AGENTS.md when present.")
             # A new session (first turn, or after a provider/model switch) gets the local transcript.
