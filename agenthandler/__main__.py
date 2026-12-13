@@ -232,6 +232,7 @@ def agent_label(workspace, project, role, marked=False):
     icon, style = STATES[workspace.status(project, role)]
     queued = len(workspace.pending[project, role])
     return Text.assemble(("◆ " if marked else "", "bold magenta"), (f"{icon} ", style),
+                         ("⑂ " if role != "coordinator" and workspace.worktree(project, role) else "", "cyan"),
                          (role, "reverse bold" if marked else "bold" if role == "coordinator" else ""),
                          (f"  {route_label(workspace, project, role)}", "dim"),
                          (f"  +{queued} queued" if queued else "", "yellow"))
@@ -981,6 +982,21 @@ class AgentHandler(App):
         self.nodes.pop((project, name)).remove()
         if chat := self.chats.pop((project, name), None):
             chat.remove()
+        if path := self.workspace.worktree(project, name):
+            self.offer_worktree_removal(project, name, path)
+
+    def offer_worktree_removal(self, project, name, path):
+        def remove():
+            try:
+                self.workspace.remove_worktree(project, name, confirmed=True)
+                self.notify(f"Removed {path}.")
+            except (ValueError, OSError, subprocess.SubprocessError) as error:
+                self.notify(str(error), severity="error")
+        lost = self.workspace.unmerged(project, name)
+        self.ask(f"Remove {name}'s git worktree {path}?\n\n" + (
+            f"It has {lost}. They are committed to branch ah/{name}, which is kept so you can still "
+            f"merge it, then the folder is removed. (y/n)" if lost else
+            f"Everything on ah/{name} is merged; the branch is deleted too. (y/n)"), remove)
 
     def close_agent(self, project, name):
         def close():

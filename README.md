@@ -129,6 +129,7 @@ Commands act on the selected agent and project.
 | --- | --- |
 | `/new NAME [PROVIDER] [MODEL]` | Start a new agent in this project that you talk to directly (F5); provider defaults to claude |
 | `/rename [OLD] NEW` | Rename a worker (default: the selected one); chat, sessions and route carry over. Refused while it is running or has queued messages |
+| `/merge NAME` | Merge worktree worker NAME's branch `ah/NAME` into the project's current branch; aborts and lists files on conflict |
 | `/close [NAME\|all]` | Close a worker (default: the selected one) or every worker; chat history is kept |
 | `/model ID` | Switch the selected agent's model (`default` = CLI default) |
 | `/provider NAME [MODEL]` | Switch the selected agent to claude, codex or opencode |
@@ -178,7 +179,12 @@ holds the same rule as a skill for plain Claude Code or Codex sessions: link it 
 subprocess; queued follow-ups still run. Worker replies appear in the coordinator
 transcript and are included on its next turn. **F10** or **Ctrl+Q** quits.
 
-Workers share the checkout, so delegate parallel edits to different files. Keep
+Workers share the checkout, so delegate parallel edits to different files, or let
+the coordinator give a worker `"isolation": "worktree"` (git projects only): it then
+works in `../PROJECT-wt-NAME` on branch `ah/NAME`, is marked ⑂ in the sidebar, and its
+reports list the branch, `git status` and a diff stat. `/merge NAME` commits leftover
+changes in that worktree and merges the branch with `--no-ff`; a conflict aborts the
+merge and lists the files. Closing such a worker offers to remove its worktree. Keep
 common instructions in `AGENTS.md` and shared notes in `PROJECT_MEMORY.md` if you
 want project-wide memory. AgentHandler includes the notes on each turn. The
 provider CLIs resume their own sessions when they return a session ID. Local

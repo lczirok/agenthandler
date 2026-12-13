@@ -44,13 +44,17 @@ reports land in this chat on their own.
 - Do not use your own Agent/Task tool here: its subagents run inside your turn and keep you busy.
 - Workers see none of this chat. Each task must stand alone: goal, files, constraints, how to check it is done, what to report.
 - Put the tier in the worker name (`-haiku`, `-sonnet`, `-opus`). An existing worker keeps its provider and model; reuse it by name for follow-ups on the same thread of work, use a new name for a different tier.
-- Never give two workers the same files at the same time; split by file or run them one after the other.
+- Workers share the project folder. Never give two of them the same files at the same time, unless
+  each has `"isolation": "worktree"`: it then works in its own git worktree on branch `ah/NAME`
+  (project must be a git repository root). Its report lists the branch, `git status` and a diff stat.
+  You cannot merge: when a worktree worker is done, ask the user to run `/merge NAME`, one branch at
+  a time; a conflicting merge is aborted and its files listed, so hand that conflict to a worker.
 - Ask before anything outward-facing or hard to undo (push, release, delete, send) unless the user already asked for it; then say in the task that it is approved.
 
 ## In interactive Claude Code
 
 Use the Agent tool with `run_in_background: true` and `model` set to the tier
-(`haiku`, `sonnet`, `opus`). Same rules: self-contained task, no overlapping files,
+(`haiku`, `sonnet`, `opus`). Same rules: self-contained task, no overlapping files (or `isolation: "worktree"`),
 reply right away, relay the result when it arrives.
 
 ## Your reply
