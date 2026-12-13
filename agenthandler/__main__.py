@@ -1,6 +1,8 @@
 """Run the AgentHandler terminal app."""
 
 import argparse
+from importlib.metadata import version
+import math
 import os
 from pathlib import Path
 import re
@@ -20,10 +22,52 @@ from textual.widgets import (DataTable, DirectoryTree, Footer, Input, Markdown, 
 
 from . import commands, knowledge
 from .providers import AUTH_COMMANDS, connection_status, models, test
-from .workspace import DELEGATION, PROVIDERS, Workspace
+from .workspace import DELEGATION, TASKS, PROVIDERS, Workspace
 
 STATES = {"running": ("●", "yellow"), "done": ("✓", "green"), "failed": ("✗", "red"), "ready": ("○", "dim")}
 AUTHORS = {"You": "bold cyan", "Coordinator": "bold magenta", "Error": "bold red", "Delegated": "bold blue"}
+
+
+def app_version():
+    """The checkout's version when run from source, else the installed package's."""
+    pyproject = Path(__file__).parent.parent / "pyproject.toml"
+    if pyproject.is_file():
+        return re.search(r'^version = "(.+)"', pyproject.read_text(), re.MULTILINE).group(1)
+    return version("agenthandler")
+
+
+class TwoLineFooter(Footer):
+    """The key hints in two rows, so they do not run off the right edge."""
+    DEFAULT_CSS = "TwoLineFooter { layout: grid; height: 2; grid-columns: auto; grid-rows: 1; }"
+
+    def compose(self) -> ComposeResult:
+        keys = 0
+        for widget in super().compose():
+            keys += not widget.has_class("-command-palette")
+            yield widget
+        self.styles.grid_size_columns = max(1, math.ceil(keys / 2))  # Footer asks for one row
+
+
+class NamePrompt(ModalScreen):
+    """Ask for one line of text; dismisses with it, or None."""
+    BINDINGS = [("escape", "dismiss", "Cancel")]
+    CSS = """
+    NamePrompt { align: center middle; }
+    #box { width: 70; height: auto; border: round $accent; padding: 1 2; background: $surface; }
+    """
+
+    def __init__(self, title):
+        super().__init__()
+        self.title_text = title
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="box"):
+            yield Static(self.title_text)
+            yield Input(placeholder="lowercase-with-hyphens · Enter opens the editor")
+
+    def on_input_submitted(self, event):
+        event.stop()
+        self.dismiss(event.value.strip() or None)
 
 
 class MessageBox(TextArea):
@@ -187,9 +231,18 @@ def route_label(workspace, project, role):
 def agent_label(workspace, project, role, marked=False):
     icon, style = STATES[workspace.status(project, role)]
     queued = len(workspace.pending[project, role])
-    return Text.assemble(("◆ " if marked else "", "bold magenta"), (f"{icon} ", style), (role, "bold" if role == "coordinator" else ""),
+    return Text.assemble(("◆ " if marked else "", "bold magenta"), (f"{icon} ", style),
+                         (role, "reverse bold" if marked else "bold" if role == "coordinator" else ""),
                          (f"  {route_label(workspace, project, role)}", "dim"),
                          (f"  +{queued} queued" if queued else "", "yellow"))
+
+
+def child_label(row):
+    _, label, _, status, _, started, ended = row
+    icon, style = STATES["running" if status == "running" else "done" if status == "ok" else "failed"]
+    elapsed = int(time.time() - started)
+    return Text.assemble(("↳ ", "dim"), label, (f" {icon}", style),
+                         (f" {elapsed // 60}m {elapsed % 60:02d}s" if status == "running" else "", "yellow"))
 
 
 def project_label(workspace, project):
@@ -333,6 +386,7 @@ class Settings(ModalScreen):
 class ProjectScreen(ModalScreen):
     """Browse skills (load, offload, add, edit) and the shared AGENTS.md / PROJECT_MEMORY.md."""
     BINDINGS = [("escape,f4", "dismiss", "Close"), ("space", "toggle", "Load/offload"),
+                ("n", "new", "New skill"),
                 ("a", "add", "Add skill folder"), ("e", "edit", "Edit"), ("slash", "filter", "Filter")]
     CSS = """
     ProjectScreen { align: center middle; }
@@ -430,14 +484,25 @@ class ProjectScreen(ModalScreen):
             return self.notify("This skill is committed in the repo. Remove it there.", severity="warning")
         try:
             if skill["state"] == "loaded":
-                knowledge.offload(self.project, skill)
+                self.app.set_skill(self.project, skill, False)
                 self.notify(f"Offloaded {skill['name']}. New agent turns no longer see it.")
             else:
-                knowledge.load(self.project, skill)
+                self.app.set_skill(self.project, skill, True)
                 self.notify(f"Loaded {skill['name']} for Claude, Codex and OpenCode in this project.")
         except OSError as error:
             self.notify(str(error), severity="error")
         self.refresh_view()
+
+    def action_new(self):
+        def chosen(name):
+            if not name:
+                return
+            try:  # create, open in $EDITOR, load into this project: what /skill new does
+                self.notify(commands.skill(self.app, ["new", name]))
+            except (ValueError, OSError) as error:
+                self.notify(str(error), severity="error")
+            self.refresh_view()
+        self.app.push_screen(NamePrompt("Name of the new skill"), chosen)
 
     def action_add(self):
         def chosen(path):
@@ -576,10 +641,147 @@ class ProjectPicker(ModalScreen):
         self.dismiss()
 
 
+class TaskEdit(ModalScreen):
+    """Title and notes of one task; dismisses with (title, notes) or None."""
+    BINDINGS = [("escape", "dismiss", "Cancel"), Binding("ctrl+s", "save", "Save", priority=True)]
+    CSS = """
+    TaskEdit { align: center middle; }
+    #box { width: 90; height: 22; border: round $accent; padding: 0 1; background: $surface; }
+    #notes { height: 1fr; }
+    """
+
+    def __init__(self, title="", notes=""):
+        super().__init__()
+        self.title_text, self.notes = title, notes
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="box"):
+            yield Static("[b]Task[/b] · title, then notes")
+            yield Input(self.title_text, placeholder="Title", max_length=200, id="title")
+            yield TextArea(self.notes, id="notes")
+            yield Footer()
+
+    def on_input_submitted(self, event):
+        event.stop()
+        self.action_save()
+
+    def action_save(self):
+        title, notes = self.query_one("#title", Input).value.strip(), self.query_one("#notes", TextArea).text
+        if not title or len(notes) > 2000:
+            return self.notify("A task needs a title; notes are at most 2000 characters.", severity="error")
+        self.dismiss((title, notes))
+
+
+class TasksScreen(ModalScreen):
+    """The project's tasks: what the agents registered and what you add."""
+    BINDINGS = [("escape,f7", "dismiss", "Close"), ("a", "add", "Add"), ("e", "edit", "Edit"),
+                ("space,x", "done", "Done/reopen"), ("s", "start", "In progress"), ("delete", "delete", "Delete"),
+                ("f", "filter", "Open/all")]
+    CSS = """
+    TasksScreen { align: center middle; }
+    #box { width: 96%; height: 92%; border: round $accent; padding: 0 1; background: $surface; }
+    DataTable { height: 1fr; }
+    #notes { height: auto; max-height: 8; color: $text-muted; }
+    """
+
+    def __init__(self, project):
+        super().__init__()
+        self.project, self.include_done, self.rows, self.seen = project, True, [], None
+
+    @property
+    def workspace(self):
+        return self.app.workspace
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="box"):
+            yield Static(id="heading")
+            yield DataTable(cursor_type="row")
+            yield Static(id="notes", markup=False)
+            yield Footer()
+
+    def on_mount(self):
+        self.query_one(DataTable).add_columns("#", "Status", "Task", "Owner", "Updated")
+        self.render_table()
+        self.query_one(DataTable).focus()
+        self.set_interval(0.5, self.render_table)  # agents change tasks while this is open
+
+    def render_table(self):
+        if self.seen == (changes := self.workspace.task_changes[self.project], self.include_done):
+            return
+        self.seen = changes, self.include_done
+        table, current = self.query_one(DataTable), self.current()
+        self.rows = self.workspace.tasks(self.project, self.include_done)
+        table.clear()
+        for task_id, status, title, owner, updated, _ in self.rows:
+            style = "dim" if status == "done" else "yellow" if status == "in-progress" else ""
+            table.add_row(*(Text(str(cell), style) for cell in (
+                task_id, status, title, owner, time.strftime("%m-%d %H:%M", time.localtime(updated)))))
+        ids = [row[0] for row in self.rows]
+        if current and current[0] in ids:
+            table.move_cursor(row=ids.index(current[0]))
+        self.query_one("#heading", Static).update(Text.assemble(
+            ("Tasks", "bold"), f" · {self.project.name} · {'all' if self.include_done else 'open only'}",
+            ("" if self.rows else " · none yet, press a to add one", "dim")))
+        self.show_notes()
+
+    def current(self):
+        row = self.query_one(DataTable).cursor_row
+        return self.rows[row] if 0 <= row < len(self.rows) else None
+
+    def show_notes(self):
+        task = self.current()
+        self.query_one("#notes", Static).update(task[5] if task else "")
+
+    def on_data_table_row_highlighted(self, _event):
+        self.show_notes()
+
+    def change(self, method, *args, **kwargs):
+        try:
+            method(self.project, *args, **kwargs)
+        except ValueError as error:
+            self.notify(str(error), severity="error", markup=False)
+        self.render_table()
+
+    def action_add(self):
+        def chosen(result):
+            if result:
+                self.change(self.workspace.add_task, *result)
+        self.app.push_screen(TaskEdit(), chosen)
+
+    def action_edit(self):
+        if not (task := self.current()):
+            return
+
+        def chosen(result):
+            if result:
+                self.change(self.workspace.update_task, task[0], *result)
+        self.app.push_screen(TaskEdit(task[2], task[5]), chosen)
+
+    def action_done(self):
+        if task := self.current():
+            self.change(self.workspace.update_task, task[0], status="open" if task[1] == "done" else "done")
+
+    def action_start(self):
+        if task := self.current():
+            self.change(self.workspace.update_task, task[0], status="in-progress")
+
+    def action_delete(self):
+        if task := self.current():
+            self.app.ask(f"Delete task #{task[0]} '{task[2]}'? (y/n)",
+                         lambda: self.change(self.workspace.delete_task, task[0]))
+
+    def action_filter(self):
+        self.include_done = not self.include_done
+        self.render_table()
+
+
 class AgentTree(Tree):
+    BINDINGS = [Binding("shift+up", "app.extend(-1)", show=False), Binding("shift+down", "app.extend(1)", show=False),
+                Binding("delete,backspace", "app.delete_marked", show=False)]
+
     def on_click(self, event):
-        if event.button == 3:
-            event.prevent_default()  # a right click opens the menu; it must not also expand or select
+        if event.button == 3 or event.ctrl or event.shift:
+            event.prevent_default()  # the app handles these; they must not also expand or open
 
 
 class ContextMenu(ModalScreen):
@@ -641,7 +843,11 @@ class AgentHandler(App):
     #side { width: 62; border-right: solid $primary-darken-2; }
     #agents { height: 1fr; scrollbar-size-horizontal: 0; }
     #knowledge { height: auto; padding: 0 1; border-top: solid $primary-darken-2; }
-    #header { height: 1; padding: 0 1; background: $boost; }
+    #topbar { height: 1; background: $boost; }
+    #header { width: 1fr; padding: 0 1; }
+    #version { width: auto; padding: 0 1; color: $text-muted; }
+    #badge { width: auto; padding: 0 1; display: none; text-style: bold; color: $warning; }
+    #badge.lit { background: $warning; color: $background; }
     #chats { height: 1fr; }
     Chat { height: 1fr; padding: 0 1; }
     Chat .author { margin: 1 0 0 0; }
@@ -664,10 +870,12 @@ class AgentHandler(App):
         Binding("f4", "project", "Skills & memory"),
         Binding("f5", "new_agent", "New agent"),
         Binding("f6", "menu", "Menu", priority=True),  # TextArea also uses F6
+        Binding("f7", "tasks", "Tasks", priority=True),  # TextArea also uses F7
         Binding("f8", "interrupt", "Interrupt"),
         Binding("f9", "close", "Close agent"),
         Binding("ctrl+t", "mark", "Mark"),
         Binding("escape", "clear_marks", show=False),
+        Binding("ctrl+o", "sidebar", "Sidebar"),
         Binding("up", "hint(-1)", show=False),
         Binding("down", "hint(1)", show=False),
         Binding("pageup", "scroll(-1)", show=False, priority=True),
@@ -679,8 +887,11 @@ class AgentHandler(App):
         super().__init__()
         self.workspace, self.projects = workspace, projects
         self.project, self.role = projects[0], "coordinator"
+        self.child, self.shown = None, None  # selected sub-agent row id; key of the chat on screen
         self.nodes, self.chats, self.completions = {}, {}, []
         self.marks = set()  # (project, worker) pairs picked for closing together
+        self.task_seen, self.task_noticed = {}, {}  # per project: changes looked at; (changes, blink until)
+        self.anchor = self.range_end = None  # where a Shift range starts, and where Shift+arrows left it
 
     def compose(self) -> ComposeResult:
         with Horizontal():
@@ -688,12 +899,15 @@ class AgentHandler(App):
                 yield AgentTree("Projects", id="agents")
                 yield Static(id="knowledge")
             with Vertical():
-                yield Static(id="header")
+                with Horizontal(id="topbar"):
+                    yield Static(id="header")
+                    yield Static(id="badge")
+                    yield Static(f"v{app_version()}", id="version")
                 yield Vertical(id="chats")
                 yield Static(Text("● working…", "yellow"), id="working")
                 yield OptionList(id="hints")
                 yield MessageBox(id="message", placeholder="Message the selected agent · / for commands · Shift+Enter for a new line")
-        yield Footer()
+        yield TwoLineFooter()
 
     def on_mount(self):
         if self.workspace.demo:
@@ -702,6 +916,8 @@ class AgentHandler(App):
         self.query_one("#hints", OptionList).can_focus = False  # typing stays in the message box
         self.set_interval(0.2, self.tick)
         self.set_interval(3, self.refresh_knowledge)
+        for project in self.projects:
+            self.load_builtin_skills(project)
         self.select(self.project, self.role)
         self.refresh_knowledge()
         for provider in PROVIDERS:
@@ -714,7 +930,47 @@ class AgentHandler(App):
             self.workspace.save_setting("", f"project:{path}", str(path))
             with self.workspace.db:
                 self.workspace.db.execute("DELETE FROM settings WHERE project='' AND name=?", (f"closed:{path}",))
+            self.load_builtin_skills(path)
         self.select(path, "coordinator")
+
+    def load_builtin_skills(self, project):
+        try:
+            knowledge.load_builtins(project, lambda name: self.workspace.setting(project, f"skill_off:{name}"))
+        except OSError as error:
+            self.notify(f"Could not link the built-in skills into {project.name}: {error}", markup=False)
+
+    def set_skill(self, project, skill, on):
+        """Load or offload a skill; remember it for the shipped ones so they stay off."""
+        (knowledge.load if on else knowledge.offload)(project, skill)
+        if skill.get("builtin"):
+            self.workspace.save_setting(project, f"skill_off:{skill['name']}", "" if on else "1")
+
+    def action_tasks(self):
+        if isinstance(self.screen, ModalScreen):
+            return
+        project = self.project
+
+        def closed(_):
+            self.task_seen[project] = self.workspace.task_changes[project]
+        closed(None)
+        self.show_badge()
+        self.push_screen(TasksScreen(project), closed)
+
+    def show_badge(self):
+        """'Tasks ●N' after changes the user has not looked at: blinks for a few seconds, then stays."""
+        project, now = self.project, time.monotonic()
+        changes = self.workspace.task_changes[project]
+        if isinstance(self.screen, TasksScreen):
+            self.task_seen[project] = changes
+        unseen = changes - self.task_seen.get(project, 0)
+        if self.task_noticed.get(project, (0, 0))[0] != changes:
+            self.task_noticed[project] = changes, now + 5
+        badge = self.query_one("#badge", Static)
+        badge.display = unseen > 0
+        if unseen > 0:
+            badge.update(f"Tasks ●{unseen}")
+            until = self.task_noticed[project][1]
+            badge.set_class(now >= until or int(now / 0.4) % 2 == 0, "lit")
 
     def ask(self, question, then):
         self.push_screen(Confirm(question), lambda yes: then() if yes else None)
@@ -757,6 +1013,8 @@ class AgentHandler(App):
     def action_close(self):
         if isinstance(self.screen, ModalScreen):
             return
+        if self.child:
+            return self.notify("Sub-agents are read-only; select the parent agent.")
         project, role = self.project, self.role
         marked = [name for name in self.workspace.agents(project) if (project, name) in self.marks]
         if marked:
@@ -769,10 +1027,75 @@ class AgentHandler(App):
     def action_mark(self):
         if isinstance(self.screen, ModalScreen):
             return
+        if self.child:
+            return self.notify("Sub-agents are read-only; select the parent agent.")
         if self.role == "coordinator":
             return self.notify("The coordinator cannot be marked; select a worker.")
         self.marks ^= {(self.project, self.role)}
         self.tick()
+
+    def agent_keys(self, project):
+        """(project, role) of its agents in sidebar order; the coordinator is first."""
+        node = self.nodes[project, None]
+        return [leaf.data for leaf in node.children]
+
+    def mark_range(self, project, start, end):
+        """Make the selection in PROJECT the workers from START to END."""
+        keys = self.agent_keys(project)
+        low, high = sorted((keys.index(start), keys.index(end)))
+        self.marks = {key for key in self.marks if key[0] != project}
+        self.marks |= {key for key in keys[low:high + 1] if key[1] != "coordinator"}
+        self.tick()
+
+    def action_sidebar(self):
+        if isinstance(self.screen, ModalScreen):
+            return
+        tree = self.query_one(Tree)
+        self.query_one("#message" if tree.has_focus else "#agents").focus()
+
+    def action_extend(self, step):
+        tree = self.query_one(Tree)
+        node = tree.cursor_node
+        if node is None or node.data is None or node.data[1] is None:
+            return tree.action_cursor_down() if step > 0 else tree.action_cursor_up()
+        project, role = node.data[:2]  # a sub-agent counts as its parent
+        keys, key = self.agent_keys(project), (project, role)
+        end = keys[max(0, min(len(keys) - 1, keys.index(key) + step))]
+        if key != self.range_end:  # the cursor was moved: a new range starts here
+            self.anchor = key
+        if self.anchor not in keys or self.anchor[1] == "coordinator":
+            self.anchor = end
+        self.range_end = end
+        self.mark_range(project, self.anchor, end)
+        tree.move_cursor(self.nodes[end])
+
+    def action_delete_marked(self):
+        node = self.query_one(Tree).cursor_node
+        if node is None or node.data is None:
+            return
+        project, role = node.data[:2]
+        names = [name for _, name in self.agent_keys(project) if (project, name) in self.marks]
+        if not names and len(node.data) == 2 and role not in (None, "coordinator"):
+            names = [role]
+        if names:
+            self.close_agents(project, names, f"Close {len(names)} selected worker(s)?")
+
+    def click_node(self, node, event):
+        """Ctrl toggles a worker in the selection, Shift selects a range, a plain click clears it."""
+        if not (event.ctrl or event.shift):
+            self.marks.clear()
+            return self.tick()
+        if len(node.data) != 2 or node.data[1] in (None, "coordinator"):
+            return
+        key = project, role = node.data
+        if event.ctrl:
+            self.marks ^= {key}
+            self.select(project, role)
+        else:
+            keys = self.agent_keys(project)
+            start = self.anchor if self.anchor in keys and self.anchor[1] != "coordinator" else key
+            self.mark_range(project, start, key)
+            self.query_one(Tree).move_cursor(node)
 
     def action_clear_marks(self):
         if not isinstance(self.screen, ModalScreen):
@@ -813,6 +1136,8 @@ class AgentHandler(App):
             close()
 
     def show_menu(self, node, at=None):
+        if len(node.data) == 3:  # sub-agents are read-only
+            return
         project, role = node.data
         self.select(project, role or "coordinator")
         items = [("New agent", "new")]
@@ -841,10 +1166,12 @@ class AgentHandler(App):
 
     def on_click(self, event):
         tree = self.query_one(Tree)
-        if event.button == 3 and event.widget is tree:
+        if event.widget is tree and event.button in (1, 3):
             node = tree.get_node_at_line(tree.scroll_offset.y + event.y)
             if node is not None and node.data is not None:
                 event.stop()
+                if event.button == 1:
+                    return self.click_node(node, event)
                 self.show_menu(node, (event.screen_x, event.screen_y))
 
     def refresh_knowledge(self):
@@ -860,13 +1187,16 @@ class AgentHandler(App):
             ("Project knowledge  ", "bold"), ("F4\n", "dim"), *files,
             f"Skills: {', '.join(loaded) if loaded else 'none loaded'}", (f"  +{globals_} global", "dim")))
 
-    def select(self, project, role):
+    def select(self, project, role, child=None):
         changed = project != self.project
-        self.project, self.role = project, role
+        self.project, self.role, self.child = project, role, child
+        if not child:
+            self.anchor = project, role
         if changed:
             self.refresh_knowledge()
         self.tick()
-        self.query_one(Tree).move_cursor(self.nodes[project, role])
+        node = self.nodes[project, role]
+        self.query_one(Tree).move_cursor(next((leaf for leaf in node.children if leaf.data[2] == child), node))
 
     def tick(self):
         if not self.is_running:
@@ -883,10 +1213,56 @@ class AgentHandler(App):
                     self.nodes[project, role] = parent.add_leaf("", data=(project, role))
                 self.nodes[project, role].set_label(agent_label(self.workspace, project, role,
                                                               (project, role) in self.marks))
+                self.show_children(project, role)
+        self.show_badge()
         self.render_chat()
+
+    def show_children(self, project, role):
+        """Sub-agents as leaves under the agent that started them."""
+        node = self.nodes[project, role]
+        rows = {row[0]: row for row in self.workspace.children(project, role)}
+        for leaf in list(node.children):
+            if leaf.data[2] not in rows:
+                leaf.remove()
+        leaves = {leaf.data[2]: leaf for leaf in node.children}
+        if rows and not node.allow_expand:
+            node.allow_expand = True
+            node.expand()
+        for child, row in rows.items():
+            leaf = leaves.get(child) or node.add_leaf("", data=None)
+            leaf.data = (project, role, child)  # the role changes on rename
+            leaf.set_label(child_label(row))
+
+    def show_chat(self, key, items):
+        self.shown = key
+        chat = self.chats.get(key)
+        for other in self.chats.values():
+            other.display = other is chat
+        if chat is not None:
+            return chat.update_messages(items)
+        chat = self.chats[key] = Chat(items)
+        self.query_one("#chats").mount(chat)
+        chat.call_after_refresh(chat.scroll_end, animate=False)
+
+    def render_child(self, row):
+        """A sub-agent's brief and result; read-only, the message box still goes to its parent."""
+        row_id, label, brief, status, result, _, _ = row
+        self.query_one("#header", Static).update(Text.assemble(
+            (f"{self.role} › ", "dim"), (label, "bold"), f"  {status}",
+            (f"  ·  read-only; you type to {self.role}", "dim")))
+        self.query_one("#working", Static).display = False
+        items = [((row_id, "brief"), "Brief", brief or "*The CLI does not report the brief.*")]
+        if result:
+            items.append(((row_id, "result"), "Error" if status == "error" else "Result", result))
+        self.show_chat((self.project, self.role, row_id), items)
 
     def render_chat(self):
         workspace, project, role = self.workspace, self.project, self.role
+        if self.child:
+            found = [row for row in workspace.children(project, role) if row[0] == self.child]
+            if found:
+                return self.render_child(found[0])
+            self.child = None  # it dropped out of the last five
         key = project, role
         rows = workspace.history_rows(project, role)
         live = [(None, "Tool" if kind == "activity" else role.capitalize(), value)
@@ -909,17 +1285,11 @@ class AgentHandler(App):
         for row_id, author, body in rows + live:
             if author == "Coordinator":
                 body = DELEGATION.sub("", body).strip()
+            if author in (role.capitalize(), "Coordinator") or author.startswith("Worker "):
+                body = TASKS.sub("", body).strip()
             if body.strip():
                 items.append((row_id, author, body))
-        chat = self.chats.get(key)
-        for other in self.chats.values():
-            other.display = other is chat
-        if chat is not None:
-            chat.update_messages(items)
-            return
-        chat = self.chats[key] = Chat(items)
-        self.query_one("#chats").mount(chat)
-        chat.call_after_refresh(chat.scroll_end, animate=False)
+        self.show_chat(key, items)
 
     def copy_to_clipboard(self, text):
         super().copy_to_clipboard(text)  # OSC 52, for terminals that support it
@@ -953,8 +1323,8 @@ class AgentHandler(App):
             self.notify(f"Could not open {path}: {error}", severity="error", markup=False)
 
     def on_tree_node_selected(self, event):
-        project, role = event.node.data
-        self.select(project, role or "coordinator")
+        project, role, *child = event.node.data
+        self.select(project, role or "coordinator", *child)
         self.query_one("#message", MessageBox).focus()
 
     def send(self, field):
@@ -1111,7 +1481,7 @@ class AgentHandler(App):
         self.notify("Interrupt sent." if sent else "No running turn to interrupt.")
 
     def action_scroll(self, direction):
-        chat = self.chats[self.project, self.role]
+        chat = self.chats[self.shown]
         if direction < 0 and chat.scroll_y == 0 and chat.hidden:
             return chat.show_earlier()
         chat.scroll_page_down() if direction > 0 else chat.scroll_page_up()

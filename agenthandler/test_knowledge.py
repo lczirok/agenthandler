@@ -29,7 +29,8 @@ class SkillsTest(unittest.TestCase):
         return {skill["name"]: skill["state"] for skill in knowledge.skills(self.project)}
 
     def test_load_offload_round_trip(self):
-        self.assertEqual(self.states(), {"lib-skill": "off", "cc-skill": "global", "repo-skill": "in repo"})
+        self.assertEqual(self.states(), {"lib-skill": "off", "cc-skill": "global", "repo-skill": "in repo",
+                                         "agenthandler-tasks": "off"})  # shipped, not linked here yet
         where = {s["name"]: s["where"] for s in knowledge.skills(self.project)}
         self.assertEqual(where["cc-skill"], "claude")
         skill = next(s for s in knowledge.skills(self.project) if s["name"] == "lib-skill")

@@ -22,6 +22,18 @@ LEGACY_PROVIDERS = {"coordinator": "codex", "architect": "claude", "designer": "
 CLAUDE_ALIASES = ("haiku", "sonnet", "opus")
 WORKER_NAME = re.compile(r"[a-z][a-z0-9-]{0,31}")
 DELEGATION = re.compile(r"```delegate\s*\n(.*?)\n```", re.DOTALL)
+TASKS = re.compile(r"```tasks\s*\n(.*?)\n```", re.DOTALL)
+TASK_VERBS = {"add": {"notes"}, "start": set(), "done": {"notes"}, "update": {"title", "notes"}}  # other keys allowed
+TASK_STATES = ("open", "in-progress", "done")
+
+
+def check_task(title, notes):
+    """Trimmed title and notes, or ValueError. Agents' replies and the user's edits both pass here."""
+    if not isinstance(title, str) or not 1 <= len(title.strip()) <= 200:
+        raise ValueError("A task title is 1-200 characters")
+    if not isinstance(notes, str) or len(notes) > 2000:
+        raise ValueError("Task notes are at most 2000 characters")
+    return " ".join(title.split()), notes.strip()
 
 
 class Workspace:
@@ -43,6 +55,16 @@ class Workspace:
                 project TEXT, name TEXT, value TEXT, PRIMARY KEY(project, name)
             );
             CREATE TABLE IF NOT EXISTS costs (project TEXT, role TEXT, amount REAL);
+            CREATE TABLE IF NOT EXISTS children (
+                id INTEGER PRIMARY KEY, project TEXT, role TEXT, call_id TEXT, label TEXT, brief TEXT,
+                status TEXT, result TEXT, started REAL, ended REAL
+            );
+            CREATE TABLE IF NOT EXISTS tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT, title TEXT, notes TEXT, status TEXT,
+                owner TEXT, created REAL, updated REAL
+            );
+            UPDATE children SET status='error', result='AgentHandler closed while this ran.', ended=started
+                WHERE status='running';
         """)
         self.pool = ThreadPoolExecutor(max_workers=8)
         self.incoming = SimpleQueue()
@@ -51,6 +73,7 @@ class Workspace:
         self.started = {}  # when each active turn began, for the elapsed time on screen
         self.live = defaultdict(list)
         self.problems = {}
+        self.task_changes = defaultdict(int)  # per project; the app flashes when it moves
         self.stop = threading.Event()
         self.lock = threading.Lock()
         self.processes = {}
@@ -166,6 +189,104 @@ class Workspace:
         )
         return list(reversed(rows.fetchall()))
 
+    def tasks(self, project, include_done=True):
+        """(id, status, title, owner, updated, notes): unfinished first, then newest."""
+        return self.db.execute(
+            "SELECT id, status, title, owner, updated, notes FROM tasks WHERE project=? "
+            f"{'' if include_done else 'AND status!=' + repr('done')} ORDER BY status='done', id DESC",
+            (str(project),)).fetchall()
+
+    def task(self, project, task_id):
+        return next((row for row in self.tasks(project) if row[0] == task_id), None)
+
+    def add_task(self, project, title, notes="", owner="user"):
+        title, notes = check_task(title, notes)
+        now = time.time()
+        with self.db:
+            cursor = self.db.execute("INSERT INTO tasks(project, title, notes, status, owner, created, updated) "
+                                     "VALUES (?, ?, ?, 'open', ?, ?, ?)", (str(project), title, notes, owner, now, now))
+        self.task_changes[project] += 1
+        return cursor.lastrowid
+
+    def update_task(self, project, task_id, title=None, notes=None, status=None, owner=None):
+        row = self.task(project, task_id)
+        if not row:
+            raise ValueError(f"No task #{task_id} in this project.")
+        title, notes = check_task(row[2] if title is None else title, row[5] if notes is None else notes)
+        status = status or row[1]
+        if status not in TASK_STATES:
+            raise ValueError(f"Unknown task status {status!r}.")
+        with self.db:
+            self.db.execute("UPDATE tasks SET title=?, notes=?, status=?, owner=?, updated=? WHERE id=?",
+                            (title, notes, status, owner or row[3], time.time(), task_id))
+        self.task_changes[project] += 1
+
+    def delete_task(self, project, task_id):
+        with self.db:
+            self.db.execute("DELETE FROM tasks WHERE project=? AND id=?", (str(project), task_id))
+        self.task_changes[project] += 1
+
+    def apply_tasks(self, project, role, reply):
+        """Apply the ```tasks blocks in an agent's reply; good entries count even when others are bad."""
+        problems = []
+        for block in TASKS.findall(reply):
+            try:
+                entries = json.loads(block)
+                if not isinstance(entries, list):
+                    raise ValueError("Expected a list")
+            except (ValueError, RecursionError) as error:
+                problems.append(str(error))
+                continue
+            for entry in entries:
+                try:
+                    self.apply_task(project, role, entry)
+                except ValueError as error:
+                    problems.append(str(error))
+        if problems:
+            self.add(project, role, "Error", f"Invalid task entries: {'; '.join(problems[:5])[:600]}")
+
+    def apply_task(self, project, role, entry):
+        if not isinstance(entry, dict):
+            raise ValueError("Expected a task object")
+        verbs = [verb for verb in TASK_VERBS if verb in entry]
+        if len(verbs) != 1 or set(entry) - {verbs[0]} - TASK_VERBS[verbs[0]]:
+            raise ValueError(f"Unknown task entry with keys {', '.join(sorted(entry))[:80]}")
+        verb, value = verbs[0], entry[verbs[0]]
+        if verb == "add":
+            self.add_task(project, value, entry.get("notes", ""), role)
+            return
+        if type(value) is not int or not self.task(project, value):
+            raise ValueError(f"No task #{str(value)[:20]} in this project")
+        if verb == "start":
+            self.update_task(project, value, status="in-progress", owner=role)
+        elif verb == "update":
+            self.update_task(project, value, title=entry.get("title"), notes=entry.get("notes"))
+        else:
+            _, note = check_task("x", entry.get("notes", ""))
+            old = self.task(project, value)[5]
+            self.update_task(project, value, status="done",
+                             notes="\n".join(filter(None, (old, note)))[-2000:])
+
+    def children(self, project, role, limit=5):
+        """The newest sub-agents ROLE started, oldest first: (id, label, brief, status, result, started, ended)."""
+        rows = self.db.execute(
+            "SELECT id, label, brief, status, result, started, ended FROM children "
+            "WHERE project=? AND role=? ORDER BY id DESC LIMIT ?", (str(project), role, limit))
+        return list(reversed(rows.fetchall()))
+
+    def child(self, project, role, update):
+        newest = "(SELECT MAX(id) FROM children WHERE project=? AND role=? AND call_id=?)"
+        where = (str(project), role, update["id"])
+        with self.db:
+            if "label" in update and not self.db.execute(
+                    f"SELECT 1 FROM children WHERE id={newest} AND status='running'", where).fetchone():
+                self.db.execute("INSERT INTO children(project, role, call_id, label, brief, status, result, started) "
+                                "VALUES (?, ?, ?, ?, ?, 'running', '', ?)",
+                                (*where, update["label"], update["brief"], time.time()))
+            if "status" in update:
+                self.db.execute(f"UPDATE children SET status=?, result=?, ended=? WHERE id={newest}",
+                                (update["status"], update["result"], time.time(), *where))
+
     def cost(self, project):
         return self.db.execute("SELECT SUM(amount) FROM costs WHERE project=?",
                                (str(project),)).fetchone()[0]
@@ -254,6 +375,12 @@ class Workspace:
             if direct:
                 sections.append("Recent messages from the user to workers:\n" + "\n".join(
                     f"to {name}: {body[:500]}" for name, body in reversed(direct)))
+        todo = self.tasks(project, include_done=False)
+        if todo:
+            sections.append("Open tasks:\n" + "\n".join(
+                f"#{task_id} [{status}] {title} ({owner})"
+                for task_id, status, title, owner, *_ in sorted(todo, reverse=True)[:20])
+                + "\nManage tasks with a ```tasks block; see the agenthandler-tasks skill.")
         if not resumed:
             sections.append("Use project instructions in AGENTS.md when present.")
             # A new session (first turn, or after a provider/model switch) gets the local transcript.
@@ -318,6 +445,8 @@ class Workspace:
             elif kind == "cost":
                 with self.db:
                     self.db.execute("INSERT INTO costs VALUES (?, ?, ?)", (str(project), role, value))
+            elif kind == "child":
+                self.child(project, role, value)
             elif kind == "error":
                 self.problems[key] = value
             elif kind in {"text", "activity"} and value:
@@ -334,12 +463,18 @@ class Workspace:
         reply = "\n".join(entry for kind, entry in output if kind == "text")
         output.clear()
         error = self.problems.pop(key, None)
+        with self.db:  # whatever is still open ended with the turn
+            self.db.execute("UPDATE children SET status=?, ended=? WHERE project=? AND role=? AND status='running'",
+                            ("error" if error else "ok", time.time(), str(project), role))
         if error or not reply:
             self.add(project, role, "Error", error or "No response received. Check CLI login and model configuration.")
+        if not error:
+            self.apply_tasks(project, role, reply)  # before delegating, so workers see the new tasks
         if role == "coordinator" and not error:
             self.delegate(project, reply)
         elif role != "coordinator":
-            self.add(project, "coordinator", f"Worker {role}", error or reply or "No response received.")
+            report = TASKS.sub("", reply).strip()
+            self.add(project, "coordinator", f"Worker {role}", error or report or "No response received.")
         self.start(project, role)
 
     def add_workers(self, project, workers):
@@ -418,6 +553,8 @@ class Workspace:
                  (f"Worker {new}", key, f"Worker {old}")),
                 ("UPDATE sessions SET role=? WHERE project=? AND role=?", (new, key, old)),
                 ("UPDATE costs SET role=? WHERE project=? AND role=?", (new, key, old)),
+                ("UPDATE children SET role=? WHERE project=? AND role=?", (new, key, old)),
+                ("UPDATE tasks SET owner=? WHERE project=? AND owner=?", (new, key, old)),
                 ("UPDATE workers SET name=? WHERE project=? AND name=?", (new, key, old)),
             ):
                 self.db.execute(sql, args)

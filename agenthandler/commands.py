@@ -90,6 +90,8 @@ def run(app, text):
     head, _, rest = text[1:].strip().partition(" ")
     args = rest.split()
     workspace, project = app.workspace, app.project
+    if head in ("close", "rename") and app.child:
+        raise ValueError("Sub-agents are read-only; select the parent agent first.")
     if head == "model":
         if len(args) != 1:
             raise ValueError("Usage: /model ID   (Tab completes, 'default' = CLI default)")
@@ -202,8 +204,8 @@ def skill(app, args):
     if action == "off":
         if found[name]["state"] != "loaded":
             raise ValueError(f"{name} is {found[name]['state']}; only skills loaded here can be offloaded.")
-        knowledge.offload(app.project, found[name])
+        app.set_skill(app.project, found[name], False)
     else:
-        knowledge.load(app.project, found[name])
+        app.set_skill(app.project, found[name], True)
     app.refresh_knowledge()
     return f"{name} {'offloaded' if action == 'off' else 'loaded for Claude, Codex and OpenCode'} in this project."

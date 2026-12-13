@@ -2,6 +2,7 @@
 
 import asyncio
 from concurrent.futures import Future
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -11,7 +12,8 @@ from unittest import mock
 from textual.widgets import Input, Markdown, Tree
 
 from . import commands
-from .__main__ import AgentHandler, Chat, Confirm, ContextMenu, FolderPicker, MessageBox, ProjectPicker, ProjectScreen, Settings
+from .__main__ import AgentHandler, Chat, Confirm, ContextMenu, FolderPicker, MessageBox, ProjectPicker, ProjectScreen, Settings, TasksScreen
+from .providers import events
 from .workspace import Workspace
 
 
@@ -526,6 +528,204 @@ class DemoFlow(unittest.IsolatedAsyncioTestCase):
                         app.open_link(bad)
                     web.assert_not_called()
                     opener.assert_not_called()
+        finally:
+            workspace.close()
+
+    async def test_new_skill_version_and_footer(self):
+        project, home = Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp())
+        workspace = Workspace(":memory:", demo=True)
+        app = AgentHandler(workspace, [project])
+        try:
+            with mock.patch.dict(os.environ, {"HOME": str(home)}):
+                async with app.run_test(size=(140, 40)) as pilot:
+                    await pilot.pause(0.3)
+                    badge = app.query_one("#version")
+                    self.assertRegex(str(badge.render()), r"^v\d+\.\d+\.\d+$")
+                    self.assertEqual((badge.region.y, badge.region.right), (0, 140))
+                    keys = app.query("TwoLineFooter FooterKey")
+                    self.assertEqual(len({key.region.y for key in keys}), 2)
+                    self.assertTrue(all(0 < key.region.right <= 140 for key in keys))
+
+                    await pilot.press("f4")
+                    await pilot.pause(0.3)
+                    with mock.patch.object(app, "edit_file") as editor:
+                        await pilot.press("n")
+                        await pilot.press(*"my-skill", "enter")
+                        await pilot.pause(0.3)
+                    path = editor.call_args.args[0]
+                    self.assertEqual((path.name, path.parent.name), ("SKILL.md", "my-skill"))
+                    self.assertTrue((project / ".claude/skills/my-skill").is_symlink())
+                    self.assertIn("my-skill", [skill["name"] for skill in app.screen.listed])
+        finally:
+            workspace.close()
+
+    async def test_sub_agents_in_sidebar(self):
+        project = Path(tempfile.mkdtemp())
+        workspace = Workspace(":memory:", demo=True)
+        app = AgentHandler(workspace, [project])
+        key = project, "helper"
+
+        def feed(event):
+            for kind, value in events("claude", json.dumps(event)):
+                workspace.incoming.put((key, kind, value))
+
+        try:
+            async with app.run_test(size=(140, 40)) as pilot:
+                workspace.add_workers(project, [("helper", "claude", "")])
+                feed({"type": "assistant", "message": {"content": [{
+                    "type": "tool_use", "id": "toolu_1", "name": "Agent",
+                    "input": {"subagent_type": "Explore", "prompt": "find the bug"}}]}})
+                await pilot.pause(0.5)
+                leaf, = app.nodes[key].children
+                self.assertRegex(leaf.label.plain, r"^↳ Agent: Explore ● 0m \d\ds$")
+                tree = app.query_one("#agents")
+                tree.select_node(leaf)
+                await pilot.pause(0.5)
+                self.assertEqual((app.role, app.child, tree.cursor_node), ("helper", leaf.data[2], leaf))
+                chat = app.chats[app.shown]
+                self.assertEqual(chat.items[0][1:], ("Brief", "find the bug"))
+                await pilot.press("f9")
+                self.assertNotIsInstance(app.screen, Confirm)
+                with self.assertRaises(ValueError):
+                    commands.run(app, "/close")
+
+                feed({"type": "system", "subtype": "task_notification", "tool_use_id": "toolu_1",
+                      "status": "failed", "summary": "it broke"})
+                await pilot.pause(0.5)
+                self.assertEqual(leaf.label.plain, "↳ Agent: Explore ✗")
+                self.assertEqual(chat.items[1][1:], ("Error", "it broke"))
+                for number in range(6):
+                    workspace.child(project, "helper", {"id": str(number), "label": f"n{number}", "brief": "",
+                                                        "status": "ok", "result": ""})
+                await pilot.pause(0.5)
+                self.assertEqual([node.label.plain.split()[1] for node in app.nodes[key].children],
+                                 [f"n{number}" for number in range(1, 6)])
+                self.assertIsNone(app.child)  # the selected one aged out
+                workspace.rename(project, "helper", "renamed")
+                app.renamed(project, "helper", "renamed")
+                self.assertEqual(len(app.nodes[project, "renamed"].children), 5)
+                self.assertEqual(app.nodes[project, "renamed"].children[0].data[1], "renamed")
+        finally:
+            workspace.close()
+
+    async def test_sidebar_selection(self):
+        project = Path(tempfile.mkdtemp())
+        workspace = Workspace(":memory:", demo=True)
+        app = AgentHandler(workspace, [project])
+        try:
+            async with app.run_test(size=(140, 40)) as pilot:
+                workspace.add_workers(project, [(name, "codex", "") for name in ("a", "b", "c", "d")])
+                await pilot.pause(0.5)
+                tree, field = app.query_one("#agents"), app.query_one("#message", MessageBox)
+                marked = lambda: sorted(name for _, name in app.marks)
+
+                async def click(line, **keys):  # line 0 is the project, 1 the coordinator, then a..d
+                    await pilot.click("#agents", offset=(8, line), **keys)
+                    await pilot.pause(0.2)
+
+                await click(1, control=True)
+                self.assertEqual(marked(), [])
+                await click(2, control=True)
+                await click(4, control=True)
+                self.assertEqual(marked(), ["a", "c"])
+                await click(5, control=True)
+                await click(5, control=True)  # toggles off again
+                self.assertTrue(tree.has_focus)
+                await pilot.press("delete")
+                await pilot.pause(0.2)
+                self.assertIn("a, c", app.screen.question)
+                await pilot.press("y")
+                await pilot.pause(0.3)
+                self.assertEqual(workspace.agents(project), ["coordinator", "b", "d"])
+
+                # Shift+click: from the last clicked worker to this one; a plain click clears.
+                await click(2)
+                self.assertEqual(marked(), [])
+                await click(3, shift=True)
+                self.assertEqual(marked(), ["b", "d"])
+                await click(2)
+                self.assertEqual(marked(), [])
+
+                workspace.add_workers(project, [("e", "codex", "")])
+                await pilot.pause(0.3)
+                field.focus()
+                field.value = "xy"
+                field.move_cursor((0, 0))
+                await pilot.pause(0.2)
+                self.assertTrue(field.has_focus)
+                await pilot.press("delete")
+                self.assertEqual(field.value, "y")  # deletes text, closes nothing
+                self.assertNotIsInstance(app.screen, Confirm)
+
+                await pilot.press("ctrl+o")
+                self.assertTrue(tree.has_focus)
+                tree.move_cursor(app.nodes[project, "coordinator"])
+                await pilot.press("shift+down", "shift+down", "shift+down")
+                self.assertEqual(marked(), ["b", "d", "e"])
+                await pilot.press("shift+up")
+                self.assertEqual(marked(), ["b", "d"])
+                await pilot.press("escape")
+                self.assertEqual(marked(), [])
+                await pilot.press("up", "up", "up")  # plain arrows only move
+                tree.move_cursor(app.nodes[project, "b"])
+                await pilot.press("shift+down", "shift+down")
+                self.assertEqual(marked(), ["b", "d", "e"])
+                self.assertNotIn((project, "coordinator"), app.marks)
+                await pilot.press("escape", "backspace")  # nothing selected: the highlighted worker
+                await pilot.pause(0.2)
+                self.assertIn("Will close: e\n", app.screen.question)
+                await pilot.press("n")
+        finally:
+            workspace.close()
+
+    async def test_tasks_screen_badge_and_builtin_skill(self):
+        project = Path(tempfile.mkdtemp())
+        workspace = Workspace(":memory:", demo=True)
+        app = AgentHandler(workspace, [project])
+        links = [project / folder / "agenthandler-tasks" for folder in (".claude/skills", ".agents/skills")]
+        try:
+            async with app.run_test(size=(140, 40)) as pilot:
+                await pilot.pause(0.3)
+                self.assertTrue(all(link.is_symlink() and (link / "SKILL.md").is_file() for link in links))
+                field = app.query_one("#message", MessageBox)
+                badge = app.query_one("#badge")
+                self.assertFalse(badge.display)
+                workspace.add_task(project, "First", owner="docs")
+                workspace.add(project, "coordinator", "Coordinator", 'Ok.\n```tasks\n[{"add": "x"}]\n```')
+                await pilot.pause(0.5)
+                self.assertTrue(badge.display)
+                self.assertIn("●1", str(badge.render()))
+                self.assertEqual(app.chats[app.shown].items[-1][2], "Ok.")
+
+                await pilot.press("f7")  # while typing
+                await pilot.pause(0.3)
+                self.assertIsInstance(app.screen, TasksScreen)
+                self.assertFalse(badge.display)
+                await pilot.press("space")
+                self.assertEqual(workspace.task(project, 1)[1], "done")
+                await pilot.press("x", "s")
+                self.assertEqual(workspace.task(project, 1)[1], "in-progress")
+                await pilot.press("a")
+                await pilot.press(*"Second", "enter")
+                await pilot.pause(0.3)
+                self.assertEqual([row[2] for row in app.screen.rows], ["Second", "First"])
+                await pilot.press("delete", "y")
+                await pilot.pause(0.3)
+                self.assertEqual(len(workspace.tasks(project)), 1)
+                await pilot.press("escape")
+                await pilot.pause(0.5)
+                self.assertFalse(badge.display)  # own changes do not flash
+
+                field.value = "/skill off agenthandler-tasks"
+                await pilot.press("enter")
+                await pilot.pause(0.3)
+                self.assertFalse(any(link.is_symlink() for link in links))
+                app.load_builtin_skills(project)
+                self.assertFalse(any(link.is_symlink() for link in links))
+                field.value = "/skill load agenthandler-tasks"
+                await pilot.press("enter")
+                await pilot.pause(0.3)
+                self.assertTrue(all(link.is_symlink() for link in links))
         finally:
             workspace.close()
 

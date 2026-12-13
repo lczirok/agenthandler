@@ -11,7 +11,7 @@ from concurrent.futures import Future
 from unittest import mock
 
 from .__main__ import project_label
-from .providers import command, events, models, shell_command, tool_line
+from .providers import cli_child, command, events, models, shell_command, tool_line
 from .workspace import Workspace
 
 
@@ -126,6 +126,118 @@ class CoordinatorContextTest(unittest.TestCase):
         self.assertNotIn("delegated task", prompt)
         self.assertIn("PROJECT_MEMORY.md", prompt)
         self.assertNotIn("Recent messages from the user", workspace.prompt(project, "docs", "You", "go", True))
+
+
+# Trimmed from real `claude -p --output-format stream-json` output.
+AGENT_USE = {"type": "assistant", "parent_tool_use_id": None, "message": {"content": [{
+    "type": "tool_use", "id": "toolu_1", "name": "Agent", "input": {
+        "subagent_type": "general-purpose", "description": "say ok", "prompt": "reply with the word ok"}}]}}
+AGENT_LAUNCHED = {"type": "user", "parent_tool_use_id": None,
+                  "tool_use_result": {"isAsync": True, "status": "async_launched"}, "message": {"content": [{
+                      "type": "tool_result", "tool_use_id": "toolu_1", "content": "Async agent launched"}]}}
+AGENT_INSIDE = {"type": "assistant", "parent_tool_use_id": "toolu_1",
+                "message": {"content": [{"type": "text", "text": "ok"}]}}
+AGENT_DONE = {"type": "system", "subtype": "task_notification", "tool_use_id": "toolu_1",
+              "status": "completed", "summary": "ok"}
+
+
+class ChildTest(unittest.TestCase):
+    def children(self, provider, *lines):
+        return [value for line in lines for kind, value in events(provider, json.dumps(line)) if kind == "child"]
+
+    def test_claude_agent_tool_start_and_end(self):
+        start, = self.children("claude", AGENT_USE)
+        self.assertEqual((start["label"], start["brief"]), ("Agent: general-purpose", "reply with the word ok"))
+        self.assertEqual(self.children("claude", AGENT_LAUNCHED), [])  # launched is not finished
+        self.assertEqual(list(events("claude", json.dumps(AGENT_INSIDE))), [])
+        done, = self.children("claude", AGENT_DONE)
+        self.assertEqual((done["id"], done["status"], done["result"]), ("toolu_1", "ok", "ok"))
+        result = {"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "toolu_2", "is_error": True, "content": "boom"}]}}
+        self.assertEqual(self.children("claude", result), [{"id": "toolu_2", "status": "error", "result": "boom"}])
+
+    def test_shell_commands_that_start_an_agent(self):
+        command = ('cd /tmp && timeout 600 opencode --standalone run --auto --model deepseek/deepseek-v4-pro '
+                   '-- "Fix the bug; then: run tests"')
+        self.assertEqual(cli_child(command), ("deepseek-v4-pro", "Fix the bug; then: run tests"))
+        self.assertEqual(cli_child("claude -p --model haiku 'say ok' < /dev/null"), ("haiku", "say ok"))
+        self.assertEqual(cli_child("codex exec -s read-only 'review it'"), ("codex", "review it"))
+        for other in ('echo "opencode run x"', "opencode models", "claude --version", "grep 'codex exec' a", "x 'y"):
+            self.assertIsNone(cli_child(other), other)
+        bash = {"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "t", "name": "Bash", "input": {"command": command}}]}}
+        self.assertEqual(self.children("claude", bash)[0]["label"], "deepseek-v4-pro")
+
+    def test_codex_and_opencode_shapes(self):
+        item = {"id": "item_1", "type": "command_execution", "command": "/bin/bash -lc 'claude -p hi'",
+                "aggregated_output": "", "exit_code": None, "status": "in_progress"}
+        start, = self.children("codex", {"type": "item.started", "item": item})
+        self.assertNotIn("status", start)
+        item.update(aggregated_output="yo", exit_code=1, status="completed")
+        done, = self.children("codex", {"type": "item.completed", "item": item})
+        self.assertEqual((done["status"], done["result"]), ("error", "yo"))
+        spawn = {"type": "item.started", "item": {"id": "item_2", "type": "collab_tool_call",
+                                                  "tool": "spawn_agent", "prompt": None, "status": "in_progress"}}
+        self.assertEqual(self.children("codex", spawn)[0]["label"], "Codex sub-agent")
+        shell = {"type": "tool_use", "part": {"tool": "shell", "id": "call_1", "state": {
+            "status": "completed", "input": {"command": "opencode run -m a/b 'go'"}, "output": "done",
+            "metadata": {"metadata": {"exit": 0}}}}}
+        ran, = self.children("opencode", shell)
+        self.assertEqual((ran["label"], ran["status"], ran["result"]), ("b", "ok", "done"))
+
+
+class TaskTest(unittest.TestCase):
+    def setUp(self):
+        self.project = Path(tempfile.mkdtemp())
+        self.workspace = Workspace(":memory:", demo=True)
+        self.addCleanup(self.workspace.close)
+
+    def reply(self, role, text):
+        key = self.project, role
+        self.workspace.active[key] = ("x",)
+        self.workspace.live[key].append(("text", text))
+        self.workspace.finish(self.project, role)
+
+    def block(self, *entries):
+        return f"```tasks\n{json.dumps(entries)}\n```"
+
+    def rows(self):
+        return {row[0]: (row[1], row[2], row[3]) for row in self.workspace.tasks(self.project)}
+
+    def test_add_start_update_done_and_invalid_entries(self):
+        self.reply("docs", self.block({"add": "Write docs", "notes": "all of them"}, {"add": "Ship"}))
+        self.assertEqual(self.rows(), {1: ("open", "Write docs", "docs"), 2: ("open", "Ship", "docs")})
+        self.reply("ops", self.block({"start": 2}, {"update": 1, "title": "Write better docs"}))
+        self.assertEqual(self.rows()[2], ("in-progress", "Ship", "ops"))
+        self.assertEqual(self.rows()[1], ("open", "Write better docs", "docs"))
+        other = Path(tempfile.mkdtemp())
+        foreign = self.workspace.add_task(other, "Elsewhere")
+        self.reply("ops", self.block(
+            {"done": 2, "notes": "released"}, {"done": foreign}, {"done": True}, {"add": ""}, {"add": "x" * 201},
+            {"add": "n", "notes": "y" * 2001}, {"start": 1, "status": "done"}, "junk", {"add": 5}))
+        self.assertEqual(self.rows()[2][0], "done")
+        self.assertEqual(self.workspace.task(self.project, 2)[5], "released")
+        self.assertEqual(sorted(self.rows()), [1, 2])
+        self.assertEqual(self.rows()[1][0], "open")
+        errors = [body for author, body in self.workspace.history(self.project, "ops") if author == "Error"]
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(self.workspace.task(other, foreign)[1], "open")
+        self.reply("ops", "```tasks\nnot json\n```")
+        self.assertIn("Invalid task entries", self.workspace.history(self.project, "ops")[-1][1])
+
+    def test_blocks_together_and_the_prompt(self):
+        self.assertNotIn("Open tasks", self.workspace.prompt(self.project, "docs", "You", "hi", True))
+        delegate = json.dumps([{"worker": "helper", "provider": "codex", "task": "do it"}])
+        self.reply("coordinator", f"Plan.\n\n{self.block({'add': 'Big job'})}\n\n```delegate\n{delegate}\n```")
+        self.assertIn("helper", self.workspace.agents(self.project))
+        prompt = self.workspace.prompt(self.project, "helper", "You", "hi", True)
+        self.assertIn("#1 [open] Big job (coordinator)", prompt)
+        self.assertIn("agenthandler-tasks", prompt)
+        self.workspace.update_task(self.project, 1, status="done")
+        self.assertNotIn("Big job", self.workspace.prompt(self.project, "helper", "You", "hi", True))
+        self.reply("helper", "Done.\n" + self.block({"add": "Later"}))
+        report = self.workspace.history(self.project, "coordinator")[-1]
+        self.assertEqual(report, ("Worker helper", "Done."))
 
 
 class ModelCheckTest(unittest.TestCase):

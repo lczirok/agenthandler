@@ -170,6 +170,110 @@ def hint(error):
     return f"{error}\nPick another with /model." if BAD_MODEL.search(error) else error
 
 
+def cli_child(command):
+    """(label, brief) when a shell command starts another agent CLI, else None."""
+    lexer = shlex.shlex(command.replace("\\\n", " "), posix=True, punctuation_chars="();<>|&\n")
+    lexer.whitespace, lexer.whitespace_split = " \t\r", True
+    try:
+        tokens = list(lexer)
+    except ValueError:  # unbalanced quotes
+        return None
+    segments = [[]]
+    for token in tokens:
+        if set(token) <= set("();<>|&\n"):
+            segments.append([])
+        else:
+            segments[-1].append(token)
+    for words in segments:
+        while words and (re.match(r"\w+=|-|\d", words[0]) or words[0] in ("env", "nohup", "timeout", "time")):
+            words = words[1:]
+        if not words:
+            continue
+        program, args = words[0].rsplit("/", 1)[-1], words[1:]
+        if not (program == "opencode" and "run" in args or program == "codex" and "exec" in args
+                or program == "claude" and ("-p" in args or "--print" in args)):
+            continue
+        model = next((value for flag, value in zip(args, args[1:]) if flag in ("-m", "--model")), "")
+        rest = args[args.index("--") + 1:] if "--" in args else [
+            arg for arg in args if not arg.startswith("-") and arg not in ("run", "exec", model)]
+        brief = " ".join(rest) if "--" in args else max(rest, key=lambda arg: (" " in arg, len(arg)), default="")
+        return model.rsplit("/", 1)[-1] or program, brief or command
+    return None
+
+
+def child(call_id, label=None, brief="", status=None, result=""):
+    """A sub-agent an agent started (label) and/or finished (status 'ok' or 'error')."""
+    update = {"id": call_id}
+    if label:
+        update.update(label=" ".join(label.split())[:40], brief=str(brief or "")[:2000])
+    if status:
+        update.update(status=status, result=str(result or "")[:4000])
+    return "child", update
+
+
+def block_text(content):
+    """Tool result content is a string or a list of text blocks."""
+    if isinstance(content, list):
+        return "\n".join(block.get("text", "") for block in content if isinstance(block, dict))
+    return content if isinstance(content, str) else ""
+
+
+def agent_child(name, args):
+    """(label, brief) for a shell or native sub-agent tool call, else None."""
+    args = args if isinstance(args, dict) else {}
+    if name in ("Agent", "Task", "task", "subagent"):
+        kind = args.get("subagent_type") or args.get("agent") or str(args.get("model") or "").rsplit("/", 1)[-1]
+        return f"Agent: {kind or args.get('description') or 'sub-agent'}", args.get("prompt", "")
+    if name in ("Bash", "shell", "bash") and isinstance(args.get("command"), str):
+        return cli_child(args["command"])
+    return None
+
+
+def child_events(event):
+    """Sub-agent starts and ends in any of the three CLIs' events."""
+    kind = event.get("type")
+    if event.get("parent_tool_use_id"):  # inside a Claude sub-agent; one level is shown
+        return
+    if kind in ("assistant", "user"):
+        content = event.get("message", {}).get("content", [])
+        for block in content if isinstance(content, list) else []:
+            if block.get("type") == "tool_use":
+                found = agent_child(block.get("name"), block.get("input"))
+                if found:
+                    yield child(block.get("id"), *found)
+            elif block.get("type") == "tool_result":
+                extra = event.get("tool_use_result")
+                extra = extra if isinstance(extra, dict) else {}
+                if extra.get("isAsync") or extra.get("backgroundTaskId"):
+                    continue  # only launched; a task_notification says when it ends
+                yield child(block.get("tool_use_id"), status="error" if block.get("is_error") else "ok",
+                            result=block_text(extra.get("content") or block.get("content")))
+    elif kind == "system" and event.get("subtype") == "task_notification" and event.get("tool_use_id"):
+        yield child(event["tool_use_id"], status="ok" if event.get("status") == "completed" else "error",
+                    result=event.get("summary"))
+    elif kind == "tool_use":  # OpenCode reports a tool once, when it has ended
+        part = event.get("part", {})
+        state = part.get("state") or {}
+        found = agent_child(part.get("tool"), state.get("input"))
+        if found:
+            exit_code = ((state.get("metadata") or {}).get("metadata") or {}).get("exit")
+            failed = state.get("status") == "error" or exit_code not in (None, 0)
+            yield child(part.get("id") or part.get("callID"), *found, status="error" if failed else "ok",
+                        result=state.get("output") or state.get("error"))
+    elif kind in ("item.started", "item.completed"):
+        item = event.get("item", {})
+        if item.get("type") == "command_execution":
+            found = cli_child(shell_command(item.get("command") or ""))
+            if found:
+                done = kind == "item.completed"
+                yield child(item.get("id"), *found, status=("ok" if item.get("exit_code") == 0 else "error")
+                            if done else None, result=item.get("aggregated_output"))
+        elif item.get("type") == "collab_tool_call" and item.get("tool") == "spawn_agent":
+            # Codex says neither the brief nor when the sub-agent ends; it closes with the parent's turn.
+            yield child(item.get("id"), "Codex sub-agent", item.get("prompt"),
+                        status="error" if item.get("status") == "failed" else None)
+
+
 def events(provider, line):
     try:
         event = json.loads(line)
@@ -181,6 +285,7 @@ def events(provider, line):
     session = event.get("session_id") or event.get("sessionID") or event.get("thread_id")
     if session:
         yield "session", session
+    yield from child_events(event)
     if kind == "text":
         yield "text", event.get("part", {}).get("text", event.get("text", ""))
     elif kind == "item.completed":
@@ -193,7 +298,8 @@ def events(provider, line):
     elif kind == "assistant" and not event.get("error"):  # else Claude's error posing as a reply
         for block in event.get("message", {}).get("content", []):
             if block.get("type") == "text":
-                yield "text", block.get("text", "")
+                if not event.get("parent_tool_use_id"):  # a sub-agent's words are not the agent's reply
+                    yield "text", block.get("text", "")
             elif block.get("type") == "tool_use":
                 yield "activity", tool_line(block.get("name", "tool"), block.get("input"))
     elif kind == "tool_use":

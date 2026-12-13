@@ -74,6 +74,27 @@ retains its provider and model. Existing coordinator conversations resume when t
 coordinator returns to the same provider and model. Chat transcripts remain visible
 when switching routes.
 
+## Tasks
+
+**F7** opens the project's task list. **a** adds, **e** edits the title and notes, **Space** or **x**
+marks done or reopens, **s** marks in progress, **Delete** removes (after a confirmation) and **f**
+switches between all and open tasks. When agents change tasks, a **Tasks ●N** badge blinks at the
+top right and stays lit until you open the list.
+
+Agents manage tasks with a fenced `tasks` block in their reply, which is applied when the turn ends
+and hidden from the chat; every agent's prompt lists the open ones. The rules are in the built-in
+`agenthandler-tasks` skill, which is linked into each project you open (`.claude/skills` and
+`.agents/skills`, kept out of git). Turn it off in F4 or with `/skill off agenthandler-tasks`; that
+choice is remembered per project.
+
+## Sub-agents
+
+When an agent starts its own sub-agent (Claude's Agent tool, Codex's `spawn_agent`,
+OpenCode's subagent tool, or `opencode run`, `claude -p` or `codex exec` in its shell), the
+sidebar shows it under that agent with its status; the last five are kept. Select one to read
+its brief and result. It is read-only: what you type goes to the parent agent. OpenCode
+reports a tool only once it has ended, and Codex gives no brief or end time for `spawn_agent`.
+
 ## Reading and copying
 
 Agent replies render as Markdown (headings, bullets, **bold**, `code`, syntax-highlighted
@@ -139,7 +160,12 @@ asks first if something is running, never touches files, and a closed project st
 closed on the next start.
 **F9** closes the selected worker after a confirmation; with the coordinator selected
 it offers to close all workers. **Ctrl+T** marks or unmarks a worker (◆) so F9 closes
-every marked one at once; **Escape** clears the marks. Tab and Shift+Tab select an agent,
+every marked one at once; **Escape** clears the marks.
+The marks work like a file manager's selection: **Ctrl+click** toggles a worker,
+**Shift+click** selects a range, a plain click clears it. **Ctrl+O** moves focus between
+the message box and the sidebar; there **Shift+Up/Down** extend the selection and
+**Delete** (or Backspace) closes the selected workers, or the highlighted one, after the
+same confirmation. Many terminals keep Shift+click for their own text selection. Tab and Shift+Tab select an agent,
 F2 (or `/project`) opens the project picker: switch between open projects, browse
 folders from your home directory (**o** opens the highlighted one, **n** makes a new folder
 in it), or type any path; a missing folder is created after a second Enter. Page Up and Page Down scroll. Enter sends a message; Shift+Enter (or Ctrl+J) starts a new line, and long messages wrap as you type.
@@ -169,7 +195,8 @@ plugins, `~/.codex/skills` including Codex's built-in ones, `~/.agents/skills`, 
 AgentHandler library `~/.local/share/agenthandler/skills`. Each row shows its state
 (*loaded* here, *global* for a CLI everywhere, *in repo*, or *off*) and where it comes
 from; the right pane previews the highlighted `SKILL.md`. **/** filters, **Space** loads
-or offloads, **a** browses to a folder and adds every skill in it, **e** edits.
+or offloads, **n** creates a new skill (name it, then it opens in `$EDITOR` and is loaded here),
+**a** browses to a folder and adds every skill in it, **e** edits.
 Loading symlinks the skill into the project's `.claude/skills` (Claude, OpenCode) and
 `.agents/skills` (Codex, OpenCode) and adds those paths to `.git/info/exclude`.
 Offloading only removes those symlinks. The AGENTS.md and PROJECT_MEMORY.md tabs show

@@ -18,6 +18,7 @@ SOURCES = {
 # Measured: Claude reads .claude/skills, Codex reads .agents/skills, OpenCode reads both.
 PROJECT_DIRS = (".claude/skills", ".agents/skills")
 FILES = ("AGENTS.md", "PROJECT_MEMORY.md")
+BUILTIN = Path(__file__).resolve().parent / "skills"  # shipped with AgentHandler, on unless turned off
 
 
 def describe(folder):
@@ -64,14 +65,18 @@ def skills(project):
             link = manifest.parent
             entry = found.setdefault(link.name, {"path": link.resolve(), "global": []})
             entry["loaded" if link.is_symlink() else "repo"] = True
+    for manifest in BUILTIN.glob("*/SKILL.md"):
+        found.setdefault(manifest.parent.name, {"path": manifest.parent, "global": []})["builtin"] = True
     for name, entry in found.items():
         entry["name"] = name
         entry["description"] = describe(entry["path"])
         entry["state"] = ("in repo" if entry.get("repo") else "loaded" if entry.get("loaded")
                           else "global" if entry["global"] else "off")
-        entry["where"] = "; ".join(entry["global"]) or ("project" if entry["state"] != "off" else "library")
+        entry["where"] = "; ".join(entry["global"]) or (
+            "built-in" if entry.get("builtin") else "project" if entry["state"] != "off" else "library")
     order = {"in repo": 0, "loaded": 1, "global": 2, "off": 3}
-    return sorted(found.values(), key=lambda entry: (order[entry["state"]], entry["name"]))
+    # Shipped skills go last, so the user's own stay on top.
+    return sorted(found.values(), key=lambda entry: ("builtin" in entry, order[entry["state"]], entry["name"]))
 
 
 def load(project, skill):
@@ -81,6 +86,21 @@ def load(project, skill):
         if not target.exists() and not target.is_symlink():
             target.symlink_to(skill["path"])
         exclude(project, f"/{folder}/{skill['name']}")
+
+
+def load_builtins(project, turned_off):
+    """Link the shipped skills into PROJECT, except those TURNED_OFF(name) says the user removed."""
+    if project.resolve() == Path.home():  # there, a project link would be a global one
+        return
+    for manifest in BUILTIN.glob("*/SKILL.md"):
+        name = manifest.parent.name
+        if turned_off(name):
+            continue
+        for folder in PROJECT_DIRS:
+            link = project / folder / name
+            if link.is_symlink() and not link.exists():  # left by an install that has moved
+                link.unlink()
+        load(project, {"name": name, "path": manifest.parent})
 
 
 def offload(project, skill):
