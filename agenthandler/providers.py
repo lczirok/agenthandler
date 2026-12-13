@@ -274,6 +274,33 @@ def child_events(event):
                         status="error" if item.get("status") == "failed" else None)
 
 
+def input_tokens(event):
+    """The input tokens the model saw this call, from each CLI's usage; None when it reports none."""
+    kind = event.get("type")
+    if kind == "step_finish":  # opencode: sum input + cache read + cache write
+        tokens = event.get("part", {}).get("tokens")
+        if not isinstance(tokens, dict):
+            return None
+        cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
+        values = (tokens.get("input"), cache.get("read"), cache.get("write"))
+    elif kind == "turn.completed":  # codex
+        usage = event.get("usage")
+        if not isinstance(usage, dict):
+            return None
+        values = (usage.get("input_tokens"), usage.get("cached_input_tokens"), usage.get("cache_write_input_tokens"))
+    elif kind == "result" or (kind == "assistant" and not event.get("parent_tool_use_id")):
+        # claude: the final result event, or the last top-level assistant message's usage.
+        usage = event.get("usage") if kind == "result" else (event.get("message") or {}).get("usage")
+        if not isinstance(usage, dict):
+            return None
+        values = (usage.get("input_tokens"), usage.get("cache_read_input_tokens"),
+                  usage.get("cache_creation_input_tokens"))
+    else:
+        return None
+    numbers = [value for value in values if isinstance(value, (int, float))]
+    return int(sum(numbers)) if numbers else None
+
+
 def events(provider, line):
     try:
         event = json.loads(line)
@@ -315,6 +342,9 @@ def events(provider, line):
         cost = event.get("part", {}).get("cost")
         if isinstance(cost, (int, float)):
             yield "cost", cost
+    tokens = input_tokens(event)
+    if tokens is not None:
+        yield "context", tokens
 
 
 DEMO = r"""

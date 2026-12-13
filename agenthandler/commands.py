@@ -5,7 +5,7 @@ from pathlib import Path
 
 from . import knowledge
 from .providers import ACCESS, AUTH_COMMANDS
-from .workspace import PROVIDERS, WORKER_NAME
+from .workspace import PROVIDERS, SUMMARIZE, WORKER_NAME
 
 COMMANDS = {
     "new": ("/new NAME [PROVIDER] [MODEL]", "start a new agent in this project you talk to directly"),
@@ -16,6 +16,9 @@ COMMANDS = {
     "provider": ("/provider NAME [MODEL]", "switch the selected agent to claude, codex or opencode"),
     "default": ("/default PROVIDER [MODEL]", "model new workers get for that provider"),
     "coder": ("/coder [PROVIDER MODEL|off]", "route implementation work to a cheap model"),
+    "clear": ("/clear [NAME]", "start a fresh session for the selected agent (or NAME); chat is kept"),
+    "compact": ("/compact [NAME]", "summarize the conversation, then start a fresh session with it"),
+    "autocompact": ("/autocompact TOKENS|off", "auto-compact when an agent's context passes TOKENS (default 150000)"),
     "login": ("/login PROVIDER [TARGET]", "sign in (opencode TARGET e.g. deepseek), then test it"),
     "test": ("/test [PROVIDER] [MODEL]", "send one tiny real prompt (default: the selected agent's model)"),
     "permissions": ("/permissions read|project|full", "what agents may do in this project without asking"),
@@ -43,6 +46,8 @@ def options(app, head, done):
     if head in ("close", "rename") and not done:
         names = [(name, "") for name in app.workspace.agents(project)[1:]]
         return [*names, ("all", "every worker")] if head == "close" and names else names
+    if head in ("clear", "compact") and not done:
+        return [(name, "") for name in app.workspace.agents(project)]
     if head == "merge" and not done:
         return [(name, "") for name in app.workspace.agents(project)[1:] if app.workspace.worktree(project, name)]
     if head == "login" and done == ["opencode"]:
@@ -160,6 +165,33 @@ def run(app, text):
         workspace.check_model(project, provider, model)
         workspace.save_setting("", "coder", f"{provider} {model}".strip())
         return f"Coder route: {provider} {model or 'CLI default'}."
+    if head == "clear":
+        name = args[0] if args else app.role
+        if len(args) > 1 or name not in workspace.agents(project):
+            raise ValueError("Usage: /clear [NAME]")
+        if (project, name) in workspace.active:
+            raise ValueError(f"{name} is running. Wait for it or interrupt it first.")
+        workspace.clear_session(project, name)
+        workspace.add(project, name, "System", "Context cleared. The next message starts a fresh session.")
+        return ""
+    if head == "compact":
+        name = args[0] if args else app.role
+        if len(args) > 1 or name not in workspace.agents(project):
+            raise ValueError("Usage: /compact [NAME]")
+        if (project, name) in workspace.active:
+            raise ValueError(f"{name} is running. Wait for it or interrupt it first.")
+        workspace.compacting[(project, name)] = True
+        workspace.submit(project, name, SUMMARIZE, "System")
+        return ""
+    if head == "autocompact":
+        if not args:
+            current = workspace.setting("", "autocompact", "150000")
+            return f"Auto-compact {'off' if current == '0' else f'at {current} tokens'}."
+        if len(args) != 1 or (args[0] != "off" and not args[0].isdigit()):
+            raise ValueError("Usage: /autocompact TOKENS|off")
+        value = "0" if args[0] == "off" else args[0]
+        workspace.save_setting("", "autocompact", value)
+        return f"Auto-compact {'off' if value == '0' else f'at {value} tokens'}."
     if head == "login":
         if not 1 <= len(args) <= 2 or args[0] not in PROVIDERS:
             raise ValueError("Usage: /login claude|codex|opencode [TARGET]")

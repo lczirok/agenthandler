@@ -11,7 +11,7 @@ from concurrent.futures import Future
 from unittest import mock
 
 from .__main__ import project_label
-from .providers import cli_child, command, events, models, shell_command, tool_line
+from .providers import cli_child, command, events, input_tokens, models, shell_command, tool_line
 from .workspace import Workspace
 
 
@@ -126,6 +126,74 @@ class CoordinatorContextTest(unittest.TestCase):
         self.assertNotIn("delegated task", prompt)
         self.assertIn("PROJECT_MEMORY.md", prompt)
         self.assertNotIn("Recent messages from the user", workspace.prompt(project, "docs", "You", "go", True))
+
+
+# Trimmed from real provider output: the input tokens the model saw on one turn.
+CLAUDE_RESULT = json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "ok",
+    "usage": {"input_tokens": 2, "cache_read_input_tokens": 12321, "cache_creation_input_tokens": 9991,
+              "output_tokens": 4}})
+CLAUDE_MESSAGE = json.dumps({"type": "assistant", "parent_tool_use_id": None, "message": {
+    "content": [{"type": "text", "text": "ok"}],
+    "usage": {"input_tokens": 2, "cache_read_input_tokens": 12321, "cache_creation_input_tokens": 9991,
+              "output_tokens": 4}}})
+CODEX_RESULT = json.dumps({"type": "turn.completed", "usage": {
+    "input_tokens": 18606, "cached_input_tokens": 11264, "cache_write_input_tokens": 0, "output_tokens": 5}})
+OPENCODE_RESULT = json.dumps({"type": "step_finish", "sessionID": "s", "part": {
+    "type": "step-finish", "reason": "stop", "cost": 0.00085521,
+    "tokens": {"input": 5655, "output": 2, "reasoning": 0, "cache": {"read": 1920, "write": 0}}}})
+
+
+class ContextTest(unittest.TestCase):
+    def contexts(self, provider, line):
+        return [value for kind, value in events(provider, line) if kind == "context"]
+
+    def test_each_provider_sums_the_input_the_model_saw(self):
+        self.assertEqual(self.contexts("claude", CLAUDE_RESULT), [22314])    # 2 + 12321 + 9991
+        self.assertEqual(self.contexts("claude", CLAUDE_MESSAGE), [22314])   # the assistant message's usage too
+        self.assertEqual(self.contexts("codex", CODEX_RESULT), [29870])      # 18606 + 11264 + 0
+        self.assertEqual(self.contexts("opencode", OPENCODE_RESULT), [7575])  # 5655 + 1920 + 0
+        self.assertEqual(input_tokens(json.loads(CLAUDE_RESULT)), 22314)
+
+    def test_no_usage_means_no_context(self):
+        plain = json.dumps({"type": "assistant", "parent_tool_use_id": None,
+                            "message": {"content": [{"type": "text", "text": "ok"}]}})
+        self.assertEqual(self.contexts("claude", plain), [])
+        self.assertEqual(self.contexts("codex", json.dumps({"type": "turn.started"})), [])
+        self.assertEqual(self.contexts("opencode", json.dumps({"type": "text", "text": "ok"})), [])
+        subagent = json.dumps({"type": "assistant", "parent_tool_use_id": "toolu_1", "message": {
+            "content": [{"type": "text", "text": "ok"}],
+            "usage": {"input_tokens": 1, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}}})
+        self.assertEqual(self.contexts("claude", subagent), [])  # a sub-agent's usage is not the agent's
+
+    def test_workspace_keeps_the_latest_context_and_saves_it(self):
+        project = Path(tempfile.mkdtemp())
+        workspace = Workspace(":memory:", demo=True)
+        self.addCleanup(workspace.close)
+        key = project, "docs"
+        workspace.incoming.put((key, "context", 22314))
+        workspace.update()
+        self.assertEqual(workspace.context_tokens(project, "docs"), 22314)
+        self.assertEqual(workspace.setting(project, "context:docs"), "22314")
+        workspace.incoming.put((key, "context", 80000))
+        workspace.update()
+        self.assertEqual(workspace.context_tokens(project, "docs"), 80000)
+
+
+class CoordinatorReportsTest(unittest.TestCase):
+    def test_resumed_coordinator_does_not_repeat_old_reports(self):
+        project = Path(tempfile.mkdtemp())
+        workspace = Workspace(":memory:", demo=True)
+        self.addCleanup(workspace.close)
+        workspace.add_workers(project, [("docs", "claude", "")])
+        workspace.add(project, "coordinator", "Worker docs", "report one")
+        first = workspace.prompt(project, "coordinator", "You", "go", True)
+        self.assertIn("report one", first)
+        second = workspace.prompt(project, "coordinator", "You", "again", True)
+        self.assertNotIn("report one", second)  # already seen, not repeated
+        workspace.add(project, "coordinator", "Worker docs", "report two")
+        third = workspace.prompt(project, "coordinator", "You", "more", True)
+        self.assertIn("report two", third)
+        self.assertNotIn("report one", third)
 
 
 # Trimmed from real `claude -p --output-format stream-json` output.

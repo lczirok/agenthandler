@@ -12,7 +12,7 @@ from unittest import mock
 from textual.widgets import Input, Markdown, Tree
 
 from . import commands
-from .__main__ import AgentHandler, Chat, Confirm, ContextMenu, FolderPicker, MessageBox, ProjectPicker, ProjectScreen, Settings, TasksScreen
+from .__main__ import AgentHandler, Chat, Confirm, ContextMenu, FolderPicker, MessageBox, ProjectPicker, ProjectScreen, Settings, TasksScreen, context_label
 from .providers import events
 from .workspace import Workspace
 
@@ -780,6 +780,109 @@ class DemoFlow(unittest.IsolatedAsyncioTestCase):
         finally:
             workspace.close()
 
+    async def test_context_in_header(self):
+        project = Path(tempfile.mkdtemp())
+        workspace = Workspace(":memory:", demo=True)
+        app = AgentHandler(workspace, [project])
+        try:
+            async with app.run_test(size=(100, 30)) as pilot:
+                await pilot.pause()
+                header = app.query_one("#header")
+                self.assertNotIn("ctx", str(header.render()))  # unknown: nothing shown
+                workspace.context[(project, "coordinator")] = 85000
+                app.tick()
+                await pilot.pause()
+                self.assertIn("ctx 85k", str(header.render()))
+                workspace.context[(project, "coordinator")] = 120000
+                app.tick()
+                await pilot.pause()
+                self.assertIn("ctx 120k", str(header.render()))
+        finally:
+            workspace.close()
+
+    async def test_clear_starts_a_fresh_session(self):
+        project = Path(tempfile.mkdtemp())
+        workspace = Workspace(":memory:", demo=True)
+        app = AgentHandler(workspace, [project])
+        try:
+            async with app.run_test(size=(100, 30)) as pilot:
+                field = app.query_one("#message", MessageBox)
+
+                async def command(text):
+                    field.value = text
+                    await pilot.press("enter")
+                    await pilot.pause(0.3)
+
+                with workspace.db:
+                    workspace.db.execute("INSERT OR REPLACE INTO sessions VALUES (?, ?, ?, ?, ?)",
+                                         (str(project), "coordinator", "demo", "", "sess-1"))
+                await command("/clear")
+                with workspace.db:
+                    row = workspace.db.execute("SELECT 1 FROM sessions WHERE project=? AND role=?",
+                                               (str(project), "coordinator")).fetchone()
+                self.assertIsNone(row)
+                self.assertIn(("System", "Context cleared. The next message starts a fresh session."),
+                              workspace.history(project, "coordinator"))
+                workspace.active[(project, "coordinator")] = ("demo", "")  # pretend a turn is running
+                workspace.started[(project, "coordinator")] = 0.0
+                await command("/clear")
+                self.assertEqual(field.value, "/clear")  # refused, kept to fix
+                del workspace.active[(project, "coordinator")]
+                del workspace.started[(project, "coordinator")]
+        finally:
+            workspace.close()
+
+    async def test_compact_summarizes_and_starts_fresh(self):
+        project = Path(tempfile.mkdtemp())
+        workspace = Workspace(":memory:", demo=True)
+        app = AgentHandler(workspace, [project])
+        try:
+            async with app.run_test(size=(100, 30)) as pilot:
+                field = app.query_one("#message", MessageBox)
+
+                async def command(text):
+                    field.value = text
+                    await pilot.press("enter")
+                    await pilot.pause(0.3)
+
+                with workspace.db:
+                    workspace.db.execute("INSERT OR REPLACE INTO sessions VALUES (?, ?, ?, ?, ?)",
+                                         (str(project), "coordinator", "demo", "", "sess-1"))
+                await command("/compact")
+                await settle(app, pilot, lambda: not workspace.active
+                             and bool(workspace.setting(project, "summary:coordinator")))
+                self.assertTrue(workspace.setting(project, "summary:coordinator"))
+                with workspace.db:
+                    row = workspace.db.execute("SELECT 1 FROM sessions WHERE project=? AND role=?",
+                                               (str(project), "coordinator")).fetchone()
+                self.assertIsNone(row)
+                self.assertIn(("System", "Compacted: the next message starts a fresh session with the summary."),
+                              workspace.history(project, "coordinator"))
+                prompt = workspace.prompt(project, "coordinator", "You", "hi", False)
+                self.assertIn("Summary of the earlier conversation", prompt)
+                self.assertNotIn("Earlier conversation with this agent", prompt)
+        finally:
+            workspace.close()
+
+    async def test_autocompact_triggers_over_threshold(self):
+        project = Path(tempfile.mkdtemp())
+        workspace = Workspace(":memory:", demo=True)
+        app = AgentHandler(workspace, [project])
+        try:
+            async with app.run_test(size=(100, 30)) as pilot:
+                field = app.query_one("#message", MessageBox)
+                workspace.save_setting("", "autocompact", "1000")
+                workspace.context[(project, "coordinator")] = 5000
+                field.value = "hello"
+                await pilot.press("enter")
+                await settle(app, pilot, lambda: not workspace.active
+                             and bool(workspace.setting(project, "summary:coordinator")))
+                history = workspace.history(project, "coordinator")
+                self.assertTrue(any(author == "System" and "Auto-compacting" in body for author, body in history))
+                self.assertTrue(any(author == "System" and "Compacted:" in body for author, body in history))
+        finally:
+            workspace.close()
+
 
 class MarkdownTest(unittest.TestCase):
     def test_only_real_urls_become_links(self):
@@ -787,6 +890,13 @@ class MarkdownTest(unittest.TestCase):
         html = markdown_parser().render("edit app.py, see https://example.com")
         self.assertIn('<a href="https://example.com">', html)
         self.assertNotIn('href="http://app.py"', html)
+
+
+class ContextLabelTest(unittest.TestCase):
+    def test_context_label_format_and_warning_levels(self):
+        self.assertEqual(context_label(85000), ("ctx 85k", "dim"))
+        self.assertEqual(context_label(120000), ("ctx 120k", "yellow"))
+        self.assertEqual(context_label(160000), ("ctx 160k", "red"))
 
 
 if __name__ == "__main__":

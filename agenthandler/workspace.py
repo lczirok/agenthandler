@@ -25,6 +25,9 @@ DELEGATION = re.compile(r"```delegate\s*\n(.*?)\n```", re.DOTALL)
 TASKS = re.compile(r"```tasks\s*\n(.*?)\n```", re.DOTALL)
 TASK_VERBS = {"add": {"notes"}, "start": set(), "done": {"notes"}, "update": {"title", "notes"}}  # other keys allowed
 TASK_STATES = ("open", "in-progress", "done")
+SUMMARIZE = ("Summarize this conversation for your own continuation: goals, decisions made (with reasons), "
+             "current state of the work, open questions, and next steps. Be complete but compact "
+             "(max ~400 words). Reply with the summary only.")
 
 
 def check_task(title, notes):
@@ -83,6 +86,8 @@ class Workspace:
         self.lock = threading.Lock()
         self.processes = {}
         self.models = {}  # provider -> future with its model ids, shared with the /model hints
+        self.context = {}  # (project, role) -> latest input-token count the CLI reported
+        self.compacting = {}  # (project, role) while a /compact or auto-compact turn is running
 
     def model_list(self, provider, when_done=None):
         """Known model ids, or [] while unknown. The first call fetches them in the background."""
@@ -128,6 +133,38 @@ class Workspace:
     def save_setting(self, project, name, value):
         with self.db:
             self.db.execute("INSERT OR REPLACE INTO settings VALUES (?, ?, ?)", (str(project), name, value))
+
+    def context_tokens(self, project, role):
+        """The latest input-token count ROLE's CLI reported, or None until it does."""
+        value = self.context.get((project, role))
+        if value is None:
+            stored = self.setting(project, f"context:{role}")
+            value = int(stored) if stored.isdigit() else None
+        return value
+
+    def clear_session(self, project, role):
+        """Drop ROLE's session rows so its next turn starts fresh; chat history is kept."""
+        with self.db:
+            self.db.execute("DELETE FROM sessions WHERE project=? AND role=?", (str(project), role))
+
+    def autocompact_limit(self):
+        """The global auto-compact threshold in tokens; 0 means never."""
+        value = self.setting("", "autocompact", "150000")
+        try:
+            return int(value)
+        except ValueError:
+            return 150000
+
+    def maybe_autocompact(self, project, role):
+        """After a normal turn, run /compact automatically when the context passed the limit."""
+        limit = self.autocompact_limit()
+        if limit <= 0:
+            return
+        tokens = self.context_tokens(project, role)
+        if tokens is not None and tokens > limit:
+            self.compacting[(project, role)] = True
+            self.add(project, role, "System", f"Auto-compacting: context {tokens} tokens passed {limit}.")
+            self.submit(project, role, SUMMARIZE, "System")
 
     def agents(self, project):
         rows = self.db.execute(
@@ -386,11 +423,18 @@ class Workspace:
             if available:
                 sections.append("Model ids you may set (never invent one; omit model for the default): "
                                 + "; ".join(available))
-            reports = [(name, body) for name, body in self.history(project, role, 24)
+            reports = [(rid, name, body) for rid, name, body in self.history_rows(project, role, 24)
                        if name.startswith("Worker ")]
+            if resumed:
+                # A resumed session already saw the earlier reports; only show the ones since last time.
+                seen = int(self.setting(project, "coordinator_seen") or 0)
+                reports = [(rid, name, body) for rid, name, body in reports if rid > seen]
+            else:
+                reports = reports[-6:]
             if reports:
                 sections.append("Recent worker reports:\n" + "\n".join(
-                    f"{name}: {body[:3000]}" for name, body in reports[-6:]))
+                    f"{name}: {body[:3000]}" for _, name, body in reports))
+                self.save_setting(project, "coordinator_seen", str(max(rid for rid, _, _ in reports)))
             direct = self.db.execute(
                 "SELECT role, body FROM messages WHERE project=? AND role!='coordinator' AND author='You' "
                 "ORDER BY id DESC LIMIT 8", (str(project),)).fetchall()
@@ -405,11 +449,16 @@ class Workspace:
                 + "\nManage tasks with a ```tasks block; see the agenthandler-tasks skill.")
         if not resumed:
             sections.append("Use project instructions in AGENTS.md when present.")
-            # A new session (first turn, or after a provider/model switch) gets the local transcript.
-            earlier = [(name, body) for name, body in self.history(project, role, 13)[:-1] if name != "Tool"]
-            if earlier:
-                sections.append("Earlier conversation with this agent:\n" + "\n".join(
-                    f"{name}: {body[:1500]}" for name, body in earlier))
+            summary = self.setting(project, f"summary:{role}")
+            if summary:
+                sections.append("Summary of the earlier conversation:\n" + summary)
+                self.save_setting(project, f"summary:{role}", "")  # used once
+            else:
+                # A new session (first turn, or after a provider/model switch) gets the local transcript.
+                earlier = [(name, body) for name, body in self.history(project, role, 13)[:-1] if name != "Tool"]
+                if earlier:
+                    sections.append("Earlier conversation with this agent:\n" + "\n".join(
+                        f"{name}: {body[:1500]}" for name, body in earlier))
         memory = project / "PROJECT_MEMORY.md"
         if memory.is_file():
             with memory.open(errors="replace") as stream:
@@ -469,6 +518,9 @@ class Workspace:
                     self.db.execute("INSERT INTO costs VALUES (?, ?, ?)", (str(project), role, value))
             elif kind == "child":
                 self.child(project, role, value)
+            elif kind == "context":
+                self.context[key] = value
+                self.save_setting(project, f"context:{role}", str(value))
             elif kind == "error":
                 self.problems[key] = value
             elif kind in {"text", "activity"} and value:
@@ -488,6 +540,17 @@ class Workspace:
         with self.db:  # whatever is still open ended with the turn
             self.db.execute("UPDATE children SET status=?, ended=? WHERE project=? AND role=? AND status='running'",
                             ("error" if error else "ok", time.time(), str(project), role))
+        if self.compacting.pop(key, False):
+            # The /compact (or auto-compact) turn's reply is the summary; keep it and start fresh.
+            if not error and reply:
+                self.save_setting(project, f"summary:{role}", reply)
+                self.clear_session(project, role)
+                self.add(project, role, "System",
+                         "Compacted: the next message starts a fresh session with the summary.")
+            elif error:
+                self.add(project, role, "Error", error or "Compaction failed.")
+            self.start(project, role)
+            return
         if error or not reply:
             self.add(project, role, "Error", error or "No response received. Check CLI login and model configuration.")
         if not error:
@@ -498,6 +561,8 @@ class Workspace:
             report = TASKS.sub("", reply).strip()
             self.add(project, "coordinator", f"Worker {role}",
                      (error or report or "No response received.") + self.worktree_report(project, role))
+        if not error:
+            self.maybe_autocompact(project, role)
         self.start(project, role)
 
     def add_workers(self, project, workers):
