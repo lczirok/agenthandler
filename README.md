@@ -81,7 +81,9 @@ code blocks, links in orange). Tool calls show what ran, e.g. `Bash  pytest -q` 
 `Read  src/app.py`. Drag with the mouse to select text and press **Ctrl+C** to copy;
 AgentHandler also hands the text to `wl-copy`, `xclip` or `xsel` when installed, since
 GNOME Terminal and other VTE terminals ignore the terminal clipboard sequence. Your
-terminal's own selection still works with **Shift**+drag. Click a link to open it.
+terminal's own selection still works with **Shift**+drag. Click a link to open it:
+web links open in the browser, and links to an existing absolute path or `file://` URL
+open with your desktop's default app (a `:line` or `#L12` suffix is ignored).
 
 ## Permissions
 

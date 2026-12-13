@@ -492,6 +492,43 @@ class DemoFlow(unittest.IsolatedAsyncioTestCase):
         finally:
             workspace.close()
 
+    async def test_links(self):
+        project = Path(tempfile.mkdtemp())
+        source = project / "a b.py"
+        source.write_text("x")
+        launcher = project / "x.desktop"
+        launcher.write_text("x")
+        workspace = Workspace(":memory:", demo=True)
+        app = AgentHandler(workspace, [project])
+        target = str(source).replace(" ", "%20")
+        body = f"[web](https://example.com)\n\n[src]({target}:12)\n\n[url](file://{target}#L3)"
+        try:
+            async with app.run_test(size=(140, 40)) as pilot:
+                workspace.add_workers(project, [("other", "codex", "")])
+                workspace.add(project, "coordinator", "Coordinator", body)
+                with mock.patch.object(app, "open_url") as web, \
+                        mock.patch("agenthandler.__main__.subprocess.Popen") as opener:
+                    for visit in ("fresh", "cached"):
+                        app.select(project, "coordinator")
+                        await pilot.pause(0.5)
+                        chat = app.chats[project, "coordinator"]
+                        for block in chat.query_one(Markdown).children:
+                            await pilot.click(block, offset=(1, 0))
+                            await pilot.pause(0.1)
+                        web.assert_called_once_with("https://example.com")
+                        self.assertEqual([c.args[0] for c in opener.call_args_list],
+                                         [["xdg-open", str(source)]] * 2, visit)
+                        web.reset_mock()
+                        opener.reset_mock()
+                        app.select(project, "other")
+                        await pilot.pause(0.2)
+                    for bad in ("relative.py", "/no/such/file", "javascript:alert(1)", "mailto:a@b.c", str(launcher)):
+                        app.open_link(bad)
+                    web.assert_not_called()
+                    opener.assert_not_called()
+        finally:
+            workspace.close()
+
     async def test_project_picker(self):
         first, second, base = (Path(tempfile.mkdtemp()) for _ in range(3))
         workspace = Workspace(":memory:", demo=True)

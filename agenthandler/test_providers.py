@@ -10,6 +10,7 @@ import unittest
 from concurrent.futures import Future
 from unittest import mock
 
+from .__main__ import project_label
 from .providers import command, events, models, shell_command, tool_line
 from .workspace import Workspace
 
@@ -88,6 +89,30 @@ def listed(*ids):
     return future
 
 
+# Trimmed from `opencode run --format json -m deepseek/deepseek-flash`: one cost per step, not a running total.
+STEPS = [json.dumps({"type": "step_finish", "sessionID": "s", "part": {
+    "type": "step-finish", "reason": reason, "cost": cost,
+    "tokens": {"input": tokens, "output": 2, "reasoning": 0, "cache": {"read": 7424, "write": 0}}}})
+    for reason, cost, tokens in (("tool-calls", 0.000105588, 226), ("stop", 0.000052722, 195))]
+
+
+class CostTest(unittest.TestCase):
+    def test_every_step_cost_reaches_the_project_total(self):
+        project = Path(tempfile.mkdtemp())
+        workspace = Workspace(":memory:")
+        self.addCleanup(workspace.close)
+        workspace.models = {name: listed() for name in ("codex", "claude", "opencode")}
+        script = f"print({STEPS[0]!r}); print({STEPS[1]!r})"
+        with mock.patch("agenthandler.providers.command", return_value=([sys.executable, "-c", script], "")):
+            workspace.submit(project, "coordinator", "hi")
+            deadline = time.monotonic() + 20
+            while workspace.active and time.monotonic() < deadline:
+                time.sleep(0.02)
+                workspace.update()
+        self.assertAlmostEqual(workspace.cost(project), 0.00015831)
+        self.assertIn("$0.0002", project_label(workspace, project).plain)
+
+
 class ModelCheckTest(unittest.TestCase):
     def setUp(self):
         self.project = Path(tempfile.mkdtemp())
@@ -109,6 +134,22 @@ class ModelCheckTest(unittest.TestCase):
         prompt = self.workspace.prompt(self.project, "coordinator", "You", "hi", False)
         self.assertIn("opencode: deepseek/deepseek-flash, deepseek/deepseek-v4-pro", prompt)
         self.assertNotIn("codex:", prompt)  # unknown list is left out
+
+    def test_long_list_still_offers_every_vendor(self):
+        many = [f"claude-agent/m{i}" for i in range(50)]
+        self.workspace.models["opencode"] = listed(*many, "deepseek/deepseek-flash", "deepseek/deepseek-v4-pro",
+                                                   "openai/gpt")
+        picked = self.workspace.preferred_models(self.project, "opencode", 12)
+        self.assertEqual(len(picked), 12)
+        for model in ("deepseek/deepseek-flash", "deepseek/deepseek-v4-pro", "openai/gpt"):
+            self.assertIn(model, picked)
+        self.workspace.check_model(self.project, "opencode", "claude-agent/m49")  # beyond the cap
+        self.workspace.add_workers(self.project, [("ds", "opencode", "deepseek/deepseek-v4-pro")])
+        self.assertEqual(self.workspace.preferred_models(self.project, "opencode", 3),
+                         ["deepseek/deepseek-v4-pro", "deepseek/deepseek-flash", "claude-agent/m0"])
+        self.assertIn("deepseek/deepseek-flash",
+                      self.workspace.prompt(self.project, "coordinator", "You", "hi", False))
+        self.workspace.check_model(self.project, "opencode", "deepseek/deepseek-flash")
 
     def test_known_empty_and_unlisted_providers_pass(self):
         self.assertEqual(self.delegate(model="deepseek/deepseek-flash"), ["docs"])

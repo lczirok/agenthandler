@@ -2,6 +2,7 @@
 
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
+from itertools import chain, zip_longest
 import json
 import os
 from pathlib import Path
@@ -67,10 +68,19 @@ class Workspace:
         return future.result() if future.done() and not future.exception() else []
 
     def preferred_models(self, project, provider, limit):
-        """Up to LIMIT known ids: the configured default, then Claude's aliases, then the CLI's order."""
+        """Up to LIMIT known ids: ones this project uses, Claude's aliases, then a mix of every vendor/ prefix."""
         known = self.model_list(provider)
-        first = [self.setting(project, f"model:{provider}"), *(CLAUDE_ALIASES if provider == "claude" else ())]
-        return list(dict.fromkeys([*(model for model in first if model in known), *known]))[:limit]
+        used = [self.setting(project, f"model:{provider}"), self.setting(project, f"coordinator_model:{provider}")]
+        used += [model for (model,) in self.db.execute(
+            "SELECT model FROM workers WHERE project=? AND provider=? ORDER BY name", (str(project), provider))]
+        groups = {}  # opencode ids are vendor/model, often hundreds per vendor
+        for model in known:
+            groups.setdefault(model.rpartition("/")[0], []).append(model)
+        # Vendors in use take their turns first, even if the id in use is gone from the list.
+        vendors = dict.fromkeys([*(model.rpartition("/")[0] for model in used if model), *groups])
+        mixed = chain.from_iterable(zip_longest(*(groups.get(vendor, []) for vendor in vendors)))
+        first = [*used, *(CLAUDE_ALIASES if provider == "claude" else ())]
+        return list(dict.fromkeys(model for model in chain(first, mixed) if model in known))[:limit]
 
     def check_model(self, project, provider, model):
         """Refuse an id the CLI does not list. No list (offline, CLI missing) allows anything."""

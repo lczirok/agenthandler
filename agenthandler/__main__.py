@@ -3,6 +3,7 @@
 import argparse
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import threading
@@ -13,7 +14,7 @@ from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.screen import ModalScreen
+from textual.screen import ModalScreen, Screen
 from textual.widgets import (DataTable, DirectoryTree, Footer, Input, Markdown, OptionList, Static,
                              TabbedContent, TabPane, TextArea, Tree)
 
@@ -55,6 +56,8 @@ def markdown_parser():
     """GitHub-style Markdown, but only real URLs become links: fuzzy linking turns app.py into a link."""
     parser = MarkdownIt("gfm-like")
     parser.linkify.set({"fuzzy_link": False})
+    # The default also drops file: links, which open_link handles.
+    parser.validateLink = lambda url: not url.strip().lower().startswith(("javascript:", "vbscript:", "data:"))
     return parser
 
 
@@ -67,7 +70,20 @@ def message_widgets(author, body):
     style = AUTHORS.get(author, "bold green" if author.startswith("Worker") else "bold")
     if author == "Error":
         return [Static(Text(author, style), classes="author"), Static(Text(body, "red"))]
-    return [Static(Text(author, style), classes="author"), Markdown(body, parser_factory=markdown_parser)]
+    return [Static(Text(author, style), classes="author"), Markdown(body, parser_factory=markdown_parser, open_links=False)]
+
+
+LINE_SUFFIX = re.compile(r"(#L\d+(-L?\d+)?|(:\d+)+)$")
+RUNS_WHEN_OPENED = {".appimage", ".desktop", ".exe", ".jar", ".msi"}
+
+
+def local_path(href):
+    """The existing file or folder an absolute path or file: URL points to, without its line number; else None."""
+    if href.startswith("file://"):
+        href = href[len("file://"):].removeprefix("localhost")
+    if not href.startswith("/"):
+        return None
+    return next((path for path in (Path(href), Path(LINE_SUFFIX.sub("", href))) if path.exists()), None)
 
 
 class Chat(VerticalScroll):
@@ -917,6 +933,24 @@ class AgentHandler(App):
                 except (OSError, subprocess.TimeoutExpired):
                     continue
         self.notify(f"Copied {len(text)} characters.")
+
+    def on_markdown_link_clicked(self, event):
+        if event.markdown.query_ancestor(Screen) is self.screen_stack[0]:  # other screens open their own links
+            self.open_link(event.href)
+
+    def open_link(self, href):
+        if href.lower().startswith(("http://", "https://")):
+            return self.open_url(href)
+        path = local_path(href)
+        if path is None:
+            return self.notify(f"Cannot open {href}: not a web link or an existing absolute path.", markup=False)
+        if path.suffix.lower() in RUNS_WHEN_OPENED:  # an agent wrote the link; a click must not run code
+            return self.notify(f"Not opening {path}: it could run a program.", severity="warning", markup=False)
+        try:
+            subprocess.Popen(["xdg-open", str(path)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+        except OSError as error:
+            self.notify(f"Could not open {path}: {error}", severity="error", markup=False)
 
     def on_tree_node_selected(self, event):
         project, role = event.node.data
