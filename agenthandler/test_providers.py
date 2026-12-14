@@ -298,6 +298,8 @@ class DefaultProviderTest(unittest.TestCase):
         self.assertEqual(self.route_with("claude", "opencode"), ("claude", ""))
         self.assertEqual(self.route_with("opencode"), ("opencode", ""))
         self.assertEqual(self.route_with(), ("codex", ""))  # none installed: current behaviour
+        with mock.patch("shutil.which", return_value="/bin/x"):  # legacy roles keep their own default
+            self.assertEqual(self.workspace.route(self.project, "coder"), ("opencode", ""))
 
     def test_a_user_set_provider_wins_over_install_detection(self):
         self.workspace.save_setting(self.project, "coordinator", "claude")

@@ -186,7 +186,7 @@ class Workspace:
         config = json.loads(config_path.read_text()) if config_path.is_file() else {}
         settings = config.get(role, {})
         # A fresh project's coordinator picks the first installed CLI, not Codex blindly.
-        provider = settings.get("provider", "") or providers.default_provider() \
+        provider = settings.get("provider", "") or (providers.default_provider() if role == "coordinator" else None) \
             or LEGACY_PROVIDERS.get(role, "codex")
         if role == "coordinator":
             provider = self.setting(project, "coordinator", provider)
