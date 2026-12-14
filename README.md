@@ -227,6 +227,16 @@ Transcripts, session IDs and settings are in SQLite under `$XDG_STATE_HOME/agent
 still read as fallback defaults. Settings shows costs reported by OpenCode; billing
 reconciliation and subscription quota meters are not done yet.
 
+## Development
+
+```sh
+python3 -m venv .venv && .venv/bin/pip install -e .
+.venv/bin/python -m unittest discover -t . -s agenthandler -p 'test_*.py'
+```
+
+`-t .` is needed because the tests use relative imports. Use the venv's Python: the system
+`python3` usually lacks Textual.
+
 ## License
 
 MIT. See [LICENSE](LICENSE). Provider subscriptions and API usage are billed to your own accounts.
