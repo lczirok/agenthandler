@@ -119,8 +119,12 @@ still works as the fallback.
   busy agent queue in order; the working line shows the run time, latest step and queue
   length. F8 interrupts the current turn and queued messages still run.
 - **Worktrees.** Workers share the checkout, so give parallel edits different files, or have
-  the coordinator give a worker `"isolation": "worktree"` (git projects only). It works in
-  `../PROJECT-wt-NAME` on branch `ah/NAME`, is marked ⑂, and its reports list the branch,
+  the coordinator give a worker `"isolation": "worktree"`. Set `"repo": "services/api"` to run a worker
+  in a Git repository relative to the project. AgentHandler remembers that choice for later
+  tasks and merges. Isolation defaults to the project repository or, if the project is not
+  a Git root, its only direct repository subfolder. With several candidates, specify `repo`.
+  The worktree sits beside the chosen repository as `REPO-wt-NAME` on branch `ah/NAME`.
+  The sidebar marks the worker with ⑂ and its reports list the branch,
   `git status` and a diff stat. `/merge NAME` commits leftover changes there and merges with
   `--no-ff`; a conflict aborts the merge and lists the files. Closing the worker offers to
   remove the worktree.
@@ -195,7 +199,7 @@ Type `/` in the message box for a list of every command: **↑/↓** move, **Ent
 | --- | --- |
 | `/new NAME [PROVIDER] [MODEL]` | Start a new agent in this project that you talk to directly; provider defaults to claude |
 | `/rename [OLD] NEW` | Rename a worker (default: the selected one); chat, sessions and route carry over. Refused while it is running or has queued messages |
-| `/merge NAME` | Merge worktree worker NAME's branch `ah/NAME` into the project's current branch |
+| `/merge NAME` | Merge worktree worker NAME's branch `ah/NAME` into the selected repository's current branch |
 | `/close [NAME\|all]` | Close a worker (default: the selected one) or every worker; chat history is kept |
 | `/model ID` | Switch the selected agent's model (`default` = CLI default) |
 | `/provider NAME [MODEL]` | Switch the selected agent to claude, codex, opencode or deepseek; it gets the recent conversation |
@@ -245,6 +249,16 @@ Transcripts, session IDs and settings are in SQLite under `$XDG_STATE_HOME/agent
 (default `~/.local/state/agenthandler/`). Older per-project `.agenthandler.json` routes are
 still read as fallback defaults. Settings shows costs reported by OpenCode; billing
 reconciliation and subscription quota meters are not done yet.
+
+## Development
+
+```sh
+python3 -m venv .venv && .venv/bin/pip install -e .
+.venv/bin/python -m unittest discover -t . -s agenthandler -p 'test_*.py'
+```
+
+`-t .` is needed because the tests use relative imports. Use the venv's Python: the system
+`python3` usually lacks Textual.
 
 ## License
 

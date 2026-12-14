@@ -37,15 +37,56 @@ def app_version():
 
 
 class TwoLineFooter(Footer):
-    """The key hints in two rows, so they do not run off the right edge."""
-    DEFAULT_CSS = "TwoLineFooter { layout: grid; height: 2; grid-columns: auto; grid-rows: 1; }"
+    """The key hints in as many rows as the terminal width allows, so they never run off the edge."""
+
+    DEFAULT_CSS = """
+    TwoLineFooter {
+        layout: grid;
+        height: auto;
+        grid-columns: auto;
+        grid-rows: auto;
+    }
+    """
 
     def compose(self) -> ComposeResult:
-        keys = 0
+        self._keys, self._palette = [], None
         for widget in super().compose():
-            keys += not widget.has_class("-command-palette")
+            if widget.has_class("-command-palette"):
+                self._palette = widget
+            else:
+                self._keys.append(widget)
             yield widget
-        self.styles.grid_size_columns = max(1, math.ceil(keys / 2))  # Footer asks for one row
+        self._layout_keys()
+
+    def on_resize(self, _event):
+        if getattr(self, "_keys", None):
+            self._layout_keys()
+
+    @staticmethod
+    def _key_width(key):
+        width = len(key.key_display)
+        if key.description:
+            width += len(key.description) + 3
+        return width
+
+    @staticmethod
+    def _fits(widths, columns, available):
+        rows = [widths[i:i + columns] for i in range(0, len(widths), columns)]
+        return sum(max((row[c] for row in rows if c < len(row)), default=0)
+                   for c in range(columns)) <= available
+
+    def _layout_keys(self):
+        if not self._keys:
+            return
+        widths = [self._key_width(key) for key in self._keys]
+        available = self.size.width - (self._key_width(self._palette) if self._palette else 0)
+        columns = 1
+        for rows in range(2, len(self._keys) + 1):  # keep at least two rows, like the old footer
+            candidate = math.ceil(len(self._keys) / rows)
+            if self._fits(widths, candidate, available):
+                columns = candidate
+                break
+        self.styles.grid_size_columns = max(1, columns)
 
 
 class NamePrompt(ModalScreen):
@@ -885,7 +926,7 @@ class Confirm(ModalScreen):
 class AgentHandler(App):
     TITLE = "AgentHandler"
     CSS = """
-    #side { width: 62; border-right: solid $primary-darken-2; }
+    #side { width: 30%; min-width: 24; max-width: 62; border-right: solid $primary-darken-2; }
     #agents { height: 1fr; scrollbar-size-horizontal: 0; }
     #knowledge { height: auto; padding: 0 1; border-top: solid $primary-darken-2; }
     #topbar { height: 1; background: $boost; }
@@ -1329,14 +1370,19 @@ class AgentHandler(App):
                 for kind, value in workspace.live[key]]
         status = workspace.status(project, role)
         icon, style = STATES[status]
-        header = Text.assemble(
-            (f"{project.name} › ", "dim"), (role, "bold"), f"  {route_label(workspace, project, role)}  ",
-            (f"{icon} {status}", style))
+        head = Text.assemble(
+            (f"{project.name} › ", "dim"), (role, "bold"), f"  {route_label(workspace, project, role)}  ")
+        tail = Text.assemble((f"{icon} {status}", style))
         ctx = workspace.context_tokens(project, role)
         if ctx is not None:
             label, ctx_style = context_label(ctx)
-            header.append(f"  {label}", ctx_style)
-        self.query_one("#header", Static).update(header)
+            tail.append(f"  {label}", ctx_style)
+        width = self.query_one("#header", Static).content_size.width
+        if width > 0:
+            room = width - tail.cell_len
+            if head.cell_len > room:  # the title and route give way first, never the status or ctx
+                head.truncate(max(1, room), overflow="ellipsis")
+        self.query_one("#header", Static).update(Text.assemble(head, tail))
         working = self.query_one("#working", Static)
         working.display = key in workspace.active
         if working.display:

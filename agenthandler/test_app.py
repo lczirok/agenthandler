@@ -849,6 +849,43 @@ class DemoFlow(unittest.IsolatedAsyncioTestCase):
         finally:
             workspace.close()
 
+    async def test_responsive_sidebar_at_80_columns(self):
+        project = Path(tempfile.mkdtemp())
+        workspace = Workspace(":memory:", demo=True)
+        app = AgentHandler(workspace, [project])
+        try:
+            async with app.run_test(size=(80, 24)) as pilot:
+                await pilot.pause()
+                self.assertGreaterEqual(app.query_one("#message", MessageBox).size.width, 40)
+                self.assertLess(app.query_one("#side").size.width, 62)  # shrank from the old fixed 62
+                # Every footer hint stays within the 80-column width (the footer wraps to more rows).
+                keys = app.query("TwoLineFooter FooterKey")
+                self.assertTrue(keys)
+                self.assertTrue(all(key.region.right <= 80 for key in keys))
+        finally:
+            workspace.close()
+
+    async def test_header_keeps_ctx_at_120_columns(self):
+        base = Path(tempfile.mkdtemp())
+        project = base / "webshop"
+        project.mkdir()
+        workspace = Workspace(":memory:", demo=True)
+        # A long route stretches the title past one line so the ellipsis must kick in first.
+        workspace.save_setting(project, "coordinator", "opencode")
+        workspace.save_setting(project, "coordinator_model:opencode", "deepseek/deepseek-v4-pro")
+        app = AgentHandler(workspace, [project])
+        try:
+            async with app.run_test(size=(120, 30)) as pilot:
+                await pilot.pause()
+                workspace.context[(project, "coordinator")] = 120000
+                app.tick()
+                await pilot.pause()
+                header = app.query_one("#header")
+                self.assertIn("ctx 120k", str(header.render()))
+                self.assertEqual(header.region.height, 1)  # the title gives way, never the ctx
+        finally:
+            workspace.close()
+
     async def test_clear_starts_a_fresh_session(self):
         project = Path(tempfile.mkdtemp())
         workspace = Workspace(":memory:", demo=True)

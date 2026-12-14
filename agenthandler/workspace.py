@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 from queue import Empty, SimpleQueue
 import re
+import select
 import signal
 import sqlite3
 import subprocess
@@ -42,6 +43,13 @@ def check_task(title, notes):
 def git(cwd, *args):
     """Run git in CWD with an argv list (never a shell); returns the CompletedProcess."""
     return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, timeout=60)
+
+
+def git_root(path):
+    if not (path / ".git").exists():
+        return False
+    top = git(path, "rev-parse", "--show-toplevel")
+    return not top.returncode and Path(top.stdout.rstrip("\n")).resolve() == path
 
 
 class Workspace:
@@ -94,6 +102,7 @@ class Workspace:
         self.models = {}  # provider -> future with its model ids, shared with the /model hints
         self.context = {}  # (project, role) -> latest input-token count the CLI reported
         self.compacting = {}  # (project, role) while a /compact or auto-compact turn is running
+        self.seen = {}  # (project, role) -> newest worker-report id shown in the running turn's prompt
 
     def model_list(self, provider, when_done=None):
         """Known model ids, or [] while unknown. The first call fetches them in the background."""
@@ -190,7 +199,9 @@ class Workspace:
         config_path = project / ".agenthandler.json"
         config = json.loads(config_path.read_text()) if config_path.is_file() else {}
         settings = config.get(role, {})
-        provider = settings.get("provider", LEGACY_PROVIDERS.get(role, "codex"))
+        # A fresh project's coordinator picks the first installed CLI, not Codex blindly.
+        provider = settings.get("provider", "") or (providers.default_provider() if role == "coordinator" else None) \
+            or LEGACY_PROVIDERS.get(role, "codex")
         if role == "coordinator":
             provider = self.setting(project, "coordinator", provider)
         model = self.setting(project, f"model:{provider}", settings.get("model", ""))
@@ -368,10 +379,11 @@ class Workspace:
                 identity,
             ).fetchone()
             prompt = self.prompt(project, role, author, message, bool(existing))
-            cwd = self.worktree(project, role) or project
+            repo = self.worker_repo(project, role)
+            cwd = self.worktree(project, role) or repo
             command, stdin = providers.command(provider, model, existing[0] if existing else None, prompt,
                                                self.setting(project, "permissions", "project"))
-        except (OSError, ValueError, AttributeError) as error:
+        except (OSError, ValueError, AttributeError, subprocess.SubprocessError) as error:
             self.add(project, role, "Error", str(error))
             return
         self.active[key] = identity
@@ -404,6 +416,7 @@ class Workspace:
                 "each such item: that worker gets its own git worktree on branch ah/NAME. You cannot merge "
                 "those branches; when a worktree worker's report looks done, ask the user to run /merge NAME, "
                 "one branch at a time. Never give two workers without isolation the same files at once. "
+                'Optionally set "repo":"subfolder" to select a Git root relative to the project for that worker. '
                 "Then reply in one or two lines."
             )
             coder = self.setting("", "coder")
@@ -449,7 +462,8 @@ class Workspace:
             if reports:
                 sections.append("Recent worker reports:\n" + "\n".join(
                     f"{name}: {body[:3000]}" for _, name, body in reports))
-                self.save_setting(project, "coordinator_seen", str(max(rid for rid, _, _ in reports)))
+                # Marked seen only once this turn ends successfully; a failed turn's retry repeats them.
+                self.seen[project, role] = max(rid for rid, _, _ in reports)
             direct = self.db.execute(
                 "SELECT role, body FROM messages WHERE project=? AND role!='coordinator' AND author='You' "
                 "ORDER BY id DESC LIMIT 8", (str(project),)).fetchall()
@@ -481,6 +495,29 @@ class Workspace:
         sections.append(f"Message from {author}.\nCurrent message:\n{message}")
         return "\n\n".join(sections)
 
+    def stdout_lines(self, process):
+        """Yield decoded stdout lines, stopping promptly once quit is requested.
+
+        A killed CLI can leave a descendant holding the stdout pipe open, so iterating
+        ``process.stdout`` directly would block forever and keep the process alive on
+        quit. A short select timeout lets ``self.stop`` interrupt the blocked read.
+        """
+        fd = process.stdout.fileno()
+        pending = b""
+        while not self.stop.is_set():
+            readable, _, _ = select.select([fd], [], [], 0.2)
+            if not readable:
+                continue
+            chunk = os.read(fd, 65536)
+            if not chunk:  # EOF: every writer has gone
+                break
+            pending += chunk
+            while b"\n" in pending:
+                line, pending = pending.split(b"\n", 1)
+                yield line.decode("utf-8", errors="replace")
+        if pending:
+            yield pending.decode("utf-8", errors="replace")
+
     def run(self, key, provider, command, stdin, cwd):
         try:
             with self.lock:
@@ -488,17 +525,19 @@ class Workspace:
                     return
                 process = subprocess.Popen(
                     command, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT, text=True, errors="replace", start_new_session=True,
+                    stderr=subprocess.STDOUT, start_new_session=True,
                 )
                 self.processes[key] = process
             with process:
                 try:
-                    process.stdin.write(stdin)
+                    process.stdin.write(stdin.encode())
                     process.stdin.close()
                 except BrokenPipeError:
                     pass
                 diagnostics, reported, session = deque(maxlen=6), False, None
-                for line in process.stdout:
+                for line in self.stdout_lines(process):
+                    if self.stop.is_set():
+                        break
                     updates = list(providers.events(provider, line))
                     if not updates and not line.lstrip().startswith("{"):
                         diagnostics.append(line.rstrip()[:400])
@@ -558,6 +597,10 @@ class Workspace:
         with self.db:  # whatever is still open ended with the turn
             self.db.execute("UPDATE children SET status=?, ended=? WHERE project=? AND role=? AND status='running'",
                             ("error" if error else "ok", time.time(), str(project), role))
+        if role == "coordinator" and not error:
+            seen = self.seen.pop(key, None)
+            if seen is not None:
+                self.save_setting(project, "coordinator_seen", str(seen))
         if self.compacting.pop(key, False):
             # The /compact (or auto-compact) turn's reply is the summary; keep it and start fresh.
             if not error and reply:
@@ -620,18 +663,26 @@ class Workspace:
                         routes[name] = provider, model
                     if item.get("isolation", "worktree") != "worktree":
                         raise ValueError(f'isolation must be "worktree" for {name}')
-                    jobs.append((name, provider, model, task, "isolation" in item))
+                    jobs.append((name, provider, model, task, item))
             except (ValueError, OSError, AttributeError) as error:
                 self.add(project, "coordinator", "Error", f"Invalid delegation: {error}")
                 continue
-            for job in [job for job in jobs if job[4]]:
+            ready = []
+            for name, provider, model, task, item in jobs:
                 try:
-                    self.make_worktree(project, job[0])
+                    if "repo" in item and (not isinstance(item["repo"], str) or not item["repo"]):
+                        raise ValueError("repo must be a nonempty relative path")
+                    if "isolation" in item:
+                        self.make_worktree(project, name, item.get("repo"))
+                    elif "repo" in item:
+                        repo = self.worker_repo(project, name, item["repo"])
+                        self.save_setting(project, f"repo:{name}", str(repo.relative_to(Path(project).resolve())))
                 except (ValueError, OSError, subprocess.SubprocessError) as error:
-                    self.add(project, "coordinator", "Error", f"{job[0]} not started: {error}")
-                    jobs.remove(job)
-            self.add_workers(project, [(name, provider, model) for name, provider, model, _, _ in jobs])
-            for name, provider, _, task, _ in jobs:
+                    self.add(project, "coordinator", "Error", f"{name} not started: {error}")
+                    continue
+                ready.append((name, provider, model, task))
+            self.add_workers(project, [(name, provider, model) for name, provider, model, _ in ready])
+            for name, provider, _, task in ready:
                 self.add(project, "coordinator", "Delegated", f"{name} ({provider}): {task}")
                 self.submit(project, name, task, "Coordinator")
 
@@ -639,23 +690,56 @@ class Workspace:
         """The git worktree path this worker runs in, or ''."""
         return self.setting(project, f"worktree:{name}")
 
-    def make_worktree(self, project, name):
-        """Give NAME its own worktree on branch ah/NAME next to the project, once; later tasks reuse it."""
+    def worker_repo(self, project, name, requested=None, isolate=False):
+        """Resolve a worker's repository, keeping old worktrees bound to the project root."""
+        saved = self.setting(project, f"repo:{name}")
+        if not saved and self.worktree(project, name):
+            saved = "."
+        if not saved and requested is None and not isolate:
+            return project
+        root = Path(project).resolve()
+        if requested is not None or saved:
+            relative = Path(requested if requested is not None else saved)
+            try:
+                repo = (root / relative).resolve()
+            except RuntimeError as error:
+                raise ValueError(f"Invalid repo path: {relative}") from error
+            if relative.is_absolute() or not repo.is_relative_to(root):
+                raise ValueError("repo must be a relative path inside the project")
+            if saved and repo != root / saved:
+                raise ValueError(f"Use a new name to change the repo for {name} from {saved}")
+            if not git_root(repo):
+                raise ValueError(f"{relative} is not the root of a git repository")
+            return repo
+        if git_root(root):
+            return root
+        # A previous worker's sibling checkout must not make the next selection ambiguous.
+        checkouts = {Path(row[0]) for row in self.db.execute(
+            "SELECT value FROM settings WHERE project=? AND name LIKE 'worktree:%'", (str(project),))}
+        candidates = sorted(child for child in root.iterdir()
+                            if child not in checkouts and not child.is_symlink() and git_root(child))
+        if len(candidates) == 1:
+            return candidates[0]
+        if candidates:
+            raise ValueError('Choose a git repository with "repo": ' + ", ".join(p.name for p in candidates))
+        raise ValueError(f"{project} is not the root of a git repository, so it cannot have worktrees.")
+
+    def make_worktree(self, project, name, requested=None):
+        """Give NAME a reusable worktree on branch ah/NAME next to its repository."""
         if not WORKER_NAME.fullmatch(name):  # the name becomes part of a path and a branch
             raise ValueError(f"Invalid worker name {name!r}")
+        repo = self.worker_repo(project, name, requested, isolate=True)
         path = self.worktree(project, name)
         if path and Path(path).is_dir():
             return path
-        top = git(project, "rev-parse", "--show-toplevel")
-        if top.returncode or Path(top.stdout.strip()).resolve() != Path(project).resolve():
-            raise ValueError(f"{project} is not the root of a git repository, so it cannot have worktrees.")
-        path = Path(project).resolve().parent / f"{Path(project).name}-wt-{name}"
+        path = repo.parent / f"{repo.name}-wt-{name}"
         branch = f"ah/{name}"
         # A branch kept from an earlier, removed worktree still holds that worker's commits: reuse it.
-        exists = not git(project, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}").returncode
-        made = git(project, "worktree", "add", str(path), *([branch] if exists else ["-b", branch, "HEAD"]))
+        exists = not git(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}").returncode
+        made = git(repo, "worktree", "add", str(path), *([branch] if exists else ["-b", branch, "HEAD"]))
         if made.returncode:
             raise ValueError(f"git worktree add failed: {(made.stderr or made.stdout).strip()}")
+        self.save_setting(project, f"repo:{name}", str(repo.relative_to(Path(project).resolve())))
         self.save_setting(project, f"worktree:{name}", str(path))
         return str(path)
 
@@ -665,7 +749,11 @@ class Workspace:
             return ""
         status = git(path, "status", "--short").stdout.strip() or "clean"
         diff = git(path, "diff", "--stat", "HEAD").stdout.strip() or "no uncommitted changes"
-        ahead = git(project, "rev-list", "--count", f"HEAD..ah/{name}").stdout.strip() or "?"
+        try:
+            repo = self.worker_repo(project, name)
+        except (ValueError, OSError, subprocess.SubprocessError) as error:
+            return f"\n\nWorktree {path}, branch ah/{name}. Cannot check merge status: {error}"
+        ahead = git(repo, "rev-list", "--count", f"HEAD..ah/{name}").stdout.strip() or "?"
         return (f"\n\nWorktree {path}, branch ah/{name} ({ahead} commit(s) not merged yet). "
                 f"Merge with /merge {name}.\n```\n{status}\n\n{diff}\n```")
 
@@ -677,29 +765,31 @@ class Workspace:
                     raise ValueError(f"git {args[0]} in {path} failed: {(done.stderr or done.stdout).strip()}")
 
     def merge(self, project, name):
-        """Merge ah/NAME into the project's current branch; on conflict abort and list the files."""
+        """Merge ah/NAME into the worker repository's current branch; on conflict abort and list the files."""
         path = self.worktree(project, name)
         if not path:
             raise ValueError(f"{name} has no worktree to merge.")
         if (project, name) in self.active:
             raise ValueError(f"{name} is running. Wait for its turn to end, then /merge.")
+        repo = self.worker_repo(project, name)
         self.commit_worktree(path, name)
-        merged = git(project, "merge", "--no-ff", "--no-edit", f"ah/{name}")
+        merged = git(repo, "merge", "--no-ff", "--no-edit", f"ah/{name}")
         if merged.returncode:
-            conflicts = git(project, "diff", "--name-only", "--diff-filter=U").stdout.split()
-            if git(project, "rev-parse", "-q", "--verify", "MERGE_HEAD").returncode == 0:
-                git(project, "merge", "--abort")  # never leave the main checkout mid-merge
+            conflicts = git(repo, "diff", "--name-only", "--diff-filter=U").stdout.split()
+            if git(repo, "rev-parse", "-q", "--verify", "MERGE_HEAD").returncode == 0:
+                git(repo, "merge", "--abort")  # never leave the main checkout mid-merge
             if conflicts:
                 raise ValueError(f"Merging ah/{name} conflicts in {', '.join(conflicts)}; merge aborted, "
                                  "nothing changed. Resolve in the worktree (e.g. merge your branch into it), then /merge again.")
             raise ValueError(f"git merge ah/{name} failed: {(merged.stderr or merged.stdout).strip()}")
-        return f"Merged ah/{name} into the project's current branch."
+        return f"Merged ah/{name} into the current branch of {repo}."
 
     def unmerged(self, project, name):
         """Why removing NAME's worktree would lose work, or '' when everything is merged."""
         path = self.worktree(project, name)
         dirty = git(path, "status", "--porcelain").stdout.strip()
-        ahead = git(project, "rev-list", "--count", f"HEAD..ah/{name}").stdout.strip()
+        repo = self.worker_repo(project, name)
+        ahead = git(repo, "rev-list", "--count", f"HEAD..ah/{name}").stdout.strip()
         return ", ".join(filter(None, ["uncommitted changes" if dirty else "",
                                        f"{ahead} unmerged commit(s)" if ahead not in ("", "0") else ""]))
 
@@ -712,10 +802,11 @@ class Workspace:
             if not confirmed:
                 raise ValueError(f"{name}'s worktree has {self.unmerged(project, name)}.")
             self.commit_worktree(path, name)  # keep it on the branch instead of deleting it
-        removed = git(project, "worktree", "remove", "--force", path)
+        repo = self.worker_repo(project, name)
+        removed = git(repo, "worktree", "remove", "--force", path)
         if removed.returncode and Path(path).exists():
             raise ValueError(f"git worktree remove failed: {(removed.stderr or removed.stdout).strip()}")
-        git(project, "branch", "-d", f"ah/{name}")  # -d keeps a branch with unmerged commits
+        git(repo, "branch", "-d", f"ah/{name}")  # -d keeps a branch with unmerged commits
         with self.db:
             self.db.execute("DELETE FROM settings WHERE project=? AND name=?", (str(project), f"worktree:{name}"))
 
@@ -756,8 +847,8 @@ class Workspace:
                 ("UPDATE children SET role=? WHERE project=? AND role=?", (new, key, old)),
                 ("UPDATE tasks SET owner=? WHERE project=? AND owner=?", (new, key, old)),
                 ("UPDATE workers SET name=? WHERE project=? AND name=?", (new, key, old)),
-                ("UPDATE settings SET name=substr(name, 1, instr(name, ':')) || ? WHERE project=? AND name IN (?, ?)",
-                 (new, key, f"context:{old}", f"summary:{old}")),
+                ("UPDATE settings SET name=substr(name, 1, instr(name, ':')) || ? WHERE project=? AND name IN (?, ?, ?)",
+                 (new, key, f"context:{old}", f"summary:{old}", f"repo:{old}")),
             ):
                 self.db.execute(sql, args)
         for table in (self.live, self.problems, self.pending, self.context):
@@ -778,7 +869,19 @@ class Workspace:
     def close(self):
         self.stop.set()
         with self.lock:
-            for process in self.processes.values():
+            processes = list(self.processes.values())
+        # Ask each agent CLI to stop, give it a moment, then force it so a stuck
+        # child (or one that traps SIGTERM) cannot keep the app alive.
+        for process in processes:
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and any(process.poll() is None for process in processes):
+            time.sleep(0.05)
+        for process in processes:
+            if process.poll() is None:
                 try:
                     os.killpg(process.pid, signal.SIGKILL)
                 except ProcessLookupError:

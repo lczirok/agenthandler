@@ -21,7 +21,8 @@ jobs:
       - name: Test
         run: |
           python -m pip install --quiet .
-          python -m unittest agenthandler.test_providers agenthandler.test_knowledge agenthandler.test_app
+          python -m unittest agenthandler.test_providers agenthandler.test_knowledge agenthandler.test_app \
+            agenthandler.test_worktrees agenthandler.test_quit
 
   build:
     needs: test
@@ -69,7 +70,6 @@ jobs:
       id-token: write      # keyless signing for the attestation
       attestations: write
     steps:
-      - uses: actions/checkout@v4  # for CHANGELOG.md; before the download, which checkout would clean
       - uses: actions/download-artifact@v4
         with:
           name: deb
@@ -82,9 +82,4 @@ jobs:
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          # Notes are this version's CHANGELOG.md section; GitHub's generated notes if it has none.
-          awk -v v="${GITHUB_REF_NAME#v}" '/^\[[0-9.]+\]: /{f=0} /^## \[/{f = index($0, "## [" v "]") == 1; next} f' \
-            CHANGELOG.md > notes.md
-          if grep -q '[^[:space:]]' notes.md; then notes=(--notes-file notes.md); else notes=(--generate-notes); fi
-          gh release create "$GITHUB_REF_NAME" agenthandler_*_all.deb SHA256SUMS --repo "$GITHUB_REPOSITORY" "${notes[@]}"
+        run: gh release create "$GITHUB_REF_NAME" agenthandler_*_all.deb SHA256SUMS --repo "$GITHUB_REPOSITORY" --generate-notes

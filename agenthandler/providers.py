@@ -25,6 +25,11 @@ AUTH_COMMANDS = {
 }
 
 
+def default_provider():
+    """The first installed agent CLI, in order codex, claude, opencode; None when none are."""
+    return next((name for name in ("codex", "claude", "opencode") if shutil.which(name)), None)
+
+
 def connection_status(provider, cwd):
     if provider == "deepseek":
         key = os.environ.get("DEEPSEEK_API_KEY")
