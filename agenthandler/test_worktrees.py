@@ -44,7 +44,7 @@ class WorktreeTest(unittest.TestCase):
         self.workspace = Workspace(":memory:", demo=True)
         self.addCleanup(self.workspace.close)
 
-    def delegate_isolated(self, project, name="fix"):
+    def delegate_isolated(self, project, name="fix", **options):
         cwds = []
         real = subprocess.Popen
 
@@ -54,7 +54,7 @@ class WorktreeTest(unittest.TestCase):
             return real(*args, **kwargs)
         with mock.patch.object(workspace_module.subprocess, "Popen", popen):
             self.workspace.delegate(project, delegation(
-                {"worker": name, "provider": "claude", "task": "Edit a.txt", "isolation": "worktree"}))
+                {"worker": name, "provider": "claude", "task": "Edit a.txt", "isolation": "worktree", **options}))
             wait(self.workspace)
         return cwds
 
@@ -69,6 +69,90 @@ class WorktreeTest(unittest.TestCase):
         self.assertIn("branch ah/fix", report[1])
         self.assertIn("/merge fix", report[1])
         self.assertEqual(self.delegate_isolated(project), [str(path)])  # reused on the next task
+
+    def test_auto_selects_one_direct_repo_even_for_a_second_worker(self):
+        source = repo()
+        project = source.parent
+        (project / "docs").mkdir()
+        (project / "external").symlink_to(repo())
+        for name in ("fix", "docs"):
+            path = project / f"proj-wt-{name}"
+            self.assertEqual(self.delegate_isolated(project, name), [str(path)])
+            self.assertEqual(git(path, "branch", "--show-current").stdout.strip(), f"ah/{name}")
+
+    def test_ambiguous_repos_then_explicit_selection_merge_and_removal(self):
+        source = repo()
+        project = source.parent
+        other = repo().rename(project / "other")
+        self.assertEqual(self.delegate_isolated(project), [])
+        error = self.workspace.history(project, "coordinator")[-1][1]
+        for word in ('"repo"', "other", "proj"):
+            self.assertIn(word, error)
+        path = project / "proj-wt-fix"
+        self.assertEqual(self.delegate_isolated(project, repo="proj"), [str(path)])
+        self.assertEqual(self.delegate_isolated(project), [str(path)])
+        self.assertEqual(self.delegate_isolated(project, repo="other"), [])
+        (path / "a.txt").write_text("changed")
+        self.workspace.commit_worktree(path, "fix")
+        self.assertIn("1 unmerged", self.workspace.unmerged(project, "fix"))
+        self.assertIn("1 commit(s)", self.workspace.worktree_report(project, "fix"))
+        self.workspace.merge(project, "fix")
+        self.assertEqual((source / "a.txt").read_text(), "changed")
+        self.assertEqual((other / "a.txt").read_text(), "one\n")
+        self.workspace.remove_worktree(project, "fix")
+        self.assertFalse(path.exists())
+
+    def test_plain_worker_keeps_nested_repo_on_follow_up_and_rename(self):
+        source = repo()
+        project = source.parent
+        (project / "services").mkdir()
+        source = source.rename(project / "services" / "api")
+        self.assertEqual(self.delegate_isolated(project), [])
+        with mock.patch.object(self.workspace.pool, "submit") as submit:
+            self.workspace.delegate(project, delegation(
+                {"worker": "api", "provider": "claude", "task": "x", "repo": "services/api"}))
+            self.assertEqual(Path(submit.call_args.args[-1]), source)
+            self.workspace.active.clear()
+            self.workspace.rename(project, "api", "server")
+            self.workspace.delegate(project, delegation({"worker": "server", "task": "y"}))
+            self.assertEqual(submit.call_count, 2)
+            self.assertEqual(Path(submit.call_args.args[-1]), source)
+            self.workspace.active.clear()
+
+    def test_reopened_workspace_reuses_repo_and_rejects_replaced_symlink(self):
+        source = repo()
+        project = source.parent
+        database = project / "state.db"
+        first = Workspace(database, demo=True)
+        try:
+            path = Path(first.make_worktree(project, "fix"))
+        finally:
+            first.close()
+        repo().rename(project / "second")
+        reopened = Workspace(database, demo=True)
+        self.addCleanup(reopened.close)
+        self.assertEqual(reopened.make_worktree(project, "fix"), str(path))
+        (path / "a.txt").write_text("merged")
+        reopened.merge(project, "fix")
+        self.assertEqual((source / "a.txt").read_text(), "merged")
+        source.rename(project / "moved")
+        source.symlink_to(repo())
+        with self.assertRaisesRegex(ValueError, "inside the project"):
+            reopened.merge(project, "fix")
+
+    def test_invalid_repo_does_not_start_or_bind_worker(self):
+        outside = repo()
+        project = outside.parent / "container"
+        project.mkdir()
+        (project / "escape").symlink_to(outside)
+        (project / "plain").mkdir()
+        inside = repo().rename(project / "inside")
+        (inside / "subdir").mkdir()
+        for value in ("../proj", "escape", str(inside), "plain", "missing", "inside/subdir", "", None, 3):
+            with self.subTest(repo=value):
+                self.assertEqual(self.delegate_isolated(project, repo=value), [])
+                self.assertNotIn("fix", self.workspace.agents(project))
+                self.assertFalse(self.workspace.setting(project, "repo:fix"))
 
     def test_one_reply_with_tasks_and_an_isolated_delegation(self):
         project = repo()
