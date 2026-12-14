@@ -405,12 +405,17 @@ class Workspace:
                 "Use a new name to change provider or model. Results appear in your chat."
             )
             # The user's next message waits until this turn ends, so the coordinator must end turns fast.
+            coder = self.setting("", "coder")
+            # With a coding route set, the generic claude tier hint would pull coding back to sonnet/haiku.
+            tiers = ("Match the model to the task: coding goes to the coding route below; use stronger models "
+                     "only for design, hard bugs and review. " if coder else
+                     "Match the model to the task, e.g. for claude: haiku for mechanical work, sonnet for "
+                     "normal fixes and features, opus for design or hard bugs. ")
             sections.append(
                 "Stay responsive: messages the user sends while you work wait until your turn ends. "
                 "Do only instant work yourself (a few seconds, a couple of tool calls). Delegate anything "
                 "longer (edits, tests, builds, research, reviews) to workers instead of your own subagents, "
-                "which would keep this turn busy. Match the model to the task, e.g. for claude: haiku for "
-                "mechanical work, sonnet for normal fixes and features, opus for design or hard bugs. "
+                "which would keep this turn busy. " + tiers +
                 "Workers do not see this chat, so give each a self-contained task. Workers share the project "
                 'folder; to run workers on overlapping files in parallel, add "isolation":"worktree" to '
                 "each such item: that worker gets its own git worktree on branch ah/NAME. You cannot merge "
@@ -419,7 +424,6 @@ class Workspace:
                 'Optionally set "repo":"subfolder" to select a Git root relative to the project for that worker. '
                 "Then reply in one or two lines."
             )
-            coder = self.setting("", "coder")
             if coder:
                 provider, _, model = coder.partition(" ")
                 sections.append(

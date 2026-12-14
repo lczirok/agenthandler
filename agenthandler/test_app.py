@@ -294,10 +294,12 @@ class DemoFlow(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(commands.run(app, "/coder"), "Coder route: opencode deepseek/deepseek-v4-pro")
                 prompt = workspace.prompt(project, "coordinator", "You", "x", False)
                 self.assertIn("Coding route:", prompt)
+                self.assertNotIn("haiku for mechanical", prompt)
                 await command("/coder off")
                 self.assertEqual(workspace.setting("", "coder"), "")
                 self.assertEqual(commands.run(app, "/coder"), "Coder route off.")
                 self.assertNotIn("Coding route:", workspace.prompt(project, "coordinator", "You", "x", False))
+                self.assertIn("haiku for mechanical", workspace.prompt(project, "coordinator", "You", "x", False))
 
                 await command(f"/skill add {home / 'downloads/pkg'}")
                 await settle(app, pilot, lambda: (project / ".claude/skills/lint-rules").is_symlink())
