@@ -608,7 +608,11 @@ class DemoFlow(unittest.IsolatedAsyncioTestCase):
                     badge = app.query_one("#version")
                     self.assertRegex(str(badge.render()), r"^v\d+\.\d+\.\d+$")
                     self.assertEqual((badge.region.y, badge.region.right), (0, 140))
-                    keys = app.query("TwoLineFooter FooterKey")
+                    for _ in range(50):  # slow CI runners compose the footer late
+                        keys = app.query("TwoLineFooter FooterKey")
+                        if keys and all(key.region.right for key in keys):
+                            break
+                        await pilot.pause(0.1)
                     self.assertEqual(len({key.region.y for key in keys}), 2)
                     self.assertTrue(all(0 < key.region.right <= 140 for key in keys))
 
