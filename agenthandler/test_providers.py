@@ -242,6 +242,16 @@ class ContextTest(unittest.TestCase):
 
 
 class CoordinatorReportsTest(unittest.TestCase):
+    def finish_turn(self, workspace, project, role, error=None, reply="ok"):
+        """End ROLE's turn the way update() does: a failed turn carries problems, a good one a reply."""
+        key = project, role
+        workspace.active[key] = (str(project), role, "demo", "")
+        if error:
+            workspace.problems[key] = error
+        elif reply:
+            workspace.live[key].append(("text", reply))
+        workspace.finish(project, role)
+
     def test_resumed_coordinator_does_not_repeat_old_reports(self):
         project = Path(tempfile.mkdtemp())
         workspace = Workspace(":memory:", demo=True)
@@ -250,12 +260,48 @@ class CoordinatorReportsTest(unittest.TestCase):
         workspace.add(project, "coordinator", "Worker docs", "report one")
         first = workspace.prompt(project, "coordinator", "You", "go", True)
         self.assertIn("report one", first)
+        self.finish_turn(workspace, project, "coordinator")  # the turn succeeded; the report is now seen
         second = workspace.prompt(project, "coordinator", "You", "again", True)
         self.assertNotIn("report one", second)  # already seen, not repeated
         workspace.add(project, "coordinator", "Worker docs", "report two")
         third = workspace.prompt(project, "coordinator", "You", "more", True)
         self.assertIn("report two", third)
         self.assertNotIn("report one", third)
+
+    def test_failed_coordinator_keeps_worker_reports_for_the_retry(self):
+        project = Path(tempfile.mkdtemp())
+        workspace = Workspace(":memory:", demo=True)
+        self.addCleanup(workspace.close)
+        workspace.add_workers(project, [("docs", "claude", "")])
+        workspace.add(project, "coordinator", "Worker docs", "report one")
+        first = workspace.prompt(project, "coordinator", "You", "go", True)
+        self.assertIn("report one", first)
+        self.finish_turn(workspace, project, "coordinator", error="CLI could not start")
+        retry = workspace.prompt(project, "coordinator", "You", "retry", True)
+        self.assertIn("report one", retry)  # never marked seen, so the retry repeats it
+        self.assertEqual(workspace.setting(project, "coordinator_seen"), "")
+
+
+class DefaultProviderTest(unittest.TestCase):
+    def setUp(self):
+        self.project = Path(tempfile.mkdtemp())
+        self.workspace = Workspace(":memory:", demo=True)
+        self.addCleanup(self.workspace.close)
+
+    def route_with(self, *installed):
+        installed = set(installed)
+        with mock.patch("shutil.which", side_effect=lambda name: name if name in installed else None):
+            return self.workspace.route(self.project, "coordinator")
+
+    def test_fresh_project_picks_the_first_installed_cli(self):
+        self.assertEqual(self.route_with("codex", "claude", "opencode"), ("codex", ""))
+        self.assertEqual(self.route_with("claude", "opencode"), ("claude", ""))
+        self.assertEqual(self.route_with("opencode"), ("opencode", ""))
+        self.assertEqual(self.route_with(), ("codex", ""))  # none installed: current behaviour
+
+    def test_a_user_set_provider_wins_over_install_detection(self):
+        self.workspace.save_setting(self.project, "coordinator", "claude")
+        self.assertEqual(self.route_with("codex", "opencode"), ("claude", ""))
 
 
 # Trimmed from real `claude -p --output-format stream-json` output.

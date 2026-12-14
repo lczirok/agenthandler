@@ -88,6 +88,7 @@ class Workspace:
         self.models = {}  # provider -> future with its model ids, shared with the /model hints
         self.context = {}  # (project, role) -> latest input-token count the CLI reported
         self.compacting = {}  # (project, role) while a /compact or auto-compact turn is running
+        self.seen = {}  # (project, role) -> newest worker-report id shown in the running turn's prompt
 
     def model_list(self, provider, when_done=None):
         """Known model ids, or [] while unknown. The first call fetches them in the background."""
@@ -184,7 +185,9 @@ class Workspace:
         config_path = project / ".agenthandler.json"
         config = json.loads(config_path.read_text()) if config_path.is_file() else {}
         settings = config.get(role, {})
-        provider = settings.get("provider", LEGACY_PROVIDERS.get(role, "codex"))
+        # A fresh project's coordinator picks the first installed CLI, not Codex blindly.
+        provider = settings.get("provider", "") or providers.default_provider() \
+            or LEGACY_PROVIDERS.get(role, "codex")
         if role == "coordinator":
             provider = self.setting(project, "coordinator", provider)
         model = self.setting(project, f"model:{provider}", settings.get("model", ""))
@@ -443,7 +446,8 @@ class Workspace:
             if reports:
                 sections.append("Recent worker reports:\n" + "\n".join(
                     f"{name}: {body[:3000]}" for _, name, body in reports))
-                self.save_setting(project, "coordinator_seen", str(max(rid for rid, _, _ in reports)))
+                # Marked seen only once this turn ends successfully; a failed turn's retry repeats them.
+                self.seen[project, role] = max(rid for rid, _, _ in reports)
             direct = self.db.execute(
                 "SELECT role, body FROM messages WHERE project=? AND role!='coordinator' AND author='You' "
                 "ORDER BY id DESC LIMIT 8", (str(project),)).fetchall()
@@ -552,6 +556,10 @@ class Workspace:
         with self.db:  # whatever is still open ended with the turn
             self.db.execute("UPDATE children SET status=?, ended=? WHERE project=? AND role=? AND status='running'",
                             ("error" if error else "ok", time.time(), str(project), role))
+        if role == "coordinator" and not error:
+            seen = self.seen.pop(key, None)
+            if seen is not None:
+                self.save_setting(project, "coordinator_seen", str(seen))
         if self.compacting.pop(key, False):
             # The /compact (or auto-compact) turn's reply is the summary; keep it and start fresh.
             if not error and reply:
