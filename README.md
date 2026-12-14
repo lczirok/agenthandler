@@ -184,7 +184,7 @@ Agent turns run headless, so nobody can approve an action mid-turn. Each project
 level, set with `/permissions`:
 
 - `project` (default): edit files and run commands in the project. Codex runs in its
-  `workspace-write` sandbox; Claude auto-accepts edits and may use Bash; OpenCode
+  `workspace-write` sandbox with network access; Claude auto-accepts edits and may use Bash; OpenCode
   auto-approves; DeepSeek's file tools write only inside the project, but its shell is not sandboxed.
 - `read`: read and advise only. Edits and commands are refused for all four.
 - `full`: no permission checks or sandbox (`--dangerously-skip-permissions`,

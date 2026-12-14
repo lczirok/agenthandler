@@ -137,7 +137,9 @@ ACCESS = {
 }
 ACCESS_ARGS = {
     # Codex: -c works for new and resumed sessions alike (resume has no --sandbox flag).
-    "codex": {"read": ["-c", 'sandbox_mode="read-only"'], "project": ["-c", 'sandbox_mode="workspace-write"'],
+    # Network on in project mode so workers can reach the DeepSeek API, gh and package indexes.
+    "codex": {"read": ["-c", 'sandbox_mode="read-only"'], "project": ["-c", 'sandbox_mode="workspace-write"',
+                                                                    "-c", "sandbox_workspace_write.network_access=true"],
               "full": ["--dangerously-bypass-approvals-and-sandbox"]},
     "claude": {"read": ["--permission-mode", "plan"],
                "project": ["--permission-mode", "acceptEdits", "--allowedTools=Bash"],
