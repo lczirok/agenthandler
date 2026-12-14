@@ -78,8 +78,7 @@ agenthandler /path/to/project /path/to/another-project
 
 Press **F3**, select a provider, then:
 
-- **L** signs in with the provider's own flow (DeepSeek takes an API key instead; see
-  below).
+- **L** opens a masked API key field for DeepSeek or signs in with the other providers.
 - **R** refreshes the sign-in status (account, plan, stored keys).
 - **T** sends one tiny real prompt. This is the check that access actually works.
 - **M** picks the default model: Claude aliases, any model your OpenCode lists, or a typed
@@ -93,7 +92,9 @@ and have two DeepSeek workers check the frontend and tests independently."
 ## DeepSeek
 
 DeepSeek is built in directly: AgentHandler talks to the DeepSeek API itself, so it
-needs no OpenCode CLI. Set the key once, then pick the `deepseek` provider:
+needs no OpenCode CLI. Press **F3**, select **deepseek**, press **L**, paste your key
+and press **Enter**. This saves the key for all projects. Press **T** to test it.
+To remove the key, enter `off` in the same field. The following commands also work.
 
 ```sh
 /deepseek-key sk-...         # or export DEEPSEEK_API_KEY

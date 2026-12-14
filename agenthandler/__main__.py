@@ -56,14 +56,16 @@ class NamePrompt(ModalScreen):
     #box { width: 70; height: auto; border: round $accent; padding: 1 2; background: $surface; }
     """
 
-    def __init__(self, title):
+    def __init__(self, title, *, password=False):
         super().__init__()
         self.title_text = title
+        self.password = password
 
     def compose(self) -> ComposeResult:
         with Vertical(id="box"):
             yield Static(self.title_text)
-            yield Input(placeholder="lowercase-with-hyphens · Enter opens the editor")
+            yield Input(password=self.password, placeholder=(
+                "Enter saves · Esc cancels" if self.password else "lowercase-with-hyphens · Enter opens the editor"))
 
     def on_input_submitted(self, event):
         event.stop()
@@ -261,7 +263,7 @@ def project_label(workspace, project):
 
 class Settings(ModalScreen):
     BINDINGS = [("escape,f3", "dismiss", "Close"), ("m", "model", "Model"), ("c", "coordinator", "Coordinator"),
-                ("l", "sign_in", "Sign in"), ("r", "check", "Check"), ("t", "test", "Test call"),
+                ("l", "sign_in", "Sign in / API key"), ("r", "check", "Check"), ("t", "test", "Test call"),
                 ("p", "add_project", "Add project")]
     CSS = """
     Settings { align: center middle; }
@@ -307,6 +309,8 @@ class Settings(ModalScreen):
             check = self.checks.get(name)
             status = ("Demo · offline" if self.workspace.demo else "Unchecked" if check is None
                       else check.result() if check.done() else "Checking…")
+            if name == "deepseek" and not self.workspace.demo and not os.environ.get("DEEPSEEK_API_KEY"):
+                status = "No key · L to add API key"
             tested = self.tests.get(name)
             result = "T to test" if tested is None else tested.result() if tested.done() else "Testing…"
             table.add_row(name, self.workspace.setting(self.project, f"model:{name}") or "CLI default", status,
@@ -386,9 +390,25 @@ class Settings(ModalScreen):
         self.render_rows()
 
     def action_sign_in(self):
-        command = None if self.provider == "deepseek" else AUTH_COMMANDS[self.provider][1]
-        self.app.run_login(self.provider, command)
+        if self.provider == "deepseek":
+            prompt = NamePrompt("DeepSeek API key for all projects · type off to clear", password=True)
+            self.app.push_screen(prompt, self.save_deepseek_key)
+            return
+        self.app.run_login(self.provider, AUTH_COMMANDS[self.provider][1])
         self.action_check()
+
+    def save_deepseek_key(self, key):
+        if not key:
+            return
+        if len(key.split()) != 1:
+            return self.notify("Enter a single API key.", severity="error")
+        commands.run(self.app, f"/deepseek-key {key}")
+        self.tests.pop("deepseek", None)
+        if not self.workspace.demo:
+            self.checks["deepseek"] = self.workspace.pool.submit(connection_status, "deepseek", self.project)
+            self.models["deepseek"] = self.workspace.pool.submit(models, "deepseek")
+        self.render_rows()
+        self.notify("DeepSeek key cleared." if key == "off" else "DeepSeek key saved. Press T to test.")
 
 
 class ProjectScreen(ModalScreen):
