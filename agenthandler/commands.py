@@ -1,6 +1,7 @@
 """Slash commands typed in the message box: completion and execution."""
 
 import datetime
+import os
 from pathlib import Path
 
 from . import knowledge
@@ -13,9 +14,11 @@ COMMANDS = {
     "rename": ("/rename [OLD] NEW", "rename a worker (default: the selected one); its chat is kept"),
     "merge": ("/merge NAME", "merge worker NAME's worktree branch ah/NAME into the project"),
     "model": ("/model ID", "switch the selected agent's model (default = CLI default)"),
-    "provider": ("/provider NAME [MODEL]", "switch the selected agent to claude, codex or opencode"),
+    "provider": ("/provider NAME [MODEL]", "switch the selected agent to claude, codex, opencode or deepseek"),
     "default": ("/default PROVIDER [MODEL]", "model new workers get for that provider"),
     "coder": ("/coder [PROVIDER MODEL|off]", "route implementation work to a cheap model"),
+    "deepseek-key": ("/deepseek-key [KEY|off]", "set the DeepSeek API key (stored, shown masked)"),
+    "deepseek-url": ("/deepseek-url [URL|default]", "DeepSeek API base URL, e.g. for a proxy"),
     "clear": ("/clear [NAME]", "start a fresh session for the selected agent (or NAME); chat is kept"),
     "compact": ("/compact [NAME]", "summarize the conversation, then start a fresh session with it"),
     "autocompact": ("/autocompact TOKENS|off", "auto-compact when an agent's context passes TOKENS (default 150000)"),
@@ -109,7 +112,7 @@ def run(app, text):
         return switch(app, workspace.route(project, app.role)[0], args[0])
     if head == "new":
         if not 1 <= len(args) <= 3 or (len(args) > 1 and args[1] not in PROVIDERS):
-            raise ValueError("Usage: /new NAME [claude|codex|opencode] [MODEL]")
+            raise ValueError("Usage: /new NAME [claude|codex|opencode|deepseek] [MODEL]")
         name, provider = args[0], args[1] if len(args) > 1 else "claude"
         if not WORKER_NAME.fullmatch(name) or name == "coordinator":
             raise ValueError(f"{name!r} is not a valid agent name (lowercase letters, digits, '-'; max 32).")
@@ -143,11 +146,11 @@ def run(app, text):
         return f"{old} is now {new}."
     if head == "provider":
         if not 1 <= len(args) <= 2 or args[0] not in PROVIDERS:
-            raise ValueError("Usage: /provider claude|codex|opencode [MODEL]")
+            raise ValueError("Usage: /provider claude|codex|opencode|deepseek [MODEL]")
         return switch(app, args[0], args[1] if len(args) == 2 else workspace.setting(project, f"model:{args[0]}"))
     if head == "default":
         if not 1 <= len(args) <= 2 or args[0] not in PROVIDERS:
-            raise ValueError("Usage: /default claude|codex|opencode [MODEL]")
+            raise ValueError("Usage: /default claude|codex|opencode|deepseek [MODEL]")
         model = "" if len(args) == 1 or args[1] == "default" else args[1]
         workspace.save_setting(project, f"model:{args[0]}", model)
         return f"New {args[0]} workers use {model or 'the CLI default'}."
@@ -159,7 +162,7 @@ def run(app, text):
             current = workspace.setting("", "coder")
             return f"Coder route: {current}" if current else "Coder route off."
         if not 1 <= len(args) <= 2 or args[0] not in PROVIDERS:
-            raise ValueError("Usage: /coder [claude|codex|opencode [MODEL]|off]")
+            raise ValueError("Usage: /coder [claude|codex|opencode|deepseek [MODEL]|off]")
         provider, model = args[0], args[1] if len(args) == 2 else ""
         model = "" if model == "default" else model
         workspace.check_model(project, provider, model)
@@ -193,14 +196,54 @@ def run(app, text):
         return f"Auto-compact {'off' if value == '0' else f'at {value} tokens'}."
     if head == "login":
         if not 1 <= len(args) <= 2 or args[0] not in PROVIDERS:
-            raise ValueError("Usage: /login claude|codex|opencode [TARGET]")
+            raise ValueError("Usage: /login claude|codex|opencode|deepseek [TARGET]")
+        if args[0] == "deepseek":
+            raise ValueError("DeepSeek uses an API key: /deepseek-key KEY")
         command = AUTH_COMMANDS[args[0]][1] + args[1:2]
         app.run_login(args[0], command)
         return ""
+    if head == "deepseek-key":
+        if not args:
+            key = os.environ.get("DEEPSEEK_API_KEY")
+            if key:
+                stored = workspace.setting("", "deepseek_key")
+                source = "setting" if stored == key else "environment"
+                return f"DeepSeek key: {'…' + key[-4:]} (from {source})."
+            return "No DeepSeek key is set."
+        if len(args) != 1:
+            raise ValueError("Usage: /deepseek-key [KEY|off]")
+        key = args[0]
+        if key == "off":
+            workspace.save_setting("", "deepseek_key", "")
+            os.environ.pop("DEEPSEEK_API_KEY", None)
+            workspace.models.pop("deepseek", None)
+            return "DeepSeek key cleared."
+        workspace.save_setting("", "deepseek_key", key)
+        os.environ["DEEPSEEK_API_KEY"] = key
+        workspace.models.pop("deepseek", None)
+        return f"DeepSeek key saved ({'…' + key[-4:]})."
+    if head == "deepseek-url":
+        if not args:
+            url = os.environ.get("DEEPSEEK_BASE_URL") or workspace.setting("", "deepseek_url")
+            return f"DeepSeek base URL: {url}" if url else "DeepSeek base URL: default (https://api.deepseek.com)."
+        if len(args) != 1:
+            raise ValueError("Usage: /deepseek-url [URL|default]")
+        url = args[0]
+        if url == "default":
+            workspace.save_setting("", "deepseek_url", "")
+            os.environ.pop("DEEPSEEK_BASE_URL", None)
+            workspace.models.pop("deepseek", None)
+            return "DeepSeek base URL: default (https://api.deepseek.com)."
+        if not url.startswith(("http://", "https://")):
+            raise ValueError("The URL must start with http:// or https://.")
+        workspace.save_setting("", "deepseek_url", url)
+        os.environ["DEEPSEEK_BASE_URL"] = url
+        workspace.models.pop("deepseek", None)
+        return f"DeepSeek base URL: {url}."
     if head == "test":
         provider = args[0] if args else workspace.route(project, app.role)[0]
         if len(args) > 2 or provider not in PROVIDERS:
-            raise ValueError("Usage: /test [claude|codex|opencode] [MODEL]")
+            raise ValueError("Usage: /test [claude|codex|opencode|deepseek] [MODEL]")
         model = args[1] if len(args) == 2 else None
         app.check_provider(provider, "" if model == "default" else model)
         return f"Testing {provider}…"

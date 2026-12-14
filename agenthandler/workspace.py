@@ -17,7 +17,7 @@ import time
 from . import providers
 
 
-PROVIDERS = ("codex", "claude", "opencode")
+PROVIDERS = ("codex", "claude", "opencode", "deepseek")
 LEGACY_PROVIDERS = {"coordinator": "codex", "architect": "claude", "designer": "codex", "coder": "opencode"}
 CLAUDE_ALIASES = ("haiku", "sonnet", "opus")
 WORKER_NAME = re.compile(r"[a-z][a-z0-9-]{0,31}")
@@ -74,6 +74,12 @@ class Workspace:
             UPDATE children SET status='error', result='AgentHandler closed while this ran.', ended=started
                 WHERE status='running';
         """)
+        if not demo:  # the deepseek subprocess, models() and connection_status() read these from the env
+            for setting, env in (("deepseek_key", "DEEPSEEK_API_KEY"),
+                                 ("deepseek_url", "DEEPSEEK_BASE_URL")):
+                value = self.setting("", setting)
+                if value:
+                    os.environ[env] = value
         self.pool = ThreadPoolExecutor(max_workers=8)
         self.incoming = SimpleQueue()
         self.pending = defaultdict(deque)
@@ -606,7 +612,7 @@ class Workspace:
                     else:
                         provider = item.get("provider")
                         if provider not in PROVIDERS:
-                            raise ValueError(f"Choose codex, claude or opencode for {name}")
+                            raise ValueError(f"Choose codex, claude, opencode or deepseek for {name}")
                         model = item.get("model", self.setting(project, f"model:{provider}"))
                         if not isinstance(model, str):
                             raise ValueError(f"Invalid model for {name}")

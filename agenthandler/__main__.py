@@ -386,7 +386,8 @@ class Settings(ModalScreen):
         self.render_rows()
 
     def action_sign_in(self):
-        self.app.run_login(self.provider, AUTH_COMMANDS[self.provider][1])
+        command = None if self.provider == "deepseek" else AUTH_COMMANDS[self.provider][1]
+        self.app.run_login(self.provider, command)
         self.action_check()
 
 
@@ -1475,6 +1476,8 @@ class AgentHandler(App):
         self.workspace.pool.submit(test, provider, model, project).add_done_callback(report)
 
     def run_login(self, provider, command):
+        if provider == "deepseek":
+            return self.notify("DeepSeek uses an API key: /deepseek-key KEY")
         if self.workspace.demo:
             return self.notify("Start without --demo to sign in.")
         with self.suspend():

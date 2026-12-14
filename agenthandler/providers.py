@@ -10,6 +10,12 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
+
+
+DEEPSEEK_MODELS = ("deepseek-v4-pro", "deepseek-flash")
+DEEPSEEK_BASE_URL = "https://api.deepseek.com"
 
 
 AUTH_COMMANDS = {
@@ -20,6 +26,12 @@ AUTH_COMMANDS = {
 
 
 def connection_status(provider, cwd):
+    if provider == "deepseek":
+        key = os.environ.get("DEEPSEEK_API_KEY")
+        if key:
+            base = (os.environ.get("DEEPSEEK_BASE_URL") or DEEPSEEK_BASE_URL).rstrip("/")
+            return f"API key {'…' + key[-4:]} · {base}"
+        return "No key · /deepseek-key KEY (or use opencode)"
     if not shutil.which(provider):
         return "CLI missing"
     try:
@@ -53,6 +65,19 @@ def connection_status(provider, cwd):
 
 def models(provider):
     """Known model IDs for the picker; empty means type one in."""
+    if provider == "deepseek":
+        key = os.environ.get("DEEPSEEK_API_KEY")
+        if not key:
+            return list(DEEPSEEK_MODELS)
+        base = (os.environ.get("DEEPSEEK_BASE_URL") or DEEPSEEK_BASE_URL).rstrip("/")
+        try:
+            request = urllib.request.Request(base + "/models", headers={"Authorization": "Bearer " + key})
+            with urllib.request.urlopen(request, timeout=15) as response:
+                data = json.loads(response.read())
+            return [entry["id"] for entry in data.get("data", [])
+                    if isinstance(entry, dict) and entry.get("id")]
+        except (OSError, ValueError, KeyError, TypeError, urllib.error.URLError):
+            return list(DEEPSEEK_MODELS)
     if provider == "claude":
         # Aliases track the latest version; the full IDs come from the CLI's own cache in ~/.claude.json.
         config = Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home())) / ".claude.json"
@@ -113,6 +138,8 @@ ACCESS_ARGS = {
                "project": ["--permission-mode", "acceptEdits", "--allowedTools=Bash"],
                "full": ["--dangerously-skip-permissions"]},
     "opencode": {"read": [], "project": ["--auto"], "full": ["--auto"]},
+    "deepseek": {"read": ["--access", "read"], "project": ["--access", "project"],
+                 "full": ["--access", "full"]},
 }
 OPENCODE_READ_ONLY = json.dumps({"permission": {"edit": "deny", "bash": "deny", "webfetch": "allow"}})
 
@@ -132,6 +159,12 @@ def command(provider, model, session, prompt, access="project"):
         if session:
             args += ["--resume", session]
         return args + model_args, prompt
+    if provider == "deepseek":
+        args = [sys.executable, "-I", "-u", str(Path(__file__).with_name("deepseek.py")),
+                *access_args, *model_args]
+        if session:
+            args += ["--session", session]
+        return args, prompt
     env = ["env", f"OPENCODE_CONFIG_CONTENT={OPENCODE_READ_ONLY}"] if access == "read" else []
     args = [*env, "opencode", "--standalone", "run", "--format", "json", *access_args, *model_args]
     if session:

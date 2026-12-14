@@ -1,10 +1,10 @@
 # AgentHandler
 
 AgentHandler is one terminal app for running a coordinator and named worker agents on
-each of your projects, across Claude Code, Codex and OpenCode. You talk to the
+each of your projects, across Claude Code, Codex, OpenCode and DeepSeek. You talk to the
 coordinator or to any worker directly, and every agent runs through its provider's own
-installed CLI and your own accounts. It is a local Linux TUI with no containers and no
-always-running service.
+installed CLI (or, for DeepSeek, straight to its API) and your own accounts. It is a
+local Linux TUI with no containers and no always-running service.
 
 ![AgentHandler: projects and their agents in the sidebar, and a coordinator chat with a worker's report](docs/screenshot.svg)
 
@@ -15,8 +15,8 @@ always-running service.
   its chat, and their sub-agents show in the sidebar.
 - **Worktree workers.** A worker can get its own git worktree and branch; `/merge NAME`
   brings the work back.
-- **Coder route.** `/coder opencode deepseek/deepseek-v4-pro` sends implementation work
-  to DeepSeek while the coordinator stays on a stronger model.
+- **Coder route.** `/coder deepseek deepseek-v4-pro` sends implementation work to
+  DeepSeek while the coordinator stays on a stronger model.
 - **Tasks window** (F7) that you and the agents both keep up to date.
 - **Project memory.** `AGENTS.md` and `PROJECT_MEMORY.md` go to every agent on every turn.
 - **Context control.** The header shows each agent's context size; `/compact` summarizes
@@ -78,8 +78,8 @@ agenthandler /path/to/project /path/to/another-project
 
 Press **F3**, select a provider, then:
 
-- **L** signs in with the provider's own flow (for DeepSeek, select OpenCode and connect
-  DeepSeek).
+- **L** signs in with the provider's own flow (DeepSeek takes an API key instead; see
+  below).
 - **R** refreshes the sign-in status (account, plan, stored keys).
 - **T** sends one tiny real prompt. This is the check that access actually works.
 - **M** picks the default model: Claude aliases, any model your OpenCode lists, or a typed
@@ -89,6 +89,22 @@ Press **F3**, select a provider, then:
 
 Then ask the coordinator for something, for example "Have Claude review the architecture
 and have two DeepSeek workers check the frontend and tests independently."
+
+## DeepSeek
+
+DeepSeek is built in directly: AgentHandler talks to the DeepSeek API itself, so it
+needs no OpenCode CLI. Set the key once, then pick the `deepseek` provider:
+
+```sh
+/deepseek-key sk-...         # or export DEEPSEEK_API_KEY
+/deepseek-url https://your-proxy   # only when you go through a proxy
+```
+
+The provider offers the `deepseek-v4-pro` and `deepseek-flash` models; `/coder deepseek
+deepseek-v4-pro` routes implementation work to DeepSeek while the coordinator stays on a
+stronger model. `/deepseek-key` with no argument shows the masked key, and `/deepseek-key
+off` clears it. Running DeepSeek through OpenCode (`opencode` with `deepseek/...` models)
+still works as the fallback.
 
 ## Working with agents
 
@@ -164,8 +180,8 @@ level, set with `/permissions`:
 
 - `project` (default): edit files and run commands in the project. Codex runs in its
   `workspace-write` sandbox; Claude auto-accepts edits and may use Bash; OpenCode
-  auto-approves.
-- `read`: read and advise only. Edits and commands are refused for all three.
+  auto-approves; DeepSeek's file tools write only inside the project, but its shell is not sandboxed.
+- `read`: read and advise only. Edits and commands are refused for all four.
 - `full`: no permission checks or sandbox (`--dangerously-skip-permissions`,
   `--dangerously-bypass-approvals-and-sandbox`). Only in a disposable environment.
 
@@ -181,13 +197,15 @@ Type `/` in the message box for a list of every command: **↑/↓** move, **Ent
 | `/merge NAME` | Merge worktree worker NAME's branch `ah/NAME` into the project's current branch |
 | `/close [NAME\|all]` | Close a worker (default: the selected one) or every worker; chat history is kept |
 | `/model ID` | Switch the selected agent's model (`default` = CLI default) |
-| `/provider NAME [MODEL]` | Switch the selected agent to claude, codex or opencode; it gets the recent conversation |
+| `/provider NAME [MODEL]` | Switch the selected agent to claude, codex, opencode or deepseek; it gets the recent conversation |
 | `/default PROVIDER [MODEL]` | Model new workers get for that provider |
 | `/coder [PROVIDER MODEL\|off]` | Route implementation work in all projects to a cheaper model; `off` clears it |
+| `/deepseek-key [KEY\|off]` | Set the DeepSeek API key (stored, shown masked); `off` clears it |
+| `/deepseek-url [URL\|default]` | DeepSeek API base URL for a proxy; `default` resets it |
 | `/clear [NAME]` | Start a fresh session for the selected agent (or NAME); chat history is kept |
 | `/compact [NAME]` | Summarize the conversation, then start a fresh session with the summary |
 | `/autocompact TOKENS\|off` | Auto-compact when an agent's context passes TOKENS (default 150000) |
-| `/login PROVIDER [TARGET]` | Sign in, then run a test call. `/login opencode deepseek` goes straight to the DeepSeek key |
+| `/login PROVIDER [TARGET]` | Sign in, then run a test call. DeepSeek uses `/deepseek-key` instead |
 | `/test [PROVIDER] [MODEL]` | Send one tiny real prompt to check access (default: the selected agent's model) |
 | `/permissions read\|project\|full` | What agents may do in this project without asking |
 | `/skill add PATH-OR-GIT-URL` | Copy every skill found there into the library and load it here |
