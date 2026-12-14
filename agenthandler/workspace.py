@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 from queue import Empty, SimpleQueue
 import re
+import select
 import signal
 import sqlite3
 import subprocess
@@ -475,6 +476,29 @@ class Workspace:
         sections.append(f"Message from {author}.\nCurrent message:\n{message}")
         return "\n\n".join(sections)
 
+    def stdout_lines(self, process):
+        """Yield decoded stdout lines, stopping promptly once quit is requested.
+
+        A killed CLI can leave a descendant holding the stdout pipe open, so iterating
+        ``process.stdout`` directly would block forever and keep the process alive on
+        quit. A short select timeout lets ``self.stop`` interrupt the blocked read.
+        """
+        fd = process.stdout.fileno()
+        pending = b""
+        while not self.stop.is_set():
+            readable, _, _ = select.select([fd], [], [], 0.2)
+            if not readable:
+                continue
+            chunk = os.read(fd, 65536)
+            if not chunk:  # EOF: every writer has gone
+                break
+            pending += chunk
+            while b"\n" in pending:
+                line, pending = pending.split(b"\n", 1)
+                yield line.decode("utf-8", errors="replace")
+        if pending:
+            yield pending.decode("utf-8", errors="replace")
+
     def run(self, key, provider, command, stdin, cwd):
         try:
             with self.lock:
@@ -482,17 +506,19 @@ class Workspace:
                     return
                 process = subprocess.Popen(
                     command, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT, text=True, errors="replace", start_new_session=True,
+                    stderr=subprocess.STDOUT, start_new_session=True,
                 )
                 self.processes[key] = process
             with process:
                 try:
-                    process.stdin.write(stdin)
+                    process.stdin.write(stdin.encode())
                     process.stdin.close()
                 except BrokenPipeError:
                     pass
                 diagnostics, reported, session = deque(maxlen=6), False, None
-                for line in process.stdout:
+                for line in self.stdout_lines(process):
+                    if self.stop.is_set():
+                        break
                     updates = list(providers.events(provider, line))
                     if not updates and not line.lstrip().startswith("{"):
                         diagnostics.append(line.rstrip()[:400])
@@ -772,7 +798,19 @@ class Workspace:
     def close(self):
         self.stop.set()
         with self.lock:
-            for process in self.processes.values():
+            processes = list(self.processes.values())
+        # Ask each agent CLI to stop, give it a moment, then force it so a stuck
+        # child (or one that traps SIGTERM) cannot keep the app alive.
+        for process in processes:
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and any(process.poll() is None for process in processes):
+            time.sleep(0.05)
+        for process in processes:
+            if process.poll() is None:
                 try:
                     os.killpg(process.pid, signal.SIGKILL)
                 except ProcessLookupError:
