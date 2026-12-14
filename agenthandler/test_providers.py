@@ -11,7 +11,7 @@ from concurrent.futures import Future
 from unittest import mock
 
 from .__main__ import project_label
-from .providers import cli_child, codex_context, command, events, input_tokens, models, shell_command, tool_line
+from .providers import cli_children, codex_context, command, events, input_tokens, models, shell_command, tool_line
 from .workspace import Workspace
 
 
@@ -289,14 +289,45 @@ class ChildTest(unittest.TestCase):
     def test_shell_commands_that_start_an_agent(self):
         command = ('cd /tmp && timeout 600 opencode --standalone run --auto --model deepseek/deepseek-v4-pro '
                    '-- "Fix the bug; then: run tests"')
-        self.assertEqual(cli_child(command), ("deepseek-v4-pro", "Fix the bug; then: run tests"))
-        self.assertEqual(cli_child("claude -p --model haiku 'say ok' < /dev/null"), ("haiku", "say ok"))
-        self.assertEqual(cli_child("codex exec -s read-only 'review it'"), ("codex", "review it"))
+        self.assertEqual(cli_children(command), [("deepseek-v4-pro", "Fix the bug; then: run tests")])
+        self.assertEqual(cli_children("claude -p --model haiku 'say ok' < /dev/null"), [("haiku", "say ok")])
+        self.assertEqual(cli_children("codex exec -s read-only 'review it'"), [("codex", "review it")])
         for other in ('echo "opencode run x"', "opencode models", "claude --version", "grep 'codex exec' a", "x 'y"):
-            self.assertIsNone(cli_child(other), other)
+            self.assertEqual(cli_children(other), [], other)
         bash = {"type": "assistant", "message": {"content": [
             {"type": "tool_use", "id": "t", "name": "Bash", "input": {"command": command}}]}}
         self.assertEqual(self.children("claude", bash)[0]["label"], "deepseek-v4-pro")
+
+    def test_loop_starts_one_child_per_value(self):
+        loop = ('cd /x && for x in A B C D; do (timeout 580 opencode --standalone run --auto '
+                '--model deepseek/deepseek-flash -- "$(cat /tmp/ins2/$x.txt)" > /tmp/ins2/$x.out 2>&1; '
+                'echo "exit $?" >> /tmp/ins2/$x.out) & done; wait; for x in A B C D; do echo "== $x"; '
+                'tail -25 /tmp/ins2/$x.out; done')
+        event = {"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "t", "name": "Bash", "input": {"command": loop}}]}}
+        kids = self.children("claude", event)
+        self.assertEqual([kid["id"] for kid in kids], ["t", "t#1", "t#2", "t#3"])
+        self.assertEqual([kid["label"] for kid in kids], ["deepseek-flash"] * 4)
+        self.assertEqual([kid["brief"] for kid in kids],
+                         ["$(cat /tmp/ins2/A.txt)", "$(cat /tmp/ins2/B.txt)",
+                          "$(cat /tmp/ins2/C.txt)", "$(cat /tmp/ins2/D.txt)"])
+
+    def test_parallel_tool_use_blocks_keep_their_ids(self):
+        event = {"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "a1", "name": "Agent",
+             "input": {"subagent_type": "general-purpose", "prompt": "one"}},
+            {"type": "tool_use", "id": "b1", "name": "Bash", "input": {"command": "opencode run x"}},
+            {"type": "tool_use", "id": "a2", "name": "Agent",
+             "input": {"subagent_type": "explore", "prompt": "two"}},
+            {"type": "tool_use", "id": "b2", "name": "Bash", "input": {"command": "opencode run y"}},
+        ]}}
+        self.assertEqual([kid["id"] for kid in self.children("claude", event)],
+                         ["a1", "b1", "a2", "b2"])
+
+    def test_two_opencode_runs_give_two_children(self):
+        self.assertEqual(
+            cli_children("opencode run --model deepseek/a x & opencode run --model deepseek/b y & wait"),
+            [("a", "x"), ("b", "y")])
 
     def test_codex_and_opencode_shapes(self):
         item = {"id": "item_1", "type": "command_execution", "command": "/bin/bash -lc 'claude -p hi'",

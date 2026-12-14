@@ -928,5 +928,20 @@ class ContextLabelTest(unittest.TestCase):
         self.assertEqual(context_label(160000), ("ctx 160k", "red"))
 
 
+class ChildWorkspaceTest(unittest.TestCase):
+    def test_one_status_update_closes_loop_siblings(self):
+        project = Path(tempfile.mkdtemp())
+        workspace = Workspace(":memory:", demo=True)
+        self.addCleanup(workspace.close)
+        for i, letter in enumerate(("A", "B", "C", "D")):
+            workspace.child(project, "helper", {"id": "t" if i == 0 else f"t#{i}",
+                                                "label": "deepseek-flash",
+                                                "brief": f"$(cat /tmp/ins2/{letter}.txt)"})
+        workspace.child(project, "helper", {"id": "t", "status": "ok", "result": "r"})
+        rows = workspace.children(project, "helper")
+        self.assertEqual([row[3] for row in rows], ["ok", "ok", "ok", "ok"])
+        self.assertEqual([row[1] for row in rows], ["deepseek-flash"] * 4)
+
+
 if __name__ == "__main__":
     asyncio.run(unittest.main())

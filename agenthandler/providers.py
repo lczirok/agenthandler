@@ -2,6 +2,7 @@
 
 import json
 import os
+from itertools import product
 from pathlib import Path
 import re
 import shlex
@@ -170,21 +171,34 @@ def hint(error):
     return f"{error}\nPick another with /model." if BAD_MODEL.search(error) else error
 
 
-def cli_child(command):
-    """(label, brief) when a shell command starts another agent CLI, else None."""
+def cli_children(command):
+    """(label, brief) for every agent CLI a shell command starts; [] when none."""
     lexer = shlex.shlex(command.replace("\\\n", " "), posix=True, punctuation_chars="();<>|&\n")
     lexer.whitespace, lexer.whitespace_split = " \t\r", True
     try:
         tokens = list(lexer)
     except ValueError:  # unbalanced quotes
-        return None
+        return []
     segments = [[]]
     for token in tokens:
         if set(token) <= set("();<>|&\n"):
             segments.append([])
         else:
             segments[-1].append(token)
+    frames = []  # open loops: (var, values); var None is a while/until (one pass, no substitution)
+    found = []
     for words in segments:
+        while words and words[0] in ("do", "then", "else", "{"):
+            words = words[1:]
+        if words and words[0] == "for" and len(words) >= 4 and words[2] == "in":
+            frames.append((words[1], words[3:]))
+            continue
+        if words and words[0] in ("while", "until"):
+            frames.append((None, [None]))
+            continue
+        if words and words[0] == "done" and frames:
+            frames.pop()
+            continue
         while words and (re.match(r"\w+=|-|\d", words[0]) or words[0] in ("env", "nohup", "timeout", "time")):
             words = words[1:]
         if not words:
@@ -197,8 +211,15 @@ def cli_child(command):
         rest = args[args.index("--") + 1:] if "--" in args else [
             arg for arg in args if not arg.startswith("-") and arg not in ("run", "exec", model)]
         brief = " ".join(rest) if "--" in args else max(rest, key=lambda arg: (" " in arg, len(arg)), default="")
-        return model.rsplit("/", 1)[-1] or program, brief or command
-    return None
+        label = model.rsplit("/", 1)[-1] or program
+        brief = brief or command
+        for combo in product(*(values for _, values in frames)):
+            text = brief
+            for (var, _), value in zip(frames, combo):
+                if var is not None:
+                    text = text.replace(f"${var}", value).replace(f"${{{var}}}", value)
+            found.append((label, text))
+    return found
 
 
 def child(call_id, label=None, brief="", status=None, result=""):
@@ -219,14 +240,14 @@ def block_text(content):
 
 
 def agent_child(name, args):
-    """(label, brief) for a shell or native sub-agent tool call, else None."""
+    """(label, brief) list for a shell or native sub-agent tool call; [] when none."""
     args = args if isinstance(args, dict) else {}
     if name in ("Agent", "Task", "task", "subagent"):
         kind = args.get("subagent_type") or args.get("agent") or str(args.get("model") or "").rsplit("/", 1)[-1]
-        return f"Agent: {kind or args.get('description') or 'sub-agent'}", args.get("prompt", "")
+        return [(f"Agent: {kind or args.get('description') or 'sub-agent'}", args.get("prompt", ""))]
     if name in ("Bash", "shell", "bash") and isinstance(args.get("command"), str):
-        return cli_child(args["command"])
-    return None
+        return cli_children(args["command"])
+    return []
 
 
 def child_events(event):
@@ -238,9 +259,9 @@ def child_events(event):
         content = event.get("message", {}).get("content", [])
         for block in content if isinstance(content, list) else []:
             if block.get("type") == "tool_use":
-                found = agent_child(block.get("name"), block.get("input"))
-                if found:
-                    yield child(block.get("id"), *found)
+                call_id = block.get("id")
+                for i, (label, brief) in enumerate(agent_child(block.get("name"), block.get("input"))):
+                    yield child(call_id if i == 0 else f"{call_id}#{i}", label, brief)
             elif block.get("type") == "tool_result":
                 extra = event.get("tool_use_result")
                 extra = extra if isinstance(extra, dict) else {}
@@ -258,16 +279,22 @@ def child_events(event):
         if found:
             exit_code = ((state.get("metadata") or {}).get("metadata") or {}).get("exit")
             failed = state.get("status") == "error" or exit_code not in (None, 0)
-            yield child(part.get("id") or part.get("callID"), *found, status="error" if failed else "ok",
-                        result=state.get("output") or state.get("error"))
+            call_id = part.get("id") or part.get("callID")
+            for i, (label, brief) in enumerate(found):
+                yield child(call_id if i == 0 else f"{call_id}#{i}", label, brief,
+                            status="error" if failed else "ok",
+                            result=state.get("output") or state.get("error"))
     elif kind in ("item.started", "item.completed"):
         item = event.get("item", {})
         if item.get("type") == "command_execution":
-            found = cli_child(shell_command(item.get("command") or ""))
+            found = cli_children(shell_command(item.get("command") or ""))
             if found:
                 done = kind == "item.completed"
-                yield child(item.get("id"), *found, status=("ok" if item.get("exit_code") == 0 else "error")
-                            if done else None, result=item.get("aggregated_output"))
+                call_id = item.get("id")
+                for i, (label, brief) in enumerate(found):
+                    yield child(call_id if i == 0 else f"{call_id}#{i}", label, brief,
+                                status=("ok" if item.get("exit_code") == 0 else "error")
+                                if done else None, result=item.get("aggregated_output"))
         elif item.get("type") == "collab_tool_call" and item.get("tool") == "spawn_agent":
             # Codex says neither the brief nor when the sub-agent ends; it closes with the parent's turn.
             yield child(item.get("id"), "Codex sub-agent", item.get("prompt"),

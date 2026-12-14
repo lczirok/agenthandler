@@ -327,8 +327,14 @@ class Workspace:
                                 "VALUES (?, ?, ?, ?, ?, 'running', '', ?)",
                                 (*where, update["label"], update["brief"], time.time()))
             if "status" in update:
-                self.db.execute(f"UPDATE children SET status=?, result=?, ended=? WHERE id={newest}",
-                                (update["status"], update["result"], time.time(), *where))
+                # The plain call id arrives once (e.g. a Claude tool_result); close the loop's
+                # sibling rows too. instr, not LIKE/GLOB: call ids contain '_', a wildcard there.
+                self.db.execute(
+                    f"UPDATE children SET status=?, result=?, ended=? "
+                    f"WHERE id={newest} OR (project=? AND role=? AND status='running' "
+                    f"AND instr(call_id, ? || '#') = 1)",
+                    (update["status"], update["result"], time.time(),
+                     *where, str(project), role, update["id"]))
 
     def cost(self, project):
         return self.db.execute("SELECT SUM(amount) FROM costs WHERE project=?",
