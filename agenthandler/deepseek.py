@@ -338,11 +338,47 @@ def safe_to_save(messages):
     return not (last.get("role") == "assistant" and last.get("tool_calls"))
 
 
+def describe(path):
+    """The one-line or block-scalar `description:` from a SKILL.md frontmatter."""
+    try:
+        lines = Path(path).read_text(errors="replace")[:4000].splitlines()
+    except OSError:
+        return ""
+    for index, line in enumerate(lines):
+        if not line.startswith("description:"):
+            continue
+        value = line.partition(":")[2].strip()
+        if value.rstrip("+-") in (">", "|"):  # YAML block scalar: join the indented lines below
+            parts = []
+            for following in lines[index + 1:]:
+                if following.strip() and not following[0].isspace():
+                    break
+                if following.strip():
+                    parts.append(following.strip())
+            return " ".join(parts).strip("\"'")
+        return value.strip("\"'")
+    return ""
+
+
+def skill_index(cwd):
+    """One line per skill visible from CWD (project links and built-ins), or ''."""
+    found = {}
+    for folder in (".claude/skills", ".agents/skills"):
+        for manifest in sorted(Path(cwd).glob(f"{folder}/*/SKILL.md")):
+            found.setdefault(manifest.parent.name, manifest)
+    return "\n".join(f"- {name}: {describe(found[name])} (file: {found[name].resolve()})"
+                     for name in sorted(found))
+
+
 def system_message():
     text = (f"You are a coding agent working in {CWD}. Use the tools to read, edit and run code; "
             "paths are relative to that directory. When you are done, reply with a short report.")
     if ACCESS == "read":
         text += " You have read-only access: read files and answer; do not edit files or run commands."
+    index = skill_index(CWD)
+    if index:
+        text += (" Skills available. When a task matches a skill description, read that SKILL.md "
+                 "with your file-reading tool and follow it before acting:\n" + index)
     return {"role": "system", "content": text}
 
 

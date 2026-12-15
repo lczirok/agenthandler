@@ -1,5 +1,8 @@
 # AgentHandler
 
+One terminal. Multiple AI coding agents. Your existing subscriptions.
+Coordinate Claude Code, Codex, OpenCode and DeepSeek: delegate tasks, isolate parallel changes in git worktrees, keep project knowledge and control AI spending. MIT licensed, local-first.
+
 AgentHandler is one terminal app for running a coordinator and named worker agents on
 each of your projects, across Claude Code, Codex, OpenCode and DeepSeek. You talk to the
 coordinator or to any worker directly, and every agent runs through its provider's own

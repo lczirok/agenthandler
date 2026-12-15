@@ -24,11 +24,22 @@ BUILTIN = Path(__file__).resolve().parent / "skills"  # shipped with AgentHandle
 def describe(folder):
     try:
         with (folder / "SKILL.md").open(errors="replace") as stream:
-            for line in stream.read(4000).splitlines():
-                if line.startswith("description:"):
-                    return line.partition(":")[2].strip().strip("\"'")
+            lines = stream.read(4000).splitlines()
     except OSError:
-        pass
+        return ""
+    for index, line in enumerate(lines):
+        if not line.startswith("description:"):
+            continue
+        value = line.partition(":")[2].strip()
+        if value.rstrip("+-") in (">", "|"):  # YAML block scalar: join the indented lines below
+            parts = []
+            for following in lines[index + 1:]:
+                if following.strip() and not following[0].isspace():
+                    break
+                if following.strip():
+                    parts.append(following.strip())
+            return " ".join(parts).strip("\"'")
+        return value.strip("\"'")
     return ""
 
 
@@ -112,9 +123,26 @@ def offload(project, skill):
 
 def exclude(project, pattern):
     """Keep machine-specific symlinks out of commits without touching the repo's .gitignore."""
-    info = project / ".git" / "info"
-    if not info.is_dir():
+    project = Path(project)
+    git_entry = project / ".git"
+    if git_entry.is_dir():
+        info = git_entry / "info"
+    elif git_entry.is_file():  # a worktree: ask git where its own exclude file is
+        try:
+            result = subprocess.run(["git", "-C", str(project), "rev-parse", "--git-path", "info/exclude"],
+                                    capture_output=True, text=True, check=False, timeout=30)
+        except (OSError, subprocess.SubprocessError):
+            return
+        location = result.stdout.strip()
+        if result.returncode or not location:
+            return
+        info = Path(location)
+        if not info.is_absolute():
+            info = project / info
+        info = info.parent
+    else:  # not a repository root: never touch a parent repo's exclude file
         return
+    info.mkdir(parents=True, exist_ok=True)
     path = info / "exclude"
     text = path.read_text() if path.is_file() else ""
     if pattern not in text.splitlines():

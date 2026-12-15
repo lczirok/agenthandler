@@ -15,7 +15,7 @@ import subprocess
 import threading
 import time
 
-from . import providers
+from . import knowledge, providers
 
 
 PROVIDERS = ("codex", "claude", "opencode", "deepseek")
@@ -735,6 +735,7 @@ class Workspace:
         repo = self.worker_repo(project, name, requested, isolate=True)
         path = self.worktree(project, name)
         if path and Path(path).is_dir():
+            self.link_skills(path, project)
             return path
         path = repo.parent / f"{repo.name}-wt-{name}"
         branch = f"ah/{name}"
@@ -745,7 +746,15 @@ class Workspace:
             raise ValueError(f"git worktree add failed: {(made.stderr or made.stdout).strip()}")
         self.save_setting(project, f"repo:{name}", str(repo.relative_to(Path(project).resolve())))
         self.save_setting(project, f"worktree:{name}", str(path))
+        self.link_skills(path, project)
         return str(path)
+
+    def link_skills(self, path, project):
+        """Link the built-in skills into a worktree so its worker sees them; the links stay out of commits."""
+        try:
+            knowledge.load_builtins(Path(path), lambda name: bool(self.setting(project, f"skill_off:{name}")))
+        except OSError:
+            pass  # skills are optional; never block a worker
 
     def worktree_report(self, project, name):
         path = self.worktree(project, name)

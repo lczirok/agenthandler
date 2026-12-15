@@ -29,8 +29,13 @@ class SkillsTest(unittest.TestCase):
         return {skill["name"]: skill["state"] for skill in knowledge.skills(self.project)}
 
     def test_load_offload_round_trip(self):
-        self.assertEqual(self.states(), {"lib-skill": "off", "cc-skill": "global", "repo-skill": "in repo",
-                                         "agenthandler-tasks": "off"})  # shipped, not linked here yet
+        states = self.states()
+        self.assertEqual({k: v for k, v in states.items() if k in ("lib-skill", "cc-skill", "repo-skill")},
+                         {"lib-skill": "off", "cc-skill": "global", "repo-skill": "in repo"})
+        shipped = {m.parent.name for m in knowledge.BUILTIN.glob("*/SKILL.md")}  # not linked here yet
+        self.assertIn("agenthandler-tasks", shipped)
+        self.assertEqual({k: v for k, v in states.items() if k not in ("lib-skill", "cc-skill", "repo-skill")},
+                         {name: "off" for name in shipped})
         where = {s["name"]: s["where"] for s in knowledge.skills(self.project)}
         self.assertEqual(where["cc-skill"], "claude")
         skill = next(s for s in knowledge.skills(self.project) if s["name"] == "lib-skill")
@@ -65,6 +70,65 @@ class SkillsTest(unittest.TestCase):
         self.assertEqual(where["imagegen"], "codex · built-in")
         self.assertEqual(where["pt-audit"], "claude · plugin pt")
         self.assertNotIn("off-skill", where)
+
+    def test_describe_reads_block_scalar_descriptions(self):
+        for marker, indent in [(">", "  "), ("|", "    ")]:
+            folder = Path(tempfile.mkdtemp())
+            (folder / "SKILL.md").write_text(
+                f"---\nname: block\ndescription: {marker}\n{indent}First part of the\n{indent}description.\n\n"
+                f"{indent}Second paragraph.\nother: x\n---\n")
+            self.assertEqual(knowledge.describe(folder), "First part of the description. Second paragraph.")
+
+    def test_exclude_writes_to_a_worktrees_own_exclude_file(self):
+        import subprocess
+        project = Path(tempfile.mkdtemp()) / "proj"
+        project.mkdir()
+        for args in (["init", "-q", "-b", "main"], ["config", "user.email", "t@example.com"],
+                     ["config", "user.name", "T"], ["config", "commit.gpgsign", "false"]):
+            subprocess.run(["git", "-C", str(project), *args], check=True, capture_output=True)
+        (project / "a.txt").write_text("one\n")
+        subprocess.run(["git", "-C", str(project), "add", "-A"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(project), "commit", "-q", "-m", "start"], check=True, capture_output=True)
+        worktree = project.parent / "proj-wt-fix"
+        subprocess.run(["git", "-C", str(project), "worktree", "add", "-b", "ah/fix", str(worktree)],
+                       check=True, capture_output=True)
+        self.assertTrue((worktree / ".git").is_file())
+        folder = worktree / ".claude/skills/foo"
+        folder.mkdir(parents=True)
+        (folder / "SKILL.md").write_text("---\ndescription: x\n---\n")
+        knowledge.exclude(worktree, "/.claude/skills/foo")
+        knowledge.exclude(worktree, "/.claude/skills/foo")  # written once
+        location = subprocess.run(["git", "-C", str(worktree), "rev-parse", "--git-path", "info/exclude"],
+                                  check=True, capture_output=True, text=True).stdout.strip()
+        exclude = Path(location) if Path(location).is_absolute() else worktree / location
+        lines = exclude.read_text().splitlines()
+        self.assertEqual(lines.count("/.claude/skills/foo"), 1)
+        status = subprocess.run(["git", "-C", str(worktree), "status", "--porcelain"],
+                                check=True, capture_output=True, text=True).stdout
+        self.assertNotIn(".claude", status)
+        self.assertEqual(status, "")
+
+    def test_exclude_does_nothing_outside_a_repository_root(self):
+        plain = Path(tempfile.mkdtemp())
+        with mock.patch.object(knowledge.subprocess, "run") as run:
+            knowledge.exclude(plain, "/.claude/skills/foo")
+        run.assert_not_called()
+        self.assertFalse((plain / ".git").exists())
+
+    def test_exclude_in_a_subfolder_never_touches_the_parent_repository(self):
+        import subprocess
+        project = Path(tempfile.mkdtemp()) / "proj"
+        project.mkdir()
+        for args in (["init", "-q", "-b", "main"], ["config", "user.email", "t@example.com"],
+                     ["config", "user.name", "T"], ["config", "commit.gpgsign", "false"]):
+            subprocess.run(["git", "-C", str(project), *args], check=True, capture_output=True)
+        exclude = project / ".git/info/exclude"
+        before = exclude.read_text()
+        subfolder = project / "packages/app"
+        subfolder.mkdir(parents=True)
+        knowledge.exclude(subfolder, "/.claude/skills/foo")
+        self.assertEqual(exclude.read_text(), before)
+        self.assertFalse((subfolder / ".git").exists())
 
     def test_offload_never_deletes_a_real_folder(self):
         repo_skill = next(s for s in knowledge.skills(self.project) if s["name"] == "repo-skill")

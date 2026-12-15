@@ -19,4 +19,4 @@ agenthandler = "agenthandler.__main__:main"
 packages = ["agenthandler"]
 
 [tool.setuptools.package-data]
-agenthandler = ["skills/*/SKILL.md"]
+agenthandler = ["skills/**/*", "skills/*"]

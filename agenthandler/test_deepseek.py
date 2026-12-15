@@ -198,6 +198,26 @@ class DeepSeekTest(unittest.TestCase):
         self.assertFalse((self.tmp / "ran.txt").exists())
         self.assertNotIn("bash", json.dumps(self.server.requests[0][1]["tools"]))
 
+    def test_system_message_lists_project_skills(self):
+        skill = self.tmp / ".claude/skills/foo"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text("---\nname: foo\ndescription: Does foo things.\n---\n")
+        self.server.responses = [[text_chunk("ok")]]
+        result = self.invoke()
+        self.assertEqual(result.returncode, 0)
+        system = self.server.requests[0][1]["messages"][0]["content"]
+        self.assertIn("Skills available.", system)
+        self.assertIn(f"- foo: Does foo things. (file: {(skill / 'SKILL.md').resolve()})", system)
+
+    def test_system_message_without_skills_is_unchanged(self):
+        self.server.responses = [[text_chunk("ok")]]
+        result = self.invoke()
+        self.assertEqual(result.returncode, 0)
+        system = self.server.requests[0][1]["messages"][0]["content"]
+        self.assertEqual(system, f"You are a coding agent working in {self.tmp.resolve()}. Use the tools to "
+                                 "read, edit and run code; paths are relative to that directory. When you are "
+                                 "done, reply with a short report.")
+
     def test_command_builds_the_argv(self):
         argv, stdin = command("deepseek", "deepseek-flash", None, "hi", "read")
         self.assertEqual(argv[0], sys.executable)
