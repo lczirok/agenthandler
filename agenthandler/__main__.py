@@ -177,6 +177,7 @@ class Chat(VerticalScroll):
     """Cache one agent's chat and initially mount only its most recent messages."""
 
     TAIL = 20
+    MAX_MOUNTED = 60
 
     def __init__(self, items):
         self.items = items
@@ -219,12 +220,25 @@ class Chat(VerticalScroll):
         retained_widget = retained[0][0] if retained and top_changed and not follow else None
         old_y = retained_widget.virtual_region.y if retained_widget is not None else 0
         old_scroll = self.scroll_y
-        expired = self.message_groups[:retained_start] + self.message_groups[retained_end:]
+        # While following the bottom, keep only the newest MAX_MOUNTED messages mounted: a long streaming
+        # turn would otherwise grow the Markdown tree without limit. The rest go back to the paging pool.
+        # Only new messages may trigger the trim, so a re-render of what is already shown never takes away
+        # the earlier messages PageUp just brought back.
+        added_items = items[max(shared, hidden):]
+        trimmed = []
+        excess = len(retained) + len(added_items) - self.MAX_MOUNTED
+        if follow and added_items and excess > 0:
+            trim = min(excess, len(retained))
+            trimmed, retained = retained[:trim], retained[trim:]
+            added_items = added_items[excess - trim:]
+            hidden += excess
+
+        expired = self.message_groups[:retained_start] + self.message_groups[retained_end:] + trimmed
         removed = None
         if expired:
             removed = self.remove_children(widget for group in expired for widget in group)
 
-        added = [message_widgets(author, body) for _, author, body in items[max(shared, hidden):]]
+        added = [message_widgets(author, body) for _, author, body in added_items]
         mounted = self.mount_all(widget for group in added for widget in group)
         self.items, self.message_groups = items, retained + added
         if self.hidden != hidden:
@@ -1299,6 +1313,17 @@ class AgentHandler(App):
         node = self.nodes[project, role]
         self.query_one(Tree).move_cursor(next((leaf for leaf in node.children if leaf.data[2] == child), node))
 
+    def set_node_label(self, node, label):
+        """Set a sidebar row's label only when it changed.
+
+        tick() rebuilds every row's Text each poll; set_label() on an identical label still lays the tree
+        out again, which costs far more than the comparison.
+        """
+        if getattr(node, "_last_label", None) == label:
+            return
+        node._last_label = label
+        node.set_label(label)
+
     def tick(self):
         if not self.is_running:
             return
@@ -1308,12 +1333,12 @@ class AgentHandler(App):
             if (project, None) not in self.nodes:
                 self.nodes[project, None] = tree.root.add("", data=(project, None), expand=True)
             parent = self.nodes[project, None]
-            parent.set_label(project_label(self.workspace, project))
+            self.set_node_label(parent, project_label(self.workspace, project))
             for role in self.workspace.agents(project):
                 if (project, role) not in self.nodes:
                     self.nodes[project, role] = parent.add_leaf("", data=(project, role))
-                self.nodes[project, role].set_label(agent_label(self.workspace, project, role,
-                                                              (project, role) in self.marks))
+                self.set_node_label(self.nodes[project, role],
+                                    agent_label(self.workspace, project, role, (project, role) in self.marks))
                 self.show_children(project, role)
         self.show_badge()
         self.render_chat()
@@ -1332,7 +1357,7 @@ class AgentHandler(App):
         for child, row in rows.items():
             leaf = leaves.get(child) or node.add_leaf("", data=None)
             leaf.data = (project, role, child)  # the role changes on rename
-            leaf.set_label(child_label(row))
+            self.set_node_label(leaf, child_label(row))
 
     def show_chat(self, key, items):
         self.shown = key
@@ -1345,10 +1370,23 @@ class AgentHandler(App):
         self.query_one("#chats").mount(chat)
         chat.call_after_refresh(chat.scroll_end, animate=False)
 
+    def set_header(self, content):
+        """Show CONTENT in the header, skipping the update when it is already there.
+
+        The polling tick calls this every 200 ms, and Static.update() re-lays out the whole chat, so only
+        a real change is written. The header is a fixed one-line row, so it never needs a layout pass.
+        """
+        header = self.query_one("#header", Static)
+        last = getattr(header, "_last_header", None)
+        if last is not None and last == content and last.style == content.style:
+            return
+        header._last_header = content
+        header.update(content, layout=False)
+
     def render_child(self, row):
         """A sub-agent's brief and result; read-only, the message box still goes to its parent."""
         row_id, label, brief, status, result, _, _ = row
-        self.query_one("#header", Static).update(Text.assemble(
+        self.set_header(Text.assemble(
             (f"{self.role} › ", "dim"), (label, "bold"), f"  {status}",
             (f"  ·  read-only; you type to {self.role}", "dim")))
         self.query_one("#working", Static).display = False
@@ -1382,7 +1420,7 @@ class AgentHandler(App):
             room = width - tail.cell_len
             if head.cell_len > room:  # the title and route give way first, never the status or ctx
                 head.truncate(max(1, room), overflow="ellipsis")
-        self.query_one("#header", Static).update(Text.assemble(head, tail))
+        self.set_header(Text.assemble(head, tail))
         working = self.query_one("#working", Static)
         working.display = key in workspace.active
         if working.display:

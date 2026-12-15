@@ -110,6 +110,49 @@ class DemoFlow(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(first, chat.children)
             self.assertEqual(second.region.y, second_y)
 
+    async def test_long_stream_keeps_only_the_newest_messages_mounted(self):
+        project = Path(tempfile.mkdtemp())
+        workspace = Workspace(":memory:", demo=True)
+        self.addCleanup(workspace.close)
+        for i in range(30):
+            workspace.add(project, "coordinator", "You", f"message {i}")
+        app = AgentHandler(workspace, [project])
+
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause(0.3)
+            chat = app.chats[project, "coordinator"]
+            for i in range(100):  # a long streaming turn, the view at the bottom the whole time
+                chat.scroll_end(animate=False, immediate=True)
+                workspace.add(project, "coordinator", "You", f"new message {i}")
+                app.tick()
+                await pilot.pause(0)
+                self.assertLessEqual(len(chat.message_groups), Chat.MAX_MOUNTED)
+            self.assertEqual(len(chat.query(Markdown)), Chat.MAX_MOUNTED)
+            self.assertEqual(chat.message_groups[-1][1]._markdown, "new message 99")
+            self.assertEqual(chat.hidden, len(chat.items) - Chat.MAX_MOUNTED)
+            self.assertIn(f"▲ {chat.hidden} earlier messages", str(chat.earlier.render()))
+
+            # PageUp at the top mounts the trimmed messages again from the stored list.
+            await pilot.pause(0.3)  # the last follow-to-bottom settles first
+            dropped = chat.message_groups[0][1]._markdown
+            earlier = len(chat.items) - Chat.MAX_MOUNTED - Chat.TAIL
+            for _ in range(20):  # a late follow-to-bottom can swallow one press; PageUp again until it lands
+                chat.scroll_home(animate=False, immediate=True)
+                await pilot.pause()
+                if chat.scroll_y:
+                    continue
+                await pilot.press("pageup")
+                await pilot.pause()
+                if chat.hidden == earlier:  # show_earlier() ran; the new widgets mount asynchronously
+                    break
+            else:
+                self.fail(f"PageUp never showed earlier messages (hidden={chat.hidden}, earlier={earlier})")
+            await settle(app, pilot, lambda: len(chat.query(Markdown)) == Chat.MAX_MOUNTED + Chat.TAIL)
+            self.assertEqual(len(chat.query(Markdown)), Chat.MAX_MOUNTED + Chat.TAIL)
+            self.assertEqual(chat.hidden, len(chat.items) - Chat.MAX_MOUNTED - Chat.TAIL)
+            self.assertNotEqual(chat.message_groups[0][1]._markdown, dropped)
+            self.assertEqual(chat.message_groups[-1][1]._markdown, "new message 99")
+
     async def test_delegate_follow_up_and_settings(self):
         project, home = Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp())
         patcher = mock.patch.dict(os.environ, {"HOME": str(home)})
@@ -200,7 +243,7 @@ class DemoFlow(unittest.IsolatedAsyncioTestCase):
                 await settle(app, pilot, lambda: (project / ".claude/skills/review-kit").is_symlink())
                 await pilot.pause(0.2)
                 await pilot.press("slash")
-                for key in "review":
+                for key in "kit":
                     await pilot.press(key)
                 await pilot.pause(0.2)
                 self.assertEqual([skill["name"] for skill in screen.listed], ["review-kit"])
@@ -854,6 +897,56 @@ class DemoFlow(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("ctx 120k", str(header.render()))
         finally:
             workspace.close()
+
+    async def test_idle_ticks_do_not_update_the_header_or_relayout(self):
+        project = Path(tempfile.mkdtemp())
+        workspace = Workspace(":memory:", demo=True)
+        self.addCleanup(workspace.close)
+        for _ in range(60):
+            workspace.add(project, "coordinator", "You", "Repeated message")
+        app = AgentHandler(workspace, [project])
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause(0.5)  # settled: the first render is done
+            header = app.query_one("#header")
+            with mock.patch.object(header, "update", wraps=header.update) as update, \
+                    mock.patch.object(app.screen, "_refresh_layout", wraps=app.screen._refresh_layout) as layout:
+                for _ in range(5):  # no state change: the tick must not touch the header or lay out the chat
+                    app.tick()
+                    await pilot.pause(0.25)
+                self.assertEqual(update.call_count, 0)
+                self.assertEqual(layout.call_count, 0)
+                workspace.context[project, "coordinator"] = 85000  # a real change still redraws it
+                app.tick()
+                await pilot.pause(0.25)
+                self.assertEqual(update.call_count, 1)
+                self.assertEqual(layout.call_count, 0)  # the header has a fixed height
+                self.assertIn("ctx 85k", str(header.render()))
+
+    async def test_idle_tick_skips_unchanged_sidebar_labels(self):
+        project = Path(tempfile.mkdtemp())
+        workspace = Workspace(":memory:", demo=True)
+        self.addCleanup(workspace.close)
+        workspace.add_workers(project, [("w1", "claude", ""), ("w2", "claude", "")])
+        app = AgentHandler(workspace, [project])
+        async with app.run_test(size=(140, 40)) as pilot:
+            await pilot.pause(0.5)
+            node_type = type(app.nodes[project, None])
+            original, calls = node_type.set_label, []
+
+            def counting(node, label):
+                calls.append(str(label))
+                return original(node, label)
+
+            with mock.patch.object(node_type, "set_label", counting):
+                for _ in range(2):  # idle ticks: nothing changed, so no row is rebuilt
+                    calls.clear()
+                    app.tick()
+                    await pilot.pause(0.25)
+                    self.assertEqual(calls, [])
+                workspace.save_setting(project, "coordinator", "claude")  # a real change still shows
+                app.tick()
+                await pilot.pause(0.25)
+                self.assertEqual(calls, ["○ coordinator  claude / default"])
 
     async def test_responsive_sidebar_at_80_columns(self):
         project = Path(tempfile.mkdtemp())
