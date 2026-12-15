@@ -18,7 +18,7 @@ import time
 from . import knowledge, providers
 
 
-PROVIDERS = ("codex", "claude", "opencode", "deepseek")
+PROVIDERS = ("codex", "claude", "opencode", "deepseek", "ollama")
 LEGACY_PROVIDERS = {"coordinator": "codex", "architect": "claude", "designer": "codex", "coder": "opencode"}
 CLAUDE_ALIASES = ("haiku", "sonnet", "opus")
 WORKER_NAME = re.compile(r"[a-z][a-z0-9-]{0,31}")
@@ -82,9 +82,10 @@ class Workspace:
             UPDATE children SET status='error', result='AgentHandler closed while this ran.', ended=started
                 WHERE status='running';
         """)
-        if not demo:  # the deepseek subprocess, models() and connection_status() read these from the env
+        if not demo:  # the API subprocesses, models() and connection_status() read these from the env
             for setting, env in (("deepseek_key", "DEEPSEEK_API_KEY"),
-                                 ("deepseek_url", "DEEPSEEK_BASE_URL")):
+                                 ("deepseek_url", "DEEPSEEK_BASE_URL"),
+                                 ("ollama_url", "OLLAMA_BASE_URL")):
                 value = self.setting("", setting)
                 if value:
                     os.environ[env] = value
@@ -447,9 +448,13 @@ class Workspace:
             )
             sections.append("Current workers: " + (roster or "none"))
             sections.append("Provider defaults: " + ", ".join(
-                f"{provider}={self.setting(project, f'model:{provider}') or 'CLI default'}"
+                f"{provider}={self.setting(project, f'model:{provider}') or ('no tag selected' if provider in providers.CHAT_ONLY_PROVIDERS else 'CLI default')}"
                 for provider in PROVIDERS
             ))
+            chat_only = [provider for provider in PROVIDERS if provider in providers.CHAT_ONLY_PROVIDERS]
+            if chat_only:
+                sections.append("Chat-only providers: " + ", ".join(chat_only) +
+                                " (no file, shell or tool access; cannot edit code or run commands).")
             available = [f"{provider}: {', '.join(ids)}" for provider in PROVIDERS
                          if (ids := self.preferred_models(project, provider, 12))]
             if available:
@@ -659,7 +664,7 @@ class Workspace:
                     else:
                         provider = item.get("provider")
                         if provider not in PROVIDERS:
-                            raise ValueError(f"Choose codex, claude, opencode or deepseek for {name}")
+                            raise ValueError(f"Choose {', '.join(PROVIDERS)} for {name}")
                         model = item.get("model", self.setting(project, f"model:{provider}"))
                         if not isinstance(model, str):
                             raise ValueError(f"Invalid model for {name}")

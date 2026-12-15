@@ -46,6 +46,27 @@ class DemoFlow(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(workspace.setting("", "deepseek_key"), "")
                 self.assertNotIn("DEEPSEEK_API_KEY", os.environ)
 
+    async def test_ollama_settings_endpoint(self):
+        workspace = Workspace(":memory:", demo=True)
+        self.addCleanup(workspace.close)
+        app = AgentHandler(workspace, [Path.cwd()])
+        with mock.patch.dict(os.environ, {}, clear=False):
+            for key in ("OLLAMA_BASE_URL", "OLLAMA_HOST"):
+                os.environ.pop(key, None)
+            async with app.run_test(size=(120, 35)) as pilot:
+                await pilot.press("f3", "down", "down", "down", "down", "l")
+                field = app.screen.query_one(Input)
+                self.assertFalse(field.password)
+                self.assertEqual(field.value, "")
+                await pilot.press("escape")
+                await pilot.press("l", *"http://127.0.0.1:19999", "enter")
+                self.assertIsInstance(app.screen, Settings)
+                self.assertEqual(workspace.setting("", "ollama_url"), "http://127.0.0.1:19999")
+                self.assertEqual(os.environ.get("OLLAMA_BASE_URL"), "http://127.0.0.1:19999")
+                await pilot.press("l", *"default", "enter")
+                self.assertEqual(workspace.setting("", "ollama_url"), "")
+                self.assertNotIn("OLLAMA_BASE_URL", os.environ)
+
     async def test_long_chat_paging_switching_and_retention(self):
         project = Path(tempfile.mkdtemp())
         workspace = Workspace(":memory:", demo=True)

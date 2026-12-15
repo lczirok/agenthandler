@@ -1,5 +1,6 @@
 """Translate agent CLI events into conversation updates."""
 
+import http.client
 import json
 import os
 from itertools import product
@@ -13,9 +14,13 @@ import time
 import urllib.error
 import urllib.request
 
+from .ollama import DEFAULT_BASE_URL as OLLAMA_BASE_URL
+from .ollama import configured_endpoint, opener as ollama_opener, sanitized_endpoint
+
 
 DEEPSEEK_MODELS = ("deepseek-v4-pro", "deepseek-flash")
 DEEPSEEK_BASE_URL = "https://api.deepseek.com"
+CHAT_ONLY_PROVIDERS = frozenset({"ollama"})
 
 
 AUTH_COMMANDS = {
@@ -30,7 +35,44 @@ def default_provider():
     return next((name for name in ("codex", "claude", "opencode") if shutil.which(name)), None)
 
 
+def ollama_base_url():
+    """The validated active Ollama endpoint, or None when it is unset or invalid."""
+    url, _ = configured_endpoint()
+    return url
+
+
+def _ollama_tags(base):
+    """Installed Ollama tags from /api/tags, plus the error when the endpoint is unavailable."""
+    try:
+        with ollama_opener().open(base + "/api/tags", timeout=5) as response:
+            data = json.loads(response.read())
+    except (OSError, ValueError, TypeError, AttributeError, urllib.error.URLError,
+            http.client.HTTPException) as error:
+        return [], error
+    entries = data.get("models") if isinstance(data, dict) else None
+    tags = []
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        tag = entry.get("name") or entry.get("model")
+        if isinstance(tag, str) and tag and tag not in tags:
+            tags.append(tag)
+    return tags, None
+
+
 def connection_status(provider, cwd):
+    if provider == "ollama":
+        base, error = configured_endpoint()
+        if error:
+            return error
+        tags, tag_error = _ollama_tags(base)
+        shown = sanitized_endpoint(base)
+        if tag_error:
+            return f"Unavailable · {shown}"
+        if not tags:
+            return f"{shown} · no models installed"
+        listed = ", ".join(tags[:3]) + (f" +{len(tags) - 3}" if len(tags) > 3 else "")
+        return f"{shown} · {listed}"
     if provider == "deepseek":
         key = os.environ.get("DEEPSEEK_API_KEY")
         if key:
@@ -70,6 +112,11 @@ def connection_status(provider, cwd):
 
 def models(provider):
     """Known model IDs for the picker; empty means type one in."""
+    if provider == "ollama":
+        base, error = configured_endpoint()
+        if error:
+            return []
+        return _ollama_tags(base)[0]
     if provider == "deepseek":
         key = os.environ.get("DEEPSEEK_API_KEY")
         if not key:
@@ -147,6 +194,7 @@ ACCESS_ARGS = {
     "opencode": {"read": [], "project": ["--auto"], "full": ["--auto"]},
     "deepseek": {"read": ["--access", "read"], "project": ["--access", "project"],
                  "full": ["--access", "full"]},
+    "ollama": {"read": [], "project": [], "full": []},  # chat-only: no tools in any mode
 }
 OPENCODE_READ_ONLY = json.dumps({"permission": {"edit": "deny", "bash": "deny", "webfetch": "allow"}})
 
@@ -169,6 +217,13 @@ def command(provider, model, session, prompt, access="project"):
     if provider == "deepseek":
         args = [sys.executable, "-I", "-u", str(Path(__file__).with_name("deepseek.py")),
                 *access_args, *model_args]
+        if session:
+            args += ["--session", session]
+        return args, prompt
+    if provider == "ollama":
+        args = [sys.executable, "-I", "-u", str(Path(__file__).with_name("ollama.py"))]
+        if model:
+            args += ["--model", model]
         if session:
             args += ["--session", session]
         return args, prompt

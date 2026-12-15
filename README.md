@@ -81,7 +81,7 @@ agenthandler /path/to/project /path/to/another-project
 
 Press **F3**, select a provider, then:
 
-- **L** opens a masked API key field for DeepSeek or signs in with the other providers.
+- **L** opens a masked API key field for DeepSeek, an endpoint field for Ollama, or signs in with the other providers.
 - **R** refreshes the sign-in status (account, plan, stored keys).
 - **T** sends one tiny real prompt. This is the check that access actually works.
 - **M** picks the default model: Claude aliases, any model your OpenCode lists, or a typed
@@ -109,6 +109,32 @@ deepseek-v4-pro` routes implementation work to DeepSeek while the coordinator st
 stronger model. `/deepseek-key` with no argument shows the masked key, and `/deepseek-key
 off` clears it. Running DeepSeek through OpenCode (`opencode` with `deepseek/...` models)
 still works as the fallback.
+
+## Ollama (local chat)
+
+Ollama is available as a first-class local chat provider. It is **chat-only**: it has no
+file, shell or tool access, so it cannot edit code or run commands. It talks to
+`http://127.0.0.1:11434` by default with no API key and no cloud fallback. Press **F3**,
+select **ollama**, press **L** to change the endpoint if needed, press **M** to pick an
+installed tag (discovered from Ollama's `/api/tags`, e.g. the exact Qwen 4 tag), and press
+**T** to test it.
+
+```sh
+/ollama-url http://127.0.0.1:11434   # or export OLLAMA_BASE_URL
+/ollama-url http://proxy:8080/ollama # a reverse proxy may add a path prefix
+/ollama-url default                 # back to loopback (or $OLLAMA_HOST if set)
+/provider ollama qwen4:latest        # switch the selected agent to an exact tag
+/default ollama qwen4:latest         # default model for new ollama workers
+/new chat ollama qwen4:latest        # start a direct chat on Ollama
+```
+
+Use an `http://` or `https://` endpoint with a hostname, an optional port, and an
+optional reverse proxy path prefix. AgentHandler rejects credentials, query strings,
+and fragments and shows the scheme, host, and port in endpoint status. `OLLAMA_HOST`
+also accepts a bare `host:port`.
+
+Local Ollama history is kept separately from DeepSeek state under
+`$XDG_STATE_HOME/agenthandler/ollama/`.
 
 ## Working with agents
 
@@ -205,15 +231,16 @@ Type `/` in the message box for a list of every command: **↑/↓** move, **Ent
 | `/merge NAME` | Merge worktree worker NAME's branch `ah/NAME` into the selected repository's current branch |
 | `/close [NAME\|all]` | Close a worker (default: the selected one) or every worker; chat history is kept |
 | `/model ID` | Switch the selected agent's model (`default` = CLI default) |
-| `/provider NAME [MODEL]` | Switch the selected agent to claude, codex, opencode or deepseek; it gets the recent conversation |
+| `/provider NAME [MODEL]` | Switch the selected agent to claude, codex, opencode, deepseek or ollama; it gets the recent conversation |
 | `/default PROVIDER [MODEL]` | Model new workers get for that provider |
 | `/coder [PROVIDER MODEL\|off]` | Route implementation work in all projects to a cheaper model; `off` clears it |
 | `/deepseek-key [KEY\|off]` | Set the DeepSeek API key (stored, shown masked); `off` clears it |
 | `/deepseek-url [URL\|default]` | DeepSeek API base URL for a proxy; `default` resets it |
+| `/ollama-url [URL\|default]` | Ollama endpoint URL (default `http://127.0.0.1:11434`); `default` resets it |
 | `/clear [NAME]` | Start a fresh session for the selected agent (or NAME); chat history is kept |
 | `/compact [NAME]` | Summarize the conversation, then start a fresh session with the summary |
 | `/autocompact TOKENS\|off` | Auto-compact when an agent's context passes TOKENS (default 150000) |
-| `/login PROVIDER [TARGET]` | Sign in, then run a test call. DeepSeek uses `/deepseek-key` instead |
+| `/login PROVIDER [TARGET]` | Sign in, then run a test call. DeepSeek uses `/deepseek-key` and Ollama needs no login |
 | `/test [PROVIDER] [MODEL]` | Send one tiny real prompt to check access (default: the selected agent's model) |
 | `/permissions read\|project\|full` | What agents may do in this project without asking |
 | `/skill add PATH-OR-GIT-URL` | Copy every skill found there into the library and load it here |

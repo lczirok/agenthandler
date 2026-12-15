@@ -21,7 +21,7 @@ from textual.widgets import (DataTable, DirectoryTree, Footer, Input, Markdown, 
                              TabbedContent, TabPane, TextArea, Tree)
 
 from . import commands, knowledge
-from .providers import AUTH_COMMANDS, connection_status, models, test
+from .providers import AUTH_COMMANDS, OLLAMA_BASE_URL, connection_status, models, test
 from .workspace import DELEGATION, TASKS, PROVIDERS, Workspace
 
 STATES = {"running": ("●", "yellow"), "done": ("✓", "green"), "failed": ("✗", "red"), "ready": ("○", "dim")}
@@ -368,7 +368,10 @@ class Settings(ModalScreen):
                 status = "No key · L to add API key"
             tested = self.tests.get(name)
             result = "T to test" if tested is None else tested.result() if tested.done() else "Testing…"
-            table.add_row(name, self.workspace.setting(self.project, f"model:{name}") or "CLI default", status,
+            default = self.workspace.setting(self.project, f"model:{name}")
+            if name == "ollama" and not default:
+                default = "Select tag (M)"
+            table.add_row(name, default or "CLI default", status,
                           Text(result, "green" if result.startswith("✓") else "red" if result.startswith("✗") else "dim"))
         table.move_cursor(row=row)
         cost = self.workspace.cost(self.project)
@@ -401,11 +404,13 @@ class Settings(ModalScreen):
         if known:
             picker = self.query_one(OptionList)
             picker.clear_options()
-            picker.add_options(["CLI default", *known, "Custom…"])
+            choices = [*known, "Custom…"] if self.provider == "ollama" else ["CLI default", *known, "Custom…"]
+            picker.add_options(choices)
             picker.display = True
             return picker.focus()
-        self.edit("model", self.workspace.setting(self.project, f"model:{self.provider}"),
-                  f"Default {self.provider} model (blank = CLI default)")
+        placeholder = ("Ollama model tag (e.g. qwen4:latest)" if self.provider == "ollama"
+                       else f"Default {self.provider} model (blank = CLI default)")
+        self.edit("model", self.workspace.setting(self.project, f"model:{self.provider}"), placeholder)
 
     def action_add_project(self):
         self.edit("project", "", "Project folder path")
@@ -414,7 +419,8 @@ class Settings(ModalScreen):
         event.option_list.display = False
         choice = str(event.option.prompt)
         if choice == "Custom…":
-            return self.edit("model", "", f"{self.provider} model ID")
+            placeholder = "Ollama model tag" if self.provider == "ollama" else f"{self.provider} model ID"
+            return self.edit("model", "", placeholder)
         self.workspace.save_setting(self.project, f"model:{self.provider}", "" if choice == "CLI default" else choice)
         self.notify(f"{self.provider} default: {choice}. Press T to test it.")
         self.query_one(DataTable).focus()
@@ -436,9 +442,11 @@ class Settings(ModalScreen):
         self.render_rows()
 
     def action_coordinator(self):
+        model = self.workspace.setting(self.project, f"model:{self.provider}")
+        if self.provider == "ollama" and not model:
+            return self.notify("Pick an Ollama model tag first (M).", severity="warning")
         try:
-            self.workspace.set_route(self.project, "coordinator", self.provider,
-                                     self.workspace.setting(self.project, f"model:{self.provider}"))
+            self.workspace.set_route(self.project, "coordinator", self.provider, model)
         except ValueError as error:
             return self.notify(str(error), severity="warning")
         self.notify(f"Coordinator now uses {self.provider}.")
@@ -449,8 +457,26 @@ class Settings(ModalScreen):
             prompt = NamePrompt("DeepSeek API key for all projects · type off to clear", password=True)
             self.app.push_screen(prompt, self.save_deepseek_key)
             return
+        if self.provider == "ollama":
+            prompt = NamePrompt(f"Ollama endpoint for all projects · type default for {OLLAMA_BASE_URL}")
+            self.app.push_screen(prompt, self.save_ollama_url)
+            return
         self.app.run_login(self.provider, AUTH_COMMANDS[self.provider][1])
         self.action_check()
+
+    def save_ollama_url(self, url):
+        if not url:
+            return
+        try:
+            message = commands.run(self.app, f"/ollama-url {url}")
+        except ValueError as error:
+            return self.notify(str(error), severity="error")
+        self.tests.pop("ollama", None)
+        if not self.workspace.demo:
+            self.checks["ollama"] = self.workspace.pool.submit(connection_status, "ollama", self.project)
+            self.models["ollama"] = self.workspace.pool.submit(models, "ollama")
+        self.render_rows()
+        self.notify(message)
 
     def save_deepseek_key(self, key):
         if not key:
@@ -1582,6 +1608,8 @@ class AgentHandler(App):
     def run_login(self, provider, command):
         if provider == "deepseek":
             return self.notify("DeepSeek uses an API key: /deepseek-key KEY")
+        if provider == "ollama":
+            return self.notify("Ollama needs no login; set the endpoint with /ollama-url [URL].")
         if self.workspace.demo:
             return self.notify("Start without --demo to sign in.")
         with self.suspend():
