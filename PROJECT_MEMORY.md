@@ -8,3 +8,7 @@
 - 2026-12-16 (coordinator): Worker model-call limit raised from 50 to 100.
 - 2026-12-16 (coordinator): Release 0.1.20 held until security/isolation blockers #76, #84, #62 are fixed and the DeepSeek model list is refreshed from the official updates page.
 - 2026-12-16 (coordinator): The coordinator's main job is active supervision, not just delegate-and-collect: it should periodically check that workers are on-task, not going rogue or round-tripping tiny things, and step in to assist or stop them.
+
+- 2026-12-16 (coordinator): AgentHandler should accept follow-up messages during active turns, allow model changes within a conversation, and let users paste or drop screenshots into chat.
+- 2026-12-16 (coordinator): Gemini (opencode `google/gemini-4-hydrogen`) stays a supported route — the silent incident was a run stopped mid-exploration plus a free-tier 429; hidden opencode `retry` events on rate limits must be surfaced in the UI (task #105).
+- 2026-12-16 (coordinator): DeepSeek coding workers are weak at figuring out ambiguous tasks on their own: briefs must spell out exact files/steps/commands, and exploratory or underspecified work should go to Claude/Codex instead of DeepSeek.

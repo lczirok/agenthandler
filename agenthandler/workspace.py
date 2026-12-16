@@ -173,6 +173,7 @@ class Workspace:
         self.active = {}
         self.started = {}  # when each active turn began, for the elapsed time on screen
         self.last_supervision = {}
+        self.supervision_marks = {}  # project -> (last checked state fingerprint, checked at)
         self.supervising = {}  # coordinator key -> worker start times shown on this check
         self.supervision_offset = {}
         self.nudge_turns = set()
@@ -650,7 +651,7 @@ class Workspace:
             if key in self.active or key in self.supervising or self.pending.get(key):
                 continue
             try:
-                interval = int(self.setting(project, "supervision_interval", "60"))
+                interval = int(self.setting(project, "supervision_interval", "300"))
             except (TypeError, ValueError):  # off or malformed
                 continue
             oldest = min(self.started.get((project, role), now) for role in roles)
@@ -660,16 +661,32 @@ class Workspace:
             # Rotate large groups so a busy project cannot hide a worker indefinitely.
             offset = self.supervision_offset.get(project, 0) % len(roles)
             batch = (roles[offset:] + roles[:offset])[:8]
+            fingerprint = self.supervision_fingerprint(project, batch)
+            mark = self.supervision_marks.get(project)
+            last = self.last_supervision.get(project, oldest)
+            if mark and mark[0] == fingerprint and now - last < 900:
+                continue
             self.supervision_offset[project] = (offset + len(batch)) % len(roles)
             starts = {role: self.started.get((project, role), now) for role in batch}
             prompt = self.supervision_prompt(project, starts, now)
             self.last_supervision[project] = now
+            self.supervision_marks[project] = (fingerprint, now)
             self.supervising[key] = starts
             try:
                 self.submit(project, "coordinator", prompt, author="System")
             finally:
                 if key not in self.active:  # provider failed to start
                     self.supervising.pop(key, None)
+
+    def supervision_fingerprint(self, project, batch):
+        marks = []
+        for role in batch:
+            recent = tuple((kind, value[-90:]) for kind, value in
+                           self.live.get((project, role), [])[-3:])
+            jobs = tuple((label[:32], status[:16]) for _, label, _, status, *_ in
+                         self.children(project, role, 2))
+            marks.append((role, recent, self.status(project, role), jobs))
+        return tuple(marks)
 
     def supervision_prompt(self, project, starts, now):
         lines = [
@@ -812,7 +829,8 @@ class Workspace:
                     "less capable model can follow it: goal, exact files, functions to change, interfaces to "
                     "keep, acceptance criteria, exact test command, no commit or push. Keep design, debugging "
                     "hard problems and review on stronger models. After a coding worker reports, have a review "
-                    "worker on a stronger model check the diff before you call it done."
+                    "worker on a stronger model check the diff before you call it done. Write each brief step "
+                    "by step as described in the delegation-briefs skill; weak models do not infer missing steps."
                 )
             sections.append(
                 "When the user states a lasting decision or preference (providers, models, rules, things to "
@@ -892,6 +910,7 @@ class Workspace:
                 )
             sections.append(
                 "Workers do not see other chats, so give each subagent a self-contained task. "
+                "See the delegation-briefs skill for what a complete brief needs. "
                 'Optionally set "isolation":"worktree" for a git worktree on branch ah/NAME, '
                 '"repo":"subfolder" for a Git root relative to the project, and '
                 '"requires":"tools" when file, shell or repo access is needed. '

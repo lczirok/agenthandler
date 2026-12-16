@@ -97,6 +97,7 @@ class SupervisionTest(unittest.TestCase):
         self.addCleanup(clock.stop)
 
     def test_snapshot_and_interval(self):
+        self.w.save_setting(self.project, "supervision_interval", "60")
         self.w.add_task(self.project, "Repair login", owner="fix")
         self.w.child(*self.worker, {"id": "1", "label": "lint", "brief": "check"})
         self.w.live[self.worker] = [("text", "old")] * 5 + [("activity", "x\n" * 5000 + "pytest")]
@@ -117,7 +118,42 @@ class SupervisionTest(unittest.TestCase):
         reply(self.w, *self.coord, "On track.")
         self.w.supervise()
         self.pool.assert_called_once()
+        self.w.live[self.worker].append(("activity", "next step"))
         self.clock.return_value += 60
+        self.w.supervise()
+        self.assertEqual(self.pool.call_count, 2)
+
+    def test_default_interval_is_300(self):
+        self.w.last_supervision[self.project] = 100
+        self.clock.return_value = 399
+        self.w.supervise()
+        self.pool.assert_not_called()
+        self.clock.return_value = 400
+        self.w.supervise()
+        self.pool.assert_called_once()
+
+    def test_unchanged_worker_skips_until_output_changes(self):
+        self.w.save_setting(self.project, "supervision_interval", "5")
+        self.w.supervise()
+        self.pool.assert_called_once()
+        reply(self.w, *self.coord, "On track.")
+        self.clock.return_value = 166
+        self.w.supervise()
+        self.pool.assert_called_once()
+        self.w.live[self.worker].append(("activity", "new activity row"))
+        self.clock.return_value = 172
+        self.w.supervise()
+        self.assertEqual(self.pool.call_count, 2)
+
+    def test_unchanged_worker_checked_again_after_900s(self):
+        self.w.save_setting(self.project, "supervision_interval", "5")
+        self.w.supervise()
+        self.pool.assert_called_once()
+        reply(self.w, *self.coord, "On track.")
+        self.clock.return_value = 1059
+        self.w.supervise()
+        self.pool.assert_called_once()
+        self.clock.return_value = 1060
         self.w.supervise()
         self.assertEqual(self.pool.call_count, 2)
 
@@ -144,6 +180,7 @@ class SupervisionTest(unittest.TestCase):
         with mock.patch.object(self.w, "interrupt") as stop:
             reply(self.w, *self.coord, '{"interrupt":"fix"}')
             stop.assert_called_once_with(*self.worker)
+            self.w.live[self.worker].append(("activity", "still working"))
             self.clock.return_value += 5
             self.w.supervise()
             self.w.started[self.worker] += 1
@@ -151,10 +188,12 @@ class SupervisionTest(unittest.TestCase):
             stop.assert_called_once()
 
     def test_no_delegation_or_duplicate_nudge(self):
+        self.w.save_setting(self.project, "supervision_interval", "60")
         self.w.supervise()
         reply(self.w, *self.coord, delegation({"worker": "extra", "task": "retry"}))
         self.pool.assert_called_once()
         for _ in range(2):
+            self.w.live[self.worker].append(("activity", "more output"))
             self.clock.return_value += 60
             self.w.supervise()
             reply(self.w, *self.coord, '{"nudge":"fix","message":"Run only login tests"}')
@@ -167,6 +206,7 @@ class SupervisionTest(unittest.TestCase):
         self.assertFalse(self.w.pending[self.worker])
 
     def test_user_message_takes_priority_over_supervision_action(self):
+        self.w.save_setting(self.project, "supervision_interval", "60")
         self.w.supervise()
         self.w.submit(*self.coord, "Let fix finish.")
         with mock.patch.object(self.w, "interrupt") as stop:
@@ -186,6 +226,17 @@ class SupervisionTest(unittest.TestCase):
         knowledge.load_builtins(self.project, lambda skill: skill != name)
         for folder in knowledge.PROJECT_DIRS:
             self.assertEqual((self.project / folder / name).resolve(), knowledge.BUILTIN / name)
+
+    def test_delegation_briefs_builtin(self):
+        name = "delegation-briefs"
+        lines = (knowledge.BUILTIN / name / "SKILL.md").read_text().splitlines()
+        self.assertEqual(lines[0], "---")
+        self.assertEqual(lines[1], "name: " + name)
+        self.assertTrue(lines[2].startswith("description: Use when "))
+        self.assertEqual(lines[3], "---")
+        knowledge.load_builtins(self.project, lambda skill: skill != name)
+        self.assertEqual(
+            (self.project / knowledge.PROJECT_DIRS[0] / name).resolve(), knowledge.BUILTIN / name)
 
 
 class OllamaRouteTest(WorkspaceTest):
