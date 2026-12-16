@@ -3,6 +3,7 @@
 .venv/bin/python -m unittest agenthandler.test_deepseek
 """
 
+import importlib.util
 import json
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -126,6 +128,10 @@ class DeepSeekTest(unittest.TestCase):
     def parse(self, stdout):
         return [item for line in stdout.splitlines() for item in events("deepseek", line)]
 
+    def tool_results(self):
+        messages = self.server.requests[-1][1]["messages"]
+        return [message["content"] for message in messages if message.get("role") == "tool"]
+
     def test_streamed_text_reply_joins_chunks(self):
         self.server.responses = [[text_chunk("Hello"), text_chunk(" world"), text_chunk("!")]]
         result = self.invoke("greet")
@@ -133,6 +139,68 @@ class DeepSeekTest(unittest.TestCase):
         found = self.parse(result.stdout)
         self.assertEqual([value for kind, value in found if kind == "text"], ["Hello world!"])
         self.assertEqual(len([value for kind, value in found if kind == "session"]), 1)
+
+    def test_streamed_events_are_emitted_during_the_stream(self):
+        module = self.deepseek_module()
+        emitted, snapshots = [], []
+        lines = [
+            b"data: " + json.dumps(text_chunk("Hel")).encode() + b"\n\n",
+            b"data: " + json.dumps(text_chunk("lo world")).encode() + b"\n\n",
+            b"data: " + json.dumps(tool_chunk(0, id="call_1", name="write_file",
+                                              arguments='{"path": "out.txt", "content": "hi"}')).encode() + b"\n\n",
+            b"data: " + json.dumps(text_chunk("!")).encode() + b"\n\n",
+            b"data: " + json.dumps({"choices": [], "usage": {"prompt_tokens": 42}}).encode() + b"\n\n",
+            b"data: [DONE]\n\n",
+        ]
+
+        class Stream:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def __iter__(self):
+                for index, line in enumerate(lines):
+                    if index:
+                        time.sleep(0.01)
+                        snapshots.append((index, [event["message"]["content"] for event in emitted]))
+                    yield line
+
+        with mock.patch.object(module.urllib.request, "urlopen", return_value=Stream()), \
+                mock.patch.object(module, "emit", side_effect=emitted.append):
+            text, reasoning, calls, prompt_tokens = module.call_api([], [])
+        self.assertEqual(snapshots[0][1], [])
+        self.assertEqual(snapshots[1][1], [])
+        self.assertEqual(snapshots[2][1][0], [{"type": "text", "text": "Hello world"}])
+        before_finish = [block for content in snapshots[2][1] for block in content if block["type"] == "tool_use"]
+        self.assertEqual(before_finish, [{"type": "tool_use", "id": "call_1", "name": "write_file",
+                                          "input": {"path": "out.txt", "content": "hi"}}])
+        self.assertEqual(text, "Hello world!")
+        self.assertEqual(reasoning, "")
+        self.assertEqual([(call["id"], call["name"], call["arguments"]) for call in calls],
+                         [("call_1", "write_file", '{"path": "out.txt", "content": "hi"}')])
+        self.assertEqual(prompt_tokens, 42)
+        self.assertEqual(emitted[-1]["message"], {"content": [], "usage": {"input_tokens": 42}})
+
+    def test_interleaved_arguments_emit_only_complete_tool_calls(self):
+        module = self.deepseek_module()
+        chunks = [tool_chunk(0, id="a", name="bash", arguments='{"command":"echo '),
+                  tool_chunk(1, id="b", name="read_file", arguments='{"path":"file"}'),
+                  tool_chunk(0, arguments='hello"}'),
+                  tool_chunk(2, id="c", name="bash", arguments='{"command":'),
+                  tool_chunk(3, id="d", name="bash")]
+        stream = mock.MagicMock()
+        stream.__enter__.return_value = [b"data: " + json.dumps(chunk).encode() for chunk in chunks]
+        emitted = []
+        with mock.patch.object(module.urllib.request, "urlopen", return_value=stream), \
+                mock.patch.object(module, "emit", side_effect=emitted.append):
+            module.call_api([], [])
+        blocks = [block for event in emitted for block in event["message"]["content"]]
+        self.assertCountEqual(blocks, [
+            {"type": "tool_use", "id": "a", "name": "bash", "input": {"command": "echo hello"}},
+            {"type": "tool_use", "id": "b", "name": "read_file", "input": {"path": "file"}},
+        ])
 
     def test_tool_call_round_trip_runs_and_feeds_back(self):
         self.server.responses = [
@@ -187,6 +255,551 @@ class DeepSeekTest(unittest.TestCase):
         result = self.invoke(cwd=project, access="project")
         self.assertEqual(result.returncode, 0)
         self.assertFalse((self.tmp / "outside.txt").exists())
+
+    def test_project_access_refuses_outside_reads(self):
+        project = self.tmp / "proj"
+        project.mkdir()
+        outside = self.tmp / "outside.txt"
+        outside.write_text("secret\n")
+        (project / "inside.txt").write_text("hello\n")
+        self.server.responses = [
+            [tool_chunk(0, id="call_1", name="read_file", arguments=json.dumps({"path": str(outside)}))],
+            [tool_chunk(0, id="call_2", name="read_file", arguments='{"path": "inside.txt"}')],
+            [tool_chunk(0, id="call_3", name="grep",
+                        arguments=json.dumps({"pattern": "secret", "path": str(self.tmp)}))],
+            [tool_chunk(0, id="call_4", name="glob", arguments=json.dumps({"pattern": str(self.tmp) + "/*"}))],
+            [text_chunk("done")],
+        ]
+        result = self.invoke(cwd=project, access="project")
+        self.assertEqual(result.returncode, 0)
+        tools = self.tool_results()
+        self.assertIn("refusing to read outside the project", tools[0])
+        self.assertNotIn("secret", tools[0])
+        self.assertIn("hello", tools[1])
+        self.assertIn("refusing to read outside the project", tools[2])
+        self.assertIn("refusing to read outside the project", tools[3])
+
+    def test_read_access_refuses_outside_reads(self):
+        project = self.tmp / "proj"
+        project.mkdir()
+        outside = self.tmp / "outside.txt"
+        outside.write_text("secret\n")
+        self.server.responses = [
+            [tool_chunk(0, id="call_1", name="read_file", arguments=json.dumps({"path": str(outside)}))],
+            [text_chunk("done")],
+        ]
+        result = self.invoke(cwd=project, access="read")
+        self.assertEqual(result.returncode, 0)
+        tools = self.tool_results()
+        self.assertIn("refusing to read outside the project", tools[0])
+        self.assertNotIn("secret", tools[0])
+
+    def test_full_access_reads_outside_project(self):
+        project = self.tmp / "proj"
+        project.mkdir()
+        outside = self.tmp / "outside.txt"
+        outside.write_text("secret\n")
+        self.server.responses = [
+            [tool_chunk(0, id="call_1", name="read_file", arguments=json.dumps({"path": str(outside)}))],
+            [text_chunk("done")],
+        ]
+        result = self.invoke(cwd=project, access="full")
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("secret", self.tool_results()[0])
+
+    def deepseek_module(self):
+        with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.tmp)}):
+            spec = importlib.util.spec_from_file_location("deepseek_under_test", SCRIPT)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+        return module
+
+    def test_symlinks_cannot_escape_the_project(self):
+        project = self.tmp / "proj"
+        project.mkdir()
+        outside = self.tmp / "outside.txt"
+        outside.write_text("secret\n")
+        (project / "leak.txt").symlink_to(outside)
+        self.server.responses = [
+            [tool_chunk(0, id="call_1", name="read_file", arguments='{"path": "leak.txt"}')],
+            [tool_chunk(0, id="call_2", name="glob", arguments='{"pattern": "leak*"}')],
+            [tool_chunk(0, id="call_3", name="write_file",
+                        arguments='{"path": "leak.txt", "content": "overwritten"}')],
+            [tool_chunk(0, id="call_4", name="edit_file",
+                        arguments='{"path": "leak.txt", "old_string": "secret", "new_string": "x"}')],
+            [text_chunk("done")],
+        ]
+        result = self.invoke(cwd=project, access="project")
+        self.assertEqual(result.returncode, 0)
+        tools = self.tool_results()
+        for index in range(4):
+            self.assertIn("refusing to", tools[index], tools[index])
+            self.assertNotIn("secret", tools[index])
+        self.assertEqual(outside.read_text(), "secret\n")
+
+    def test_grep_validates_every_candidate_including_symlinks(self):
+        project = self.tmp / "proj"
+        project.mkdir()
+        outside = self.tmp / "outside.txt"
+        outside.write_text("secret token\n")
+        (project / "inside.txt").write_text("hello world\n")
+        (project / "leak.txt").symlink_to(outside)
+        (project / "alias.txt").symlink_to(project / "inside.txt")
+        (project / "dirlink").symlink_to(self.tmp)
+        self.server.responses = [
+            [tool_chunk(0, id="call_1", name="grep", arguments='{"pattern": "secret"}')],
+            [tool_chunk(0, id="call_2", name="grep", arguments='{"pattern": "hello"}')],
+            [text_chunk("done")],
+        ]
+        result = self.invoke(cwd=project, access="project")
+        self.assertEqual(result.returncode, 0)
+        tools = self.tool_results()
+        self.assertEqual(tools[0], "(no matches)")
+        self.assertIn("inside.txt", tools[1])
+        self.assertIn("alias.txt", tools[1])
+
+    def test_shell_argv_wraps_bash_in_bwrap_for_project_mode(self):
+        module = self.deepseek_module()
+        module.BWRAP_PROBE = (True, "/usr/bin/bwrap")  # the probe is cached; no need to run it
+        project = self.tmp / "proj"
+        argv = module.shell_argv("echo hi", "project", project, project)
+        self.assertEqual(argv[0], "bwrap")
+        index = argv.index("--bind")
+        self.assertEqual(argv[index + 1:index + 3], [str(project), str(project)])
+        self.assertEqual(argv[-3:], ["bash", "-c", "echo hi"])
+        self.assertNotIn("--unshare-net", argv)
+        self.assertEqual(argv.count("--bind"), 1)  # a plain project gets nothing else writable
+
+    def git_run(self, *args, cwd, home=None):
+        """Run real Git against a throwaway config so the host's Git settings never leak in."""
+        home = home or (self.tmp / "githome")
+        home.mkdir(parents=True, exist_ok=True)
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(home),
+               "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+               "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+               "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+        return subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, env=env)
+
+    def make_repo(self, base, name="repo", branch="main"):
+        repo = base / name
+        repo.mkdir(parents=True)
+        self.assertEqual(self.git_run("init", "-q", "-b", branch, cwd=repo).returncode, 0)
+        (repo / "a.txt").write_text("a\n")
+        self.assertEqual(self.git_run("add", "-A", cwd=repo).returncode, 0)
+        done = self.git_run("commit", "-qm", "init", cwd=repo)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return repo
+
+    def make_worktree(self, base, name="repo-wt-t", branch="ah/t", repo=None):
+        """A real linked Git worktree (tmp/repo-wt-NAME next to tmp/repo)."""
+        repo = repo or self.make_repo(base)
+        worktree = base / name
+        done = self.git_run("worktree", "add", "-q", str(worktree), "-b", branch, cwd=repo)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return repo, worktree
+
+    def test_shell_argv_binds_only_minimal_verified_worktree_metadata(self):
+        module = self.deepseek_module()
+        module.BWRAP_PROBE = (True, "/usr/bin/bwrap")
+        repo, project = self.make_worktree(self.tmp)
+        common = repo / ".git"
+        gitdir = common / "worktrees" / project.name
+        argv = module.shell_argv("git status", "project", project, project)
+        binds = [tuple(argv[i + 1:i + 3]) for i, part in enumerate(argv)
+                 if part == "--bind" and argv[i + 1] != str(project)]
+        self.assertEqual(binds, [(str(path), str(path)) for path in (
+            gitdir, common / "objects")])
+        self.assertIn(str(common / "refs/heads/ah/t"), argv)
+        # Never the shared Git directory, the main checkout, or shared config/hooks.
+        for forbidden in (common, common / "config", common / "hooks", repo, common / "refs" / "heads"):
+            self.assertNotIn((str(forbidden), str(forbidden)), binds)
+
+    def test_shell_argv_is_plain_bash_without_bwrap(self):
+        module = self.deepseek_module()
+        module.BWRAP_PROBE = (False, "bwrap not installed")
+        project = self.tmp / "proj"
+        self.assertEqual(module.shell_argv("echo hi", "project", project, project),
+                         ["/bin/bash", "-c", "echo hi"])
+
+    def test_shell_argv_is_plain_bash_when_bwrap_is_unusable(self):
+        module = self.deepseek_module()
+        module.BWRAP_PROBE = (False, "bwrap unusable: No permissions to creating new namespace")
+        project = self.tmp / "proj"
+        self.assertEqual(module.shell_argv("echo hi", "project", project, project),
+                         ["/bin/bash", "-c", "echo hi"])
+
+    def test_shell_argv_is_plain_bash_in_read_and_full_mode(self):
+        module = self.deepseek_module()
+        module.BWRAP_PROBE = (True, "/usr/bin/bwrap")
+        for access in ("read", "full"):
+            self.assertEqual(module.shell_argv("echo hi", access, self.tmp, self.tmp),
+                             ["/bin/bash", "-c", "echo hi"])
+
+    def test_git_metadata_dirs_accepts_a_real_linked_worktree(self):
+        module = self.deepseek_module()
+        repo, project = self.make_worktree(self.tmp)
+        common = repo / ".git"
+        self.assertEqual(module.git_metadata_dirs(project), [
+            common / "worktrees" / project.name,
+            common / "objects",
+            common / "refs/heads/ah/t",
+            common / "logs/refs/heads/ah/t",
+        ])
+        self.assertEqual(module.git_metadata_dirs(repo), [])  # the main checkout is not a worktree
+        self.assertEqual(module.git_metadata_dirs(self.tmp / "elsewhere"), [])
+
+    def test_nested_branch_metadata_excludes_siblings_and_rejects_aliases(self):
+        module = self.deepseek_module()
+        repo, project = self.make_worktree(self.tmp, "repo-wt-team/t", "ah/team/t")
+        self.make_worktree(self.tmp, "repo-wt-team/other", "ah/team/other", repo)
+        common = repo / ".git"
+        paths = module.git_metadata_dirs(project)
+        self.assertEqual(paths[2:], [common / "refs/heads/ah/team/t",
+                                     common / "logs/refs/heads/ah/team/t"])
+        for path in paths[2:]:
+            sibling = path.with_name("other")
+            self.assertFalse(any(sibling.is_relative_to(bound) for bound in paths))
+            for target in (path, path.parent):
+                saved = target.with_name("saved")
+                target.rename(saved)
+                self.assertEqual(module.git_metadata_dirs(project), [])
+                target.symlink_to(saved)
+                self.assertEqual(module.git_metadata_dirs(project), [])
+                target.unlink()
+                saved.rename(target)
+            saved = path.read_bytes()
+            path.unlink()
+            path.hardlink_to(sibling)
+            self.assertEqual(module.git_metadata_dirs(project), [])
+            path.unlink()
+            path.write_bytes(saved)
+        paths[2].write_text("ref: refs/heads/ah/team/other\n")
+        self.assertEqual(module.git_metadata_dirs(project), [])
+
+    def test_redirected_head_cannot_select_another_registered_branch(self):
+        module = self.deepseek_module()
+        repo, wt = self.make_worktree(self.tmp, "repo-wt-a", "ah/a")
+        self.make_worktree(self.tmp, "repo-wt-b", "ah/b", repo)
+        gitdir, _, _, _ = module.git_metadata_dirs(wt)
+        (gitdir / "HEAD").write_text("ref: refs/heads/ah/b\n")
+        self.assertEqual(module.git_metadata_dirs(wt), [])
+
+    def test_private_ref_commit_and_publication_without_namespaces(self):
+        # Exercise the host wrapper even when the kernel disables bwrap.
+        # Simulate the private ref mount in a disposable copy of the common dir.
+        module = self.deepseek_module()
+        module.BWRAP_PROBE = (True, "bwrap")
+        repo, wt = self.make_worktree(self.tmp)
+        self.make_worktree(self.tmp, "repo-wt-other", "ah/other", repo)
+        common = repo / ".git"
+        sibling = common / "refs/heads/ah/other"
+        before = sibling.read_bytes()
+        sibling_log = common / "logs/refs/heads/ah/other"
+        sibling_history = sibling_log.read_bytes()
+        fake = f"""
+import os, subprocess, sys, tempfile
+from pathlib import Path
+args = sys.argv[1:]
+common = Path({str(common)!r})
+private = Path(args[args.index(str(common / 'refs/heads/ah')) - 1])
+assert private != common / 'refs/heads/ah'
+logs = Path(args[args.index(str(common / 'logs/refs/heads/ah')) - 1])
+assert logs != common / 'logs/refs/heads/ah'
+for parent in ('refs/heads/ah', 'logs/refs/heads/ah'):
+    sibling = str(common / parent / 'other')
+    assert args[args.index(sibling) - 1] == '--ro-bind'
+with tempfile.TemporaryDirectory() as tmp:
+    shadow = Path(tmp)
+    for name in ('objects', 'config', 'HEAD'):
+        (shadow / name).symlink_to(common / name)
+    (shadow / 'refs/heads').mkdir(parents=True)
+    (shadow / 'refs/heads/ah').symlink_to(private)
+    (shadow / 'logs/refs/heads').mkdir(parents=True)
+    (shadow / 'logs/refs/heads/ah').symlink_to(logs)
+    os.environ['GIT_COMMON_DIR'] = str(shadow)
+    os.environ['GIT_DIR'] = str(common / 'worktrees' / Path.cwd().name)
+    assert subprocess.check_output(['git', 'rev-parse', '--git-common-dir'], text=True).strip() == str(shadow)
+    pointer = Path(os.environ['GIT_DIR']) / 'commondir'
+    original = pointer.read_bytes()
+    try:
+        pointer.write_text(str(shadow))
+        sys.exit(subprocess.call(args[-3:]))
+    finally:
+        pointer.write_bytes(original)
+"""
+
+        def run(cmd):
+            argv = module.shell_argv(cmd, "project", wt, wt)
+            index = argv.index("bwrap")
+            argv[index:index + 1] = [sys.executable, "-I", "-c", fake]
+            return subprocess.run(argv, cwd=wt, env=self.env(), capture_output=True, text=True)
+
+        result = run("echo work > out && git add out && git -c user.email=t@t -c user.name=t commit -qm probe")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.git_run("log", "-1", "--format=%s", cwd=wt).stdout.strip(), "probe")
+        self.assertEqual(sibling.read_bytes(), before)
+        ref = common / "refs/heads/ah/t"
+        committed = ref.read_bytes()
+        log = common / "logs/refs/heads/ah/t"
+        history = log.read_bytes()
+        self.assertIn(b"probe", history)
+        result = run('echo "ref: refs/heads/ah/other" > "$GIT_COMMON_DIR/refs/heads/ah/t"')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(ref.read_bytes(), committed)
+        # A concurrent Git writer owns its lock, even if the worker committed.
+        lock = ref.with_name("t.lock")
+        lock.write_bytes(before)
+        result = run('git -c user.email=t@t -c user.name=t commit --allow-empty -qm rejected')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('t.lock', result.stderr)
+        self.assertEqual(ref.read_bytes(), committed)
+        self.assertEqual(lock.read_bytes(), before)
+        self.assertEqual(log.read_bytes(), history)
+        lock.unlink()
+        result = run('git update-ref refs/heads/ah/t HEAD~1 && git symbolic-ref HEAD refs/heads/ah/other')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Worktree HEAD changed", result.stderr)
+        self.assertEqual(log.read_bytes(), history)
+        self.assertEqual(sibling.read_bytes(), before)
+        self.assertEqual(sibling_log.read_bytes(), sibling_history)
+        self.assertEqual(ref.read_bytes(), committed)
+
+    def test_git_metadata_dirs_requires_the_reciprocal_registration(self):
+        module = self.deepseek_module()
+        repo, project = self.make_worktree(self.tmp)
+        gitdir = repo / ".git" / "worktrees" / project.name
+        # Missing backlink: the shared repository never registered this worktree.
+        backlink = gitdir / "gitdir"
+        saved = backlink.read_text()
+        backlink.unlink()
+        self.assertEqual(module.git_metadata_dirs(project), [])
+        # Mismatched registration: the backlink names a different worktree.
+        backlink.write_text(str(self.tmp / "some-other-worktree" / ".git") + "\n")
+        self.assertEqual(module.git_metadata_dirs(project), [])
+        # A relative or symlinked pointer is refused as well.
+        backlink.write_text("wt/.git\n")
+        self.assertEqual(module.git_metadata_dirs(project), [])
+        backlink.unlink()
+        backlink.symlink_to(project / ".git")
+        self.assertEqual(module.git_metadata_dirs(project), [])
+        backlink.unlink()
+        backlink.write_text(saved)
+        self.assertTrue(module.git_metadata_dirs(project))  # restored, still valid
+
+    def test_git_metadata_dirs_refuses_unrelated_repositories(self):
+        module = self.deepseek_module()
+        repo, worktree = self.make_worktree(self.tmp, name="repo-wt-t", branch="ah/t")
+        common = repo / ".git"
+        gitdir = common / "worktrees" / worktree.name
+        # A different project carrying a copy of the worktree's .git pointer: the
+        # registration names the real worktree, not this project.
+        unrelated = self.tmp / "unrelated"
+        unrelated.mkdir()
+        (unrelated / ".git").write_text((worktree / ".git").read_text())
+        self.assertEqual(module.git_metadata_dirs(unrelated), [])
+        # A project pointing straight at the main repository's .git is not a worktree.
+        direct = self.tmp / "direct"
+        direct.mkdir()
+        (direct / ".git").write_text(f"gitdir: {common}\n")
+        self.assertEqual(module.git_metadata_dirs(direct), [])
+        # commondir rewritten to point at another repository's metadata.
+        other = self.make_repo(self.tmp, name="other")
+        (gitdir / "commondir").write_text(str(other / ".git") + "\n")
+        self.assertEqual(module.git_metadata_dirs(worktree), [])
+        (gitdir / "commondir").write_text("../..\n")
+        # A plain repository checkout is not a linked worktree.
+        self.assertEqual(module.git_metadata_dirs(repo), [])
+        # A worktree of a bare repository (no main checkout) is not trusted.
+        bare = self.tmp / "bare.git"
+        self.assertEqual(self.git_run("clone", "-q", "--bare", str(repo), str(bare),
+                                      cwd=self.tmp).returncode, 0)
+        bare_wt = self.tmp / "bare-wt"
+        done = self.git_run("worktree", "add", "-q", str(bare_wt), "-b", "ah/bare", cwd=bare)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(module.git_metadata_dirs(bare_wt), [])
+        self.assertTrue(module.git_metadata_dirs(worktree))
+
+    def test_git_metadata_dirs_fails_closed_on_shape_only_and_broad_branches(self):
+        module = self.deepseek_module()
+        # Shape alone is not enough: a worktree-looking metadata tree without the
+        # repository's reciprocal registration is refused.
+        forged = self.tmp / "forged"
+        fake = forged / "common" / ".git"
+        (fake / "objects").mkdir(parents=True)
+        (fake / "refs" / "heads" / "ah").mkdir(parents=True)
+        (fake / "logs" / "refs" / "heads" / "ah").mkdir(parents=True)
+        (fake / "HEAD").write_text("ref: refs/heads/main\n")
+        (forged / "common" / ".git").mkdir(exist_ok=True)
+        fake_gitdir = fake / "worktrees" / "w"
+        fake_gitdir.mkdir(parents=True)
+        (fake_gitdir / "HEAD").write_text("ref: refs/heads/ah/w\n")
+        (fake_gitdir / "commondir").write_text("../..\n")
+        project = forged / "project"
+        project.mkdir()
+        (project / ".git").write_text(f"gitdir: {fake_gitdir}\n")
+        self.assertEqual(module.git_metadata_dirs(project), [])  # no backlink
+        (fake_gitdir / "gitdir").write_text(str(forged / "elsewhere" / ".git") + "\n")
+        self.assertEqual(module.git_metadata_dirs(project), [])  # backlink names another path
+        # A real worktree on a top-level branch would expose every branch's refs.
+        repo = self.make_repo(self.tmp, name="broadrepo")
+        top = self.tmp / "broad"
+        done = self.git_run("worktree", "add", "-q", str(top), "-b", "feature", cwd=repo)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(module.git_metadata_dirs(top), [])
+        # Symlinked metadata is refused rather than followed outside the repository.
+        repo2, wt2 = self.make_worktree(self.tmp / "second", name="repo-wt-two", branch="ah/two")
+        common = repo2 / ".git"
+        moved = self.tmp / "moved-objects"
+        common.joinpath("objects").rename(moved)
+        common.joinpath("objects").symlink_to(moved)
+        self.assertEqual(module.git_metadata_dirs(wt2), [])
+        # A detached HEAD has no branch namespace to grant.
+        repo3, wt3 = self.make_worktree(self.tmp / "third", name="repo-wt-three", branch="ah/three")
+        gitdir = repo3 / ".git" / "worktrees" / wt3.name
+        (gitdir / "HEAD").write_text((gitdir / "ORIG_HEAD").read_text())
+        self.assertEqual(module.git_metadata_dirs(wt3), [])
+
+    def test_bwrap_probe_reports_missing_bwrap_and_caches_it(self):
+        module = self.deepseek_module()
+        with mock.patch.object(module.shutil, "which", return_value=None) as which:
+            self.assertEqual(module.bwrap_probe(), (False, "bwrap not installed"))
+            with mock.patch.object(module.shutil, "which", return_value="/usr/bin/bwrap"):
+                self.assertEqual(module.bwrap_probe(), (False, "bwrap not installed"))
+            self.assertEqual(which.call_count, 1)
+
+    def test_bwrap_probe_reports_unusable_bwrap_and_caches_it(self):
+        module = self.deepseek_module()
+        failure = subprocess.CompletedProcess([], 1, stderr=b"bwrap: No permissions to creating new namespace\n")
+        with mock.patch.object(module.shutil, "which", return_value="/usr/bin/bwrap"), \
+                mock.patch.object(module.subprocess, "run", return_value=failure) as run:
+            usable, detail = module.bwrap_probe()
+            self.assertFalse(usable)
+            self.assertEqual(detail, "bwrap unusable: bwrap: No permissions to creating new namespace")
+            self.assertEqual(module.bwrap_probe(), (usable, detail))
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_args[0][0][0], "/usr/bin/bwrap")
+
+    def test_bwrap_probe_accepts_working_bwrap(self):
+        module = self.deepseek_module()
+        success = subprocess.CompletedProcess([], 0, stderr=b"")
+        with mock.patch.object(module.shutil, "which", return_value="/usr/bin/bwrap"), \
+                mock.patch.object(module.subprocess, "run", return_value=success):
+            self.assertEqual(module.bwrap_probe(), (True, "/usr/bin/bwrap"))
+
+    def test_missing_bwrap_note_is_shown_once(self):
+        project = self.tmp / "proj"
+        project.mkdir()
+        env = self.env()
+        env["PATH"] = "/nonexistent"
+        self.server.responses = [
+            [tool_chunk(0, id="call_1", name="bash", arguments='{"command": "echo one"}')],
+            [tool_chunk(0, id="call_2", name="bash", arguments='{"command": "echo two"}')],
+            [text_chunk("done")],
+        ]
+        result = self.invoke(cwd=project, access="project", env=env)
+        self.assertEqual(result.returncode, 0)
+        tools = self.tool_results()
+        self.assertIn("note: bwrap not installed; shell is not sandboxed", tools[0])
+        self.assertNotIn("note: bwrap not installed", tools[1])
+
+    def test_unusable_bwrap_warning_is_accurate_and_shown_once(self):
+        project = self.tmp / "proj"
+        project.mkdir()
+        bindir = self.tmp / "bin"
+        bindir.mkdir()
+        fake = bindir / "bwrap"
+        fake.write_text("#!/bin/sh\necho 'bwrap: No permissions to creating new namespace' >&2\nexit 1\n")
+        fake.chmod(0o755)
+        env = self.env()
+        env["PATH"] = f"{bindir}:{os.environ.get('PATH', '/usr/bin:/bin')}"
+        self.server.responses = [
+            [tool_chunk(0, id="call_1", name="bash", arguments='{"command": "echo one"}')],
+            [tool_chunk(0, id="call_2", name="bash", arguments='{"command": "echo two"}')],
+            [text_chunk("done")],
+        ]
+        result = self.invoke(cwd=project, access="project", env=env)
+        self.assertEqual(result.returncode, 0)
+        tools = self.tool_results()
+        self.assertIn("note: bwrap unusable: bwrap: No permissions to creating new namespace; "
+                      "shell is not sandboxed", tools[0])
+        self.assertIn("one", tools[0])
+        self.assertNotIn("note:", tools[1])
+        self.assertIn("two", tools[1])
+
+    @unittest.skipUnless(shutil.which("bwrap"), "bwrap is not installed")
+    def test_project_bash_cannot_write_outside_with_bwrap(self):
+        if not os.access("/var/tmp", os.W_OK):
+            self.skipTest("/var/tmp is not writable")
+        project = self.tmp / "proj"
+        project.mkdir()
+        home = Path(tempfile.mkdtemp(dir="/var/tmp"))  # outside /tmp, so not a writable tmpfs
+        self.addCleanup(shutil.rmtree, home, True)
+        env = self.env()
+        env["HOME"] = str(home)
+        self.server.responses = [
+            [tool_chunk(0, id="call_1", name="bash", arguments='{"command": "touch ~/ah_bwrap_probe"}')],
+            [text_chunk("done")],
+        ]
+        result = self.invoke(cwd=project, access="project", env=env)
+        self.assertEqual(result.returncode, 0)
+        self.assertFalse((home / "ah_bwrap_probe").exists())
+        self.assertNotIn("exit code 0", self.tool_results()[0])
+
+    @unittest.skipUnless(shutil.which("bwrap") and shutil.which("git"), "needs bwrap and git")
+    def test_linked_worktree_git_commit_works_in_project_mode(self):
+        if not os.access("/var/tmp", os.W_OK):
+            self.skipTest("/var/tmp is not writable")
+        base = Path(tempfile.mkdtemp(dir="/var/tmp"))
+        self.addCleanup(shutil.rmtree, base, True)
+        module = self.deepseek_module()
+        usable, detail = module.bwrap_probe()
+        if not usable:
+            self.skipTest(detail)
+        repo, wt = self.make_worktree(base)
+        self.make_worktree(base, "repo-wt-other", "ah/other", repo)
+        common = repo / ".git"
+        siblings = [common / "refs/heads/ah/other", common / "logs/refs/heads/ah/other"]
+        before = [path.read_bytes() for path in siblings]
+        home = base / "home"
+        home.mkdir()
+        env = self.env()
+        env["HOME"] = str(home)
+        commit = ('echo work > out.txt && git add -A && '
+                  "git -c user.email=t@t -c user.name=t commit -qm probe && git rev-parse --short HEAD")
+        # The sandbox keeps the rest of the shared Git metadata read-only.
+        probes = (
+            f"touch {common / 'config'}",
+            f"touch {common / 'hooks' / 'pre-commit'}",
+            "touch ../repo/host_probe",
+            "git update-ref refs/heads/main HEAD",
+            "git branch outside-namespace",
+            "git update-ref refs/heads/ah/other HEAD",
+            *(f"echo changed >> {path}" for path in siblings),
+        )
+        responses = [[tool_chunk(0, id="call_1", name="bash", arguments=json.dumps({"command": commit}))]]
+        for index, probe in enumerate(probes, 2):
+            responses.append([tool_chunk(0, id=f"call_{index}", name="bash",
+                                         arguments=json.dumps({"command": probe}))])
+        responses.append([text_chunk("done")])
+        self.server.responses = responses
+        result = self.invoke(cwd=wt, access="project", env=env)
+        self.assertEqual(result.returncode, 0)
+        tools = self.tool_results()
+        self.assertIn("exit code 0", tools[0], tools[0])
+        self.assertNotIn("note:", tools[0])
+        for probe, output in zip(probes, tools[1:]):
+            self.assertNotIn("exit code 0", output, f"{probe}: {output}")
+        self.assertFalse((repo / "host_probe").exists())  # the main checkout stays read-only
+        self.assertFalse((common / "hooks" / "pre-commit").exists())
+        log = self.git_run("log", "--oneline", "-1", "ah/t", cwd=repo)
+        self.assertEqual(log.returncode, 0)
+        self.assertIn("probe", log.stdout)
+        self.assertNotIn("probe", self.git_run("log", "--oneline", "main", cwd=repo).stdout)
+        self.assertEqual((repo / "a.txt").read_text(), "a\n")  # main checkout untouched
+        refs = self.git_run("for-each-ref", "--format=%(refname)", cwd=repo).stdout.split()
+        self.assertEqual(sorted(refs), ["refs/heads/ah/other", "refs/heads/ah/t", "refs/heads/main"])
+        self.assertEqual([path.read_bytes() for path in siblings], before)
+        self.assertIn("probe", (common / "logs/refs/heads/ah/t").read_text())
 
     def test_read_access_refuses_tools_it_did_not_offer(self):
         self.server.responses = [

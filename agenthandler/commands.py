@@ -4,21 +4,24 @@ import datetime
 import os
 from pathlib import Path
 
-from . import knowledge
-from .providers import ACCESS, AUTH_COMMANDS
+from . import config, knowledge
+from .ollama import DEFAULT_BASE_URL, resolve_ollama_url, sanitized_endpoint
+from .providers import ACCESS, AUTH_COMMANDS, CHAT_ONLY_PROVIDERS
 from .workspace import PROVIDERS, SUMMARIZE, WORKER_NAME
 
 COMMANDS = {
     "new": ("/new NAME [PROVIDER] [MODEL]", "start a new agent in this project you talk to directly"),
     "close": ("/close [NAME|all]", "close a worker (default: the selected one) or all; chats are kept"),
+    "clean": ("/clean stopped-agents", "close stopped workers and clear finished tasks and observed jobs"),
     "rename": ("/rename [OLD] NEW", "rename a worker (default: the selected one); its chat is kept"),
     "merge": ("/merge NAME", "merge worker NAME's worktree branch ah/NAME into the project"),
     "model": ("/model ID", "switch the selected agent's model (default = CLI default)"),
-    "provider": ("/provider NAME [MODEL]", "switch the selected agent to claude, codex, opencode or deepseek"),
+    "provider": ("/provider NAME [MODEL]", "switch the selected agent to claude, codex, opencode, deepseek or ollama"),
     "default": ("/default PROVIDER [MODEL]", "model new workers get for that provider"),
     "coder": ("/coder [PROVIDER MODEL|off]", "route implementation work to a cheap model"),
     "deepseek-key": ("/deepseek-key [KEY|off]", "set the DeepSeek API key (stored, shown masked)"),
     "deepseek-url": ("/deepseek-url [URL|default]", "DeepSeek API base URL, e.g. for a proxy"),
+    "ollama-url": ("/ollama-url [URL|default]", "Ollama endpoint URL (default http://127.0.0.1:11434)"),
     "clear": ("/clear [NAME]", "start a fresh session for the selected agent (or NAME); chat is kept"),
     "compact": ("/compact [NAME]", "summarize the conversation, then start a fresh session with it"),
     "autocompact": ("/autocompact TOKENS|off", "auto-compact when an agent's context passes TOKENS (default 150000)"),
@@ -34,7 +37,8 @@ COMMANDS = {
     "settings": ("/settings", "connections, default models, coordinator"),
     "interrupt": ("/interrupt", "stop the selected agent's current turn"),
 }
-REQUIRED = {"merge": 1, "new": 1, "rename": 2, "model": 1, "provider": 1, "default": 1, "login": 1, "skill": 2, "remember": 1}
+REQUIRED = {"merge": 1, "new": 1, "rename": 2, "model": 1, "provider": 1, "default": 1, "login": 1, "skill": 2,
+            "remember": 1, "clean": 1}
 SKILL_ACTIONS = {"load": "load into this project", "off": "offload from this project",
                  "add": "add from a folder path or git URL, then load", "new": "create one and open it in $EDITOR"}
 
@@ -43,7 +47,8 @@ def options(app, head, done):
     """Values for the next argument, as (value, note) pairs."""
     project = app.project
     if head == "coder" and not done:
-        return [("off", "clear the coder route"), *((name, "") for name in PROVIDERS)]
+        return [("off", "clear the coder route"),
+                *((name, "") for name in PROVIDERS if name not in CHAT_ONLY_PROVIDERS)]
     if head in ("provider", "default", "login", "test") and not done or head == "new" and len(done) == 1:
         return [(name, "") for name in PROVIDERS]
     if head in ("close", "rename") and not done:
@@ -51,6 +56,8 @@ def options(app, head, done):
         return [*names, ("all", "every worker")] if head == "close" and names else names
     if head in ("clear", "compact") and not done:
         return [(name, "") for name in app.workspace.agents(project)]
+    if head == "clean" and not done:
+        return [("stopped-agents", "close stopped workers and clear finished tasks and jobs")]
     if head == "merge" and not done:
         return [(name, "") for name in app.workspace.agents(project)[1:] if app.workspace.worktree(project, name)]
     if head == "login" and done == ["opencode"]:
@@ -59,7 +66,7 @@ def options(app, head, done):
         return list(ACCESS.items())
     if (head == "model" and not done) or (head in ("provider", "default", "coder", "test") and len(done) == 1) \
             or (head == "new" and len(done) == 2):
-        provider = done[-1] if done and head != "model" else app.workspace.route(project, app.role)[0]
+        provider = done[-1] if done and head != "model" else app.workspace.configured_route(project, app.role)[0]
         return [("default", "CLI default"), *((model, "") for model in app.model_list(provider))]
     if head == "skill" and not done:
         return list(SKILL_ACTIONS.items())
@@ -87,16 +94,35 @@ def candidates(app, text):
 
 
 def ready(text):
-    """True when TEXT has every argument its command needs, so picking it can run it."""
+    """True when TEXT is already a complete, valid command, so picking it can run it."""
     head, _, rest = text[1:].strip().partition(" ")
-    return head in COMMANDS and len(rest.split()) >= REQUIRED.get(head, 0)
+    args = rest.split()
+    if head not in COMMANDS or len(args) < REQUIRED.get(head, 0):
+        return False
+    if head == "clean":
+        return args == ["stopped-agents"]
+    if head == "permissions":
+        return len(args) == 1 and args[0] in ACCESS
+    if head == "skill":
+        return len(args) == 2 and args[0] in SKILL_ACTIONS
+    return True
 
 
 def switch(app, provider, model):
     model = "" if model == "default" else model
-    app.workspace.check_model(app.project, provider, model)
+    model = app.workspace.checked_model(app.project, provider, model)
     app.workspace.set_route(app.project, app.role, provider, model)
-    return f"{app.role} now uses {provider} / {model or 'CLI default'}. The transcript carries over."
+    label = model or ("no tag selected" if provider in CHAT_ONLY_PROVIDERS else "CLI default")
+    return f"{app.role} now uses {provider} / {label}. The transcript carries over."
+
+
+def _ollama_endpoint_report(workspace, project=None):
+    url, error = config.effective_ollama_endpoint(project, workspace.setting("", "ollama_url"))
+    if error:
+        return error
+    origin = sanitized_endpoint(url)
+    label = f"default ({origin})" if url == DEFAULT_BASE_URL else origin
+    return f"Ollama endpoint: {label}."
 
 
 def run(app, text):
@@ -109,21 +135,25 @@ def run(app, text):
     if head == "model":
         if len(args) != 1:
             raise ValueError("Usage: /model ID   (Tab completes, 'default' = CLI default)")
-        return switch(app, workspace.route(project, app.role)[0], args[0])
+        return switch(app, workspace.configured_route(project, app.role)[0], args[0])
     if head == "new":
         if not 1 <= len(args) <= 3 or (len(args) > 1 and args[1] not in PROVIDERS):
-            raise ValueError("Usage: /new NAME [claude|codex|opencode|deepseek] [MODEL]")
+            raise ValueError("Usage: /new NAME [claude|codex|opencode|deepseek|ollama] [MODEL]")
         name, provider = args[0], args[1] if len(args) > 1 else "claude"
         if not WORKER_NAME.fullmatch(name) or name == "coordinator":
             raise ValueError(f"{name!r} is not a valid agent name (lowercase letters, digits, '-'; max 32).")
         if name in workspace.agents(project):
             raise ValueError(f"An agent named {name} already exists.")
-        model = args[2] if len(args) > 2 else workspace.setting(project, f"model:{provider}")
+        model = args[2] if len(args) > 2 else workspace.default_model(project, provider)
         model = "" if model == "default" else model
-        workspace.check_model(project, provider, model)
+        model = workspace.checked_model(project, provider, model)
         workspace.add_workers(project, [(name, provider, model)])
         app.select(project, name)
         return f"{name} ({provider}) is ready; your next message goes to it."
+    if head == "clean":
+        if args != ["stopped-agents"]:
+            raise ValueError("Usage: /clean stopped-agents")
+        return app.clean_stopped_agents(project)
     if head == "close":
         if args == ["all"]:
             app.close_all(project)
@@ -146,14 +176,15 @@ def run(app, text):
         return f"{old} is now {new}."
     if head == "provider":
         if not 1 <= len(args) <= 2 or args[0] not in PROVIDERS:
-            raise ValueError("Usage: /provider claude|codex|opencode|deepseek [MODEL]")
-        return switch(app, args[0], args[1] if len(args) == 2 else workspace.setting(project, f"model:{args[0]}"))
+            raise ValueError("Usage: /provider claude|codex|opencode|deepseek|ollama [MODEL]")
+        return switch(app, args[0], args[1] if len(args) == 2 else workspace.default_model(project, args[0]))
     if head == "default":
         if not 1 <= len(args) <= 2 or args[0] not in PROVIDERS:
-            raise ValueError("Usage: /default claude|codex|opencode|deepseek [MODEL]")
+            raise ValueError("Usage: /default claude|codex|opencode|deepseek|ollama [MODEL]")
         model = "" if len(args) == 1 or args[1] == "default" else args[1]
         workspace.save_setting(project, f"model:{args[0]}", model)
-        return f"New {args[0]} workers use {model or 'the CLI default'}."
+        fallback = "no tag selected" if args[0] in CHAT_ONLY_PROVIDERS else "the CLI default"
+        return f"New {args[0]} workers use {model or fallback}."
     if head == "coder":
         if args == ["off"]:
             workspace.save_setting("", "coder", "")
@@ -163,6 +194,8 @@ def run(app, text):
             return f"Coder route: {current}" if current else "Coder route off."
         if not 1 <= len(args) <= 2 or args[0] not in PROVIDERS:
             raise ValueError("Usage: /coder [claude|codex|opencode|deepseek [MODEL]|off]")
+        if args[0] in CHAT_ONLY_PROVIDERS:
+            raise ValueError(f"{args[0]} is chat-only and cannot take implementation work.")
         provider, model = args[0], args[1] if len(args) == 2 else ""
         model = "" if model == "default" else model
         workspace.check_model(project, provider, model)
@@ -196,7 +229,9 @@ def run(app, text):
         return f"Auto-compact {'off' if value == '0' else f'at {value} tokens'}."
     if head == "login":
         if not 1 <= len(args) <= 2 or args[0] not in PROVIDERS:
-            raise ValueError("Usage: /login claude|codex|opencode|deepseek [TARGET]")
+            raise ValueError("Usage: /login claude|codex|opencode|deepseek|ollama [TARGET]")
+        if args[0] == "ollama":
+            raise ValueError("Ollama needs no login; set the endpoint with /ollama-url [URL].")
         if args[0] == "deepseek":
             raise ValueError("DeepSeek uses an API key: /deepseek-key KEY")
         command = AUTH_COMMANDS[args[0]][1] + args[1:2]
@@ -240,10 +275,28 @@ def run(app, text):
         os.environ["DEEPSEEK_BASE_URL"] = url
         workspace.models.pop("deepseek", None)
         return f"DeepSeek base URL: {url}."
+    if head == "ollama-url":
+        if not args:
+            return _ollama_endpoint_report(workspace, project)
+        if len(args) != 1:
+            raise ValueError("Usage: /ollama-url [URL|default]")
+        url = args[0]
+        if url == "default":
+            workspace.save_setting("", "ollama_url", "")
+            os.environ.pop("OLLAMA_BASE_URL", None)
+            workspace.models.pop("ollama", None)
+            return _ollama_endpoint_report(workspace, project)
+        resolved, error = resolve_ollama_url(url)
+        if error:
+            raise ValueError(error)
+        workspace.save_setting("", "ollama_url", resolved)
+        os.environ["OLLAMA_BASE_URL"] = resolved
+        workspace.models.pop("ollama", None)
+        return f"Ollama endpoint: {sanitized_endpoint(resolved)}."
     if head == "test":
-        provider = args[0] if args else workspace.route(project, app.role)[0]
+        provider = args[0] if args else workspace.configured_route(project, app.role)[0]
         if len(args) > 2 or provider not in PROVIDERS:
-            raise ValueError("Usage: /test [claude|codex|opencode|deepseek] [MODEL]")
+            raise ValueError("Usage: /test [claude|codex|opencode|deepseek|ollama] [MODEL]")
         model = args[1] if len(args) == 2 else None
         app.check_provider(provider, "" if model == "default" else model)
         return f"Testing {provider}…"

@@ -9,6 +9,7 @@ import http.client
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -26,6 +27,8 @@ BASE_URL = (os.environ.get("DEEPSEEK_BASE_URL") or "https://api.deepseek.com").r
 CWD = Path.cwd()
 ROOT = CWD.resolve()
 RUNNING = None  # the bash subprocess, so a SIGTERM can reap it
+BWRAP_PROBE = None  # (usable, detail) of the Bubblewrap probe, cached for the process
+BWRAP_NOTED = False  # whether the "shell is not sandboxed" note was already shown
 
 MODEL = DEFAULT_MODEL
 ACCESS = "project"
@@ -71,15 +74,22 @@ def display(path):
         return str(path)
 
 
-def ensure_inside(path):
+def ensure_inside(path, action="write"):
     resolved = Path(path).resolve()
     if not resolved.is_relative_to(ROOT):
-        raise ValueError(f"refusing to write outside the project: {path}")
+        raise ValueError(f"refusing to {action} outside the project: {path}")
     return resolved
 
 
+def check_read_path(path):
+    """Keep read tools inside the project in read and project modes; full mode is free."""
+    if ACCESS == "full":
+        return Path(path)
+    return ensure_inside(path, "read")
+
+
 def read_file(args):
-    path = resolve(args.get("path", ""))
+    path = check_read_path(resolve(args.get("path", "")))
     try:
         text = path.read_text(errors="replace")
     except OSError as error:
@@ -133,8 +143,11 @@ def edit_file(args):
 
 
 def glob_tool(args):
+    pattern = args.get("pattern", "")
+    check_read_path(resolve(pattern))
     entries = []
-    for path in sorted(CWD.glob(args.get("pattern", ""))):
+    for path in sorted(CWD.glob(pattern)):
+        check_read_path(path)
         relative = path.relative_to(CWD)
         if ".git" in relative.parts:
             continue
@@ -152,7 +165,7 @@ def grep_tool(args):
         regex = re.compile(pattern)
     except re.error as error:
         return f"invalid regex: {error}", True
-    root = resolve(args.get("path")) if args.get("path") else CWD
+    root = check_read_path(resolve(args.get("path")) if args.get("path") else CWD)
     if not root.is_dir():
         return f"{display(root)} is not a directory", True
     file_glob = args.get("glob")
@@ -165,6 +178,10 @@ def grep_tool(args):
             if file_glob and not Path(filename).match(file_glob):
                 continue
             path = Path(dirpath) / filename
+            try:
+                check_read_path(path)  # a symlink inside the project may point outside it
+            except ValueError:
+                continue
             try:
                 raw = path.read_bytes()
             except OSError:
@@ -179,6 +196,265 @@ def grep_tool(args):
     return "\n".join(matches) or "(no matches)", False
 
 
+def bwrap_probe():
+    """Whether Bubblewrap can sandbox bash, probed once per process: (usable, detail).
+
+    detail is the bwrap path when usable, else why the shell cannot be sandboxed.
+    """
+    global BWRAP_PROBE
+    if BWRAP_PROBE is None:
+        path = shutil.which("bwrap")
+        if not path:
+            BWRAP_PROBE = (False, "bwrap not installed")
+        else:
+            try:
+                done = subprocess.run([path, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+                                       "--die-with-parent", "--", "true"], stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=10)
+                if done.returncode == 0:
+                    BWRAP_PROBE = (True, path)
+                else:
+                    lines = done.stderr.decode("utf-8", "replace").strip().splitlines()
+                    reason = lines[0] if lines else f"exit code {done.returncode}"
+                    BWRAP_PROBE = (False, f"bwrap unusable: {reason}")
+            except (OSError, subprocess.SubprocessError) as error:
+                BWRAP_PROBE = (False, f"bwrap unusable: {error}")
+    return BWRAP_PROBE
+
+
+GIT_REF_PART = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+
+
+def _plain_file(path):
+    """An existing regular file that is not itself a symlink."""
+    return not path.is_symlink() and path.is_file()
+
+
+def _real_dir(path):
+    """An existing directory that is not itself a symlink."""
+    return not path.is_symlink() and path.is_dir()
+
+
+def _dir_chain(root, *parts):
+    """ROOT/PARTS when every component is a real directory (no symlinks), else None."""
+    current = root
+    for part in parts:
+        current = current / part
+        if not _real_dir(current):
+            return None
+    return current
+
+
+def git_metadata_dirs(project):
+    """Minimal Git metadata for a verified linked worktree, else ``[]``.
+
+    A linked worktree's ``.git`` file points at ``<repo>/.git/worktrees/<name>``.
+    That pointer is trusted only when Git itself wrote the reciprocal registration:
+    ``worktrees/<name>/gitdir`` must name this project's ``.git`` file, the
+    metadata must belong to a normal working repository (``<repo>/.git`` whose
+    parent is the main checkout, never a bare or unrelated store), and the
+    checked-out branch must match the registered AgentHandler worktree path.
+    Directory shape alone grants
+    nothing; anything missing, mismatched or ambiguous fails closed with ``[]``.
+
+    Committing on that branch needs: the worktree's own
+    gitdir (index, HEAD, per-worktree logs), the shared object store, and the
+    branch's exact loose ref and reflog files. The shared config, hooks, main
+    HEAD, other refs and the main checkout stay read-only.
+    """
+    try:
+        project = Path(project).resolve()
+    except OSError:
+        return []
+    pointer = project / ".git"
+    if not _plain_file(pointer):
+        return []  # a normal repository directory, or a symlinked pointer
+    try:
+        lines = pointer.read_text(errors="replace").strip().splitlines()
+    except OSError:
+        return []
+    if len(lines) != 1 or not lines[0].startswith("gitdir:"):
+        return []
+    raw = lines[0].partition(":")[2].strip()
+    listed = Path(raw)
+    if not raw or not listed.is_absolute() or listed.is_symlink():
+        return []  # Git records the absolute metadata path for a linked worktree
+    if listed.parent.name != "worktrees" or listed.parent.parent.name != ".git":
+        return []
+    try:
+        gitdir = listed.resolve()
+        common = listed.parent.parent.resolve()
+    except OSError:
+        return []
+    if gitdir.name in ("", ".", "..") or gitdir.parent != common / "worktrees":
+        return []
+    if not (_real_dir(common) and _dir_chain(common, "worktrees") and _real_dir(gitdir)):
+        return []
+    # The metadata must belong to a normal working repository that is not inside
+    # the project (and does not contain it): the main checkout is common.parent.
+    main = common.parent
+    if (common.is_relative_to(project) or project.is_relative_to(common)
+            or main.is_relative_to(project) or main == project):
+        return []
+    if not (_real_dir(main) and _dir_chain(main, ".git")):
+        return []
+    try:
+        if (main / ".git").resolve() != common:
+            return []  # a bare or unrelated metadata store
+    except OSError:
+        return []
+    # Reciprocal registration: Git records the worktree's .git path back in the gitdir.
+    backlink = gitdir / "gitdir"
+    if not _plain_file(backlink):
+        return []  # no registration: nothing vouches for this worktree
+    try:
+        registered = Path(backlink.read_text(errors="replace").strip())
+    except OSError:
+        return []
+    if not registered.is_absolute() or registered.name != ".git":
+        return []
+    try:
+        if registered.parent.resolve() != project:
+            return []  # registered to a different worktree
+    except OSError:
+        return []
+    commondir = gitdir / "commondir"
+    if not _plain_file(commondir):
+        return []
+    try:
+        pointer_common = Path(commondir.read_text(errors="replace").strip())
+    except OSError:
+        return []
+    if not pointer_common.is_absolute():
+        pointer_common = gitdir / pointer_common
+    try:
+        if pointer_common.resolve() != common:
+            return []  # commondir does not lead back to this repository
+    except OSError:
+        return []
+    # Git's registration records a path, not a branch. Workspace.make_worktree
+    # maps <repo>-wt-<name> to ah/<name>. Never infer authority from HEAD.
+    prefix = main.name + "-wt-"
+    if not project.is_relative_to(main.parent):
+        return []
+    relative = project.relative_to(main.parent).as_posix()
+    if not relative.startswith(prefix):
+        return []
+    parts = ["ah", *relative[len(prefix):].split("/")]
+    if not all(GIT_REF_PART.fullmatch(part) and ".." not in part for part in parts):
+        return []
+    head = gitdir / "HEAD"
+    try:
+        if not _plain_file(head) or head.read_bytes() != ("ref: refs/heads/" + "/".join(parts) + "\n").encode():
+            return []
+    except OSError:
+        return []
+    refs = _dir_chain(common, "refs", "heads", *parts[:-1])
+    objects = _dir_chain(common, "objects")
+    logs = _dir_chain(common, "logs", "refs", "heads", *parts[:-1])
+    if refs is None or objects is None or logs is None:
+        return []
+    ref, log = refs / parts[-1], logs / parts[-1]
+    try:
+        if any(not _plain_file(path) or path.stat().st_nlink != 1 for path in (ref, log)):
+            return []
+        if not re.fullmatch(rb"(?:[a-f0-9]{40}|[a-f0-9]{64})\n", ref.read_bytes()):
+            return []  # never follow a symbolic ref to another branch
+    except OSError:
+        return []
+    return [gitdir, objects, ref, log]
+
+
+def shell_argv(cmd, access, project, cwd):
+    """The bash argv for a command; project mode uses Bubblewrap when it works."""
+    if access != "project" or not bwrap_probe()[0]:
+        return ["/bin/bash", "-c", cmd]
+    argv = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+            "--bind", str(project), str(project)]
+    try:
+        root = Path(project).resolve()
+    except OSError:
+        root = None
+    cache = str(Path.home() / ".cache")
+    tail = ["--bind-try", cache, cache, "--die-with-parent", "--chdir", str(cwd),
+            "bash", "-c", cmd]
+    metadata = git_metadata_dirs(project)
+    if not metadata or root is None or any(path.is_relative_to(root) for path in metadata):
+        return argv + tail
+    gitdir, objects, ref, log = metadata
+    if not (_real_dir(gitdir) and _real_dir(objects) and _plain_file(ref) and _plain_file(log)):
+        return argv + tail
+    # /tmp is masked above. Restore the read-only repository metadata for
+    # temporary checkouts before mounting the two writable host paths.
+    common = objects.parent
+    if common.is_relative_to("/tmp"):
+        argv += ["--ro-bind", str(common), str(common)]
+    for path in (gitdir, objects):
+        argv += ["--bind", str(path), str(path)]
+
+    # Both the loose ref and its log are private. Git publishes a single
+    # compare-and-swap update, generating the shared reflog under its ref lock.
+    publish = r"""
+import os, re, stat, subprocess, sys, tempfile
+from pathlib import Path
+
+gitdir, ref, log = map(Path, sys.argv[1:4])
+argv = sys.argv[4:]
+common = gitdir.parent.parent
+branch = str(ref.relative_to(common))
+
+def read_file(path, limit):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as stream:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            sys.exit('Expected regular Git metadata')
+        if limit < 0:
+            stream.seek(max(0, os.fstat(fd).st_size + limit))
+            limit = -limit
+        return stream.read(limit)
+
+def read_oid(path):
+    value = read_file(path, 66)
+    if not re.fullmatch(rb'(?:[a-f0-9]{40}|[a-f0-9]{64})\n', value):
+        sys.exit('Invalid Git ref')
+    return value
+
+def check_head():
+    expected = ('ref: ' + branch + '\n').encode()
+    if read_file(gitdir / 'HEAD', len(expected) + 1) != expected:
+        sys.exit('Worktree HEAD changed')
+
+with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
+    check_head()
+    old = read_oid(ref)
+    mounts = []
+    for path, directory in ((ref, 'refs'), (log, 'logs')):
+        private = Path(tmp) / directory
+        private.mkdir()
+        (private / path.name).write_bytes(old if path == ref else path.read_bytes())
+        mounts += ['--bind', str(private), str(path.parent)]
+        for sibling in path.parent.iterdir():
+            if sibling == path or sibling.is_symlink() or sibling.name.endswith('.lock'):
+                continue
+            if sibling.is_file() or sibling.is_dir():
+                mounts += ['--ro-bind', str(sibling), str(sibling)]
+    status = subprocess.call(argv[:-3] + mounts + argv[-3:])
+    check_head()
+    new = read_oid(Path(tmp) / 'refs' / ref.name)
+    if new != old:
+        # Only take the subject from the private log. Never replay untrusted
+        # records, identities, or ref names into the shared repository.
+        last = read_file(Path(tmp) / 'logs' / log.name, -4096).rstrip(b'\n').split(b'\n')[-1]
+        message = last.partition(b'\t')[2] if last.startswith(old.strip() + b' ' + new.strip() + b' ') else b''
+        subprocess.run(['git', '--git-dir=' + str(common), '-c', 'core.hooksPath=/dev/null',
+                        'update-ref', '--no-deref', '-m', message or 'AgentHandler publication',
+                        branch, new.strip(), old.strip()], cwd=common.parent, check=True,
+                       env={k: v for k, v in os.environ.items() if not k.startswith('GIT_')})
+    sys.exit(status)
+"""
+    return [sys.executable, "-I", "-S", "-c", publish, str(gitdir), str(ref), str(log), *argv, *tail]
+
+
 def bash_tool(args):
     command = args.get("command", "")
     if not isinstance(command, str):
@@ -187,8 +463,15 @@ def bash_tool(args):
         timeout = min(max(int(args.get("timeout") or 120), 1), 600)
     except (ValueError, TypeError):
         timeout = 120
-    global RUNNING
-    process = subprocess.Popen(["/bin/bash", "-c", command], cwd=CWD, stdin=subprocess.DEVNULL,
+    global RUNNING, BWRAP_NOTED
+    note = ""
+    if ACCESS == "project":
+        usable, detail = bwrap_probe()
+        if not usable and not BWRAP_NOTED:
+            BWRAP_NOTED = True
+            note = f"note: {detail}; shell is not sandboxed\n"
+    argv = shell_argv(command, ACCESS, ROOT, CWD)
+    process = subprocess.Popen(argv, cwd=CWD, stdin=subprocess.DEVNULL,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
     RUNNING = process
     try:
@@ -201,9 +484,9 @@ def bash_tool(args):
                 pass
             output, _ = process.communicate()
             text = output.decode("utf-8", "replace")
-            return f"{text}\ncommand timed out after {timeout}s and was killed", True
+            return note + f"{text}\ncommand timed out after {timeout}s and was killed", True
         text = output.decode("utf-8", "replace")
-        return f"{text}\nexit code {process.returncode}", process.returncode != 0
+        return note + f"{text}\nexit code {process.returncode}", process.returncode != 0
     finally:
         RUNNING = None
 
@@ -276,37 +559,72 @@ def call_api(messages, tools):
                                               "Content-Type": "application/json"})
     with urllib.request.urlopen(request, timeout=300) as response:
         text_parts, reasoning_parts, tool_calls, prompt_tokens = [], [], {}, None
-        for raw in response:
-            line = raw.decode("utf-8", "replace").strip()
-            if not line.startswith("data:"):
-                continue
-            data = line[5:].strip()
-            if data == "[DONE]":
-                break
+        emitted = set()
+        pending = []
+
+        def flush_text():
+            if pending:
+                text = "".join(pending)
+                pending.clear()
+                emit({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}})
+
+        def emit_tool(index):
+            slot = tool_calls[index]
+            if index in emitted or not slot["name"] or not slot["id"]:
+                return
+            # Another index can arrive mid-object. Every offered tool
+            # requires arguments, so an empty buffer is never a call.
             try:
-                chunk = json.loads(data)
+                args = json.loads(slot["arguments"])
             except ValueError:
-                continue
-            usage = chunk.get("usage")
-            if isinstance(usage, dict) and usage.get("prompt_tokens") is not None:
-                prompt_tokens = usage["prompt_tokens"]
-            choices = chunk.get("choices") or []
-            if not choices:
-                continue
-            delta = choices[0].get("delta") or {}
-            if delta.get("content"):
-                text_parts.append(delta["content"])
-            if delta.get("reasoning_content"):
-                reasoning_parts.append(delta["reasoning_content"])
-            for call in delta.get("tool_calls") or []:
-                slot = tool_calls.setdefault(call.get("index", 0), {"id": "", "name": "", "arguments": ""})
-                if call.get("id"):
-                    slot["id"] += call["id"]
-                function = call.get("function") or {}
-                if function.get("name"):
-                    slot["name"] += function["name"]
-                if function.get("arguments"):
-                    slot["arguments"] += function["arguments"]
+                return
+            if not isinstance(args, dict) or (slot["name"] == "bash" and "command" not in args):
+                return
+            emitted.add(index)
+            emit({"type": "assistant", "message": {"content": [{
+                "type": "tool_use", "id": slot["id"], "name": slot["name"], "input": args}]}})
+
+        try:
+            for raw in response:
+                line = raw.decode("utf-8", "replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(data)
+                except ValueError:
+                    continue
+                usage = chunk.get("usage")
+                if isinstance(usage, dict) and usage.get("prompt_tokens") is not None:
+                    prompt_tokens = usage["prompt_tokens"]
+                choices = chunk.get("choices") or []
+                if not choices:
+                    continue
+                delta = choices[0].get("delta") or {}
+                if delta.get("content"):
+                    text = delta["content"]
+                    text_parts.append(text)
+                    pending.append(text)
+                if delta.get("reasoning_content"):
+                    reasoning_parts.append(delta["reasoning_content"])
+                for call in delta.get("tool_calls") or []:
+                    flush_text()
+                    index = call.get("index", 0)
+                    slot = tool_calls.setdefault(index, {"id": "", "name": "", "arguments": ""})
+                    if call.get("id"):
+                        slot["id"] += call["id"]
+                    function = call.get("function") or {}
+                    if function.get("name"):
+                        slot["name"] += function["name"]
+                    if function.get("arguments"):
+                        slot["arguments"] += function["arguments"]
+                    emit_tool(index)
+        finally:
+            flush_text()
+        if prompt_tokens:
+            emit({"type": "assistant", "message": {"content": [], "usage": {"input_tokens": prompt_tokens}}})
     return "".join(text_parts), "".join(reasoning_parts), [tool_calls[i] for i in sorted(tool_calls)], prompt_tokens
 
 
@@ -419,13 +737,6 @@ def main():
                                            for call in calls]
             messages.append(assistant)
             parsed = [(call, *parse_arguments(call["arguments"])) for call in calls]
-            blocks = [{"type": "text", "text": text}] if text else []
-            blocks += [{"type": "tool_use", "id": call["id"], "name": call["name"],
-                        "input": args if isinstance(args, dict) else {}} for call, args, _ in parsed]
-            event = {"type": "assistant", "message": {"content": blocks}}
-            if prompt_tokens:
-                event["message"]["usage"] = {"input_tokens": prompt_tokens}
-            emit(event)
             if not calls:
                 save_messages(session_id, messages)
                 return

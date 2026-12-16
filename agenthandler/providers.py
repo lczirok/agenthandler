@@ -1,5 +1,6 @@
 """Translate agent CLI events into conversation updates."""
 
+import http.client
 import json
 import os
 from itertools import product
@@ -13,9 +14,14 @@ import time
 import urllib.error
 import urllib.request
 
+from . import config
+from .ollama import DEFAULT_BASE_URL as OLLAMA_BASE_URL
+from .ollama import opener as ollama_opener, sanitized_endpoint
+
 
 DEEPSEEK_MODELS = ("deepseek-v4-pro", "deepseek-flash")
 DEEPSEEK_BASE_URL = "https://api.deepseek.com"
+CHAT_ONLY_PROVIDERS = frozenset({"ollama"})
 
 
 AUTH_COMMANDS = {
@@ -30,7 +36,93 @@ def default_provider():
     return next((name for name in ("codex", "claude", "opencode") if shutil.which(name)), None)
 
 
+def ollama_base_url(project=None):
+    """The validated active Ollama endpoint, or None when it is unset or invalid."""
+    url, _ = config.effective_ollama_endpoint(project)
+    return url
+
+
+def _ollama_tags(base):
+    """Installed Ollama tags from /api/tags, plus the error when the endpoint is unavailable."""
+    try:
+        with ollama_opener().open(base + "/api/tags", timeout=5) as response:
+            data = json.loads(response.read())
+    except (OSError, ValueError, TypeError, AttributeError, urllib.error.URLError,
+            http.client.HTTPException) as error:
+        return [], error
+    entries = data.get("models") if isinstance(data, dict) else None
+    tags = []
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        tag = entry.get("name") or entry.get("model")
+        if isinstance(tag, str) and tag and tag not in tags:
+            tags.append(tag)
+    return tags, None
+
+
+def _ollama_error_reason(error):
+    """Short, value-free reason an Ollama discovery request failed."""
+    if isinstance(error, urllib.error.HTTPError):
+        return f"HTTP {error.code}"
+    reason = getattr(error, "reason", error)
+    text = " ".join(str(reason or error.__class__.__name__).split())
+    return text[:140] or error.__class__.__name__
+
+
+def ollama_discovery(project=None, endpoint=None):
+    """Endpoint, safe display origin, discovered tags and discovery error for Ollama."""
+    if endpoint:
+        base, config_error = config.resolve_ollama_url(endpoint)
+    else:
+        base, config_error = config.effective_ollama_endpoint(project)
+    if config_error:
+        return {"endpoint": None, "shown": "", "tags": [], "error": config_error, "config_error": True}
+    tags, error = _ollama_tags(base)
+    return {"endpoint": base, "shown": sanitized_endpoint(base), "tags": tags, "error": error,
+            "config_error": False}
+
+
+def ollama_model_error(model, known=None, project=None):
+    """Actionable reason an Ollama tag cannot be used, or '' when it is known/valid."""
+    if not model:
+        base, _ = config.effective_ollama_endpoint(project)
+        where = f" at {sanitized_endpoint(base)}" if base else ""
+        return f"No Ollama model tag selected{where}. Pick an installed tag with /model."
+    if not known:
+        info = ollama_discovery(project)
+        known = info["tags"]
+    if known:
+        if model in known:
+            return ""
+        base, _ = config.effective_ollama_endpoint(project)
+        shown = sanitized_endpoint(base) if base else "the configured Ollama endpoint"
+        sample = ", ".join(known[:8]) + (" …" if len(known) > 8 else "")
+        return (f"Unknown ollama model {model!r} at {shown}. Installed tags: {sample}. "
+                f"Pick one with /model or run `ollama pull {model}`.")
+    if info["config_error"]:
+        return f"{info['error']} Set a valid endpoint with /ollama-url [URL] or OLLAMA_BASE_URL."
+    if info["error"]:
+        return (f"Cannot verify Ollama model {model!r}: endpoint {info['shown']} is unavailable "
+                f"({_ollama_error_reason(info['error'])}). Start Ollama (ollama serve) or change "
+                "/ollama-url, then pick an installed tag with /model.")
+    return (f"Unknown ollama model {model!r} at {info['shown']}: no models installed. "
+            f"Pull it with `ollama pull {model}` or pick a tag with /model.")
+
+
 def connection_status(provider, cwd):
+    if provider == "ollama":
+        info = ollama_discovery(cwd)
+        if info["config_error"]:
+            return info["error"]
+        shown, tags = info["shown"], info["tags"]
+        if info["error"]:
+            return (f"Unavailable · {shown} · {_ollama_error_reason(info['error'])} · "
+                    "check Ollama is running and /ollama-url")
+        if not tags:
+            return f"{shown} · connected, no models installed · pull one with ollama pull TAG"
+        listed = ", ".join(tags[:3]) + (f" +{len(tags) - 3}" if len(tags) > 3 else "")
+        return f"{shown} · {listed}"
     if provider == "deepseek":
         key = os.environ.get("DEEPSEEK_API_KEY")
         if key:
@@ -68,8 +160,10 @@ def connection_status(provider, cwd):
     return output.splitlines()[0] if result.returncode == 0 and output else "Signed-in status unavailable"
 
 
-def models(provider):
+def models(provider, endpoint=None, project=None):
     """Known model IDs for the picker; empty means type one in."""
+    if provider == "ollama":
+        return ollama_discovery(project, endpoint)["tags"]
     if provider == "deepseek":
         key = os.environ.get("DEEPSEEK_API_KEY")
         if not key:
@@ -115,7 +209,17 @@ def models(provider):
 def test(provider, model, cwd):
     """Send one tiny prompt: proves the login and model actually work, not just stored credentials."""
     start = time.monotonic()
-    command_line, stdin = command(provider, model, None, "Reply with exactly: OK")
+    endpoint = None
+    if provider == "ollama":
+        try:
+            if not model:
+                model = config.project_model(cwd, "ollama")
+        except config.ConfigError as error:
+            return f"✗ {error}"
+        endpoint, error = config.effective_ollama_endpoint(cwd)
+        if error:
+            return f"✗ {error}"
+    command_line, stdin = command(provider, model, None, "Reply with exactly: OK", endpoint=endpoint)
     try:
         result = subprocess.run(command_line, cwd=cwd, input=stdin, capture_output=True, text=True, timeout=120)
     except subprocess.TimeoutExpired:
@@ -147,11 +251,12 @@ ACCESS_ARGS = {
     "opencode": {"read": [], "project": ["--auto"], "full": ["--auto"]},
     "deepseek": {"read": ["--access", "read"], "project": ["--access", "project"],
                  "full": ["--access", "full"]},
+    "ollama": {"read": [], "project": [], "full": []},  # chat-only: no tools in any mode
 }
 OPENCODE_READ_ONLY = json.dumps({"permission": {"edit": "deny", "bash": "deny", "webfetch": "allow"}})
 
 
-def command(provider, model, session, prompt, access="project"):
+def command(provider, model, session, prompt, access="project", endpoint=None):
     if provider == "demo":
         return [sys.executable, "-u", "-c", DEMO], prompt
     model_args = ["--model", model] if model else []
@@ -169,6 +274,15 @@ def command(provider, model, session, prompt, access="project"):
     if provider == "deepseek":
         args = [sys.executable, "-I", "-u", str(Path(__file__).with_name("deepseek.py")),
                 *access_args, *model_args]
+        if session:
+            args += ["--session", session]
+        return args, prompt
+    if provider == "ollama":
+        args = [sys.executable, "-I", "-u", str(Path(__file__).with_name("ollama.py"))]
+        if endpoint:
+            args += ["--endpoint", endpoint]
+        if model:
+            args += ["--model", model]
         if session:
             args += ["--session", session]
         return args, prompt
@@ -211,23 +325,114 @@ def hint(error):
     return f"{error}\nPick another with /model." if BAD_MODEL.search(error) else error
 
 
-def cli_children(command):
-    """(label, brief) for every agent CLI a shell command starts; [] when none."""
-    lexer = shlex.shlex(command.replace("\\\n", " "), posix=True, punctuation_chars="();<>|&\n")
+HEREDOC = re.compile(r"(?<!<)<<(?!<)-?\s*(['\"]?)(\w+)\1")  # << / <<- only: <<< is a here-string
+SHELL_OPERATORS = set("();<>|&\n")
+PIPELINE_OPERATORS = frozenset({"|", "|&"})
+LIST_OPERATORS = frozenset({";", ";;", "\n", "&&", "||"})
+COMMAND_BREAKS = PIPELINE_OPERATORS | LIST_OPERATORS | frozenset({"&", "(", ")", ""})
+# Everything else shlex splits out is a redirection (> >> < << <<< >& &> <& >| ...): it ends a word list
+# but not the simple command, so `cmd > log &` still backgrounds cmd.
+
+
+def strip_heredocs(command):
+    """Drop heredoc bodies, whose quotes would otherwise unbalance the shell lexing in cli_children."""
+    kept, delimiter, indented = [], None, False
+    for line in command.splitlines():
+        if delimiter is not None:  # inside a body: skip up to and including the closing delimiter
+            if (line.lstrip("\t") if indented else line) == delimiter:
+                delimiter = None
+            continue
+        kept.append(line)
+        match = HEREDOC.search(line)
+        if match:
+            indented, delimiter = match.group(0).startswith("<<-"), match.group(2)
+    return "\n".join(kept)
+
+
+def split_operators(token):
+    """The shell operators a run of operator characters stands for: shlex glues '&\\n' into one token."""
+    parts, pending = [], ""
+    for character in token:
+        if character == "\n":
+            if pending in PIPELINE_OPERATORS:
+                continue  # a newline after | only continues the pipeline on the next line
+            if pending:
+                parts.append(pending)
+                pending = ""
+            parts.append("\n")  # a newline always ends the command, whatever it is glued to
+        else:
+            pending += character
+    if pending:
+        parts.append(pending)
+    return parts
+
+
+def shell_segments(tokens):
+    """Shell words grouped per command, each with the operator token that ended it."""
+    segments, words = [], []
+    for token in tokens:
+        if set(token) <= SHELL_OPERATORS:
+            for operator in split_operators(token):
+                segments.append((words, operator))
+                words = []
+        else:
+            words.append(token)
+    segments.append((words, ""))
+    return segments
+
+
+def shell_commands(segments):
+    """(indices, terminator) per simple command, joining the pieces a redirection split apart."""
+    commands = []
+    for index, (_, terminator) in enumerate(segments):
+        if commands and commands[-1][1] not in COMMAND_BREAKS:
+            commands[-1][0].append(index)
+            commands[-1][1] = terminator
+        else:
+            commands.append([[index], terminator])
+    return commands
+
+
+def background_segments(segments):
+    """Indices of the commands the shell starts asynchronously.
+
+    A pipeline ending in & runs every member in the background, and so does the whole of a ( ... ) &
+    subshell. Commands the shell waits for (; && || | at the end, a newline, nothing at all) report a
+    real outcome, so their exit status says something about the CLI they launched.
+    """
+    background, frames = set(), [{"pipeline": [], "group": []}]
+    for indices, terminator in shell_commands(segments):
+        frame = frames[-1]
+        frame["pipeline"] += indices
+        frame["group"] += indices
+        if terminator == "(":
+            frames.append({"pipeline": [], "group": []})
+        elif terminator == ")":
+            if len(frames) > 1:  # the subshell is one member of whatever waits for it
+                inner = frames.pop()
+                frames[-1]["pipeline"] += inner["group"]
+                frames[-1]["group"] += inner["group"]
+        elif terminator == "&":
+            background.update(frame["pipeline"])
+            frame["pipeline"] = []
+        elif terminator in LIST_OPERATORS:
+            frame["pipeline"] = []
+    return background
+
+
+def cli_launches(command):
+    """(label, brief, backgrounded) for every agent CLI a shell command starts; [] when none."""
+    lexer = shlex.shlex(strip_heredocs(command).replace("\\\n", " "), posix=True, punctuation_chars="();<>|&\n")
     lexer.whitespace, lexer.whitespace_split = " \t\r", True
     try:
         tokens = list(lexer)
     except ValueError:  # unbalanced quotes
         return []
-    segments = [[]]
-    for token in tokens:
-        if set(token) <= set("();<>|&\n"):
-            segments.append([])
-        else:
-            segments[-1].append(token)
+    segments = shell_segments(tokens)
+    background = background_segments(segments)
     frames = []  # open loops: (var, values); var None is a while/until (one pass, no substitution)
     found = []
-    for words in segments:
+    for index, (words, _) in enumerate(segments):
         while words and words[0] in ("do", "then", "else", "{"):
             words = words[1:]
         if words and words[0] == "for" and len(words) >= 4 and words[2] == "in":
@@ -244,6 +449,8 @@ def cli_children(command):
         if not words:
             continue
         program, args = words[0].rsplit("/", 1)[-1], words[1:]
+        if any(arg in ("--help", "-h", "--version", "-V") for arg in args):
+            continue  # asking a CLI about itself, not starting a sub-agent
         if not (program == "opencode" and "run" in args or program == "codex" and "exec" in args
                 or program == "claude" and ("-p" in args or "--print" in args)):
             continue
@@ -258,8 +465,13 @@ def cli_children(command):
             for (var, _), value in zip(frames, combo):
                 if var is not None:
                     text = text.replace(f"${var}", value).replace(f"${{{var}}}", value)
-            found.append((label, text))
+            found.append((label, text, index in background))
     return found
+
+
+def cli_children(command):
+    """(label, brief) for every agent CLI a shell command starts; [] when none."""
+    return [(label, brief) for label, brief, _ in cli_launches(command)]
 
 
 def child(call_id, label=None, brief="", status=None, result=""):
@@ -279,15 +491,36 @@ def block_text(content):
     return content if isinstance(content, str) else ""
 
 
-def agent_child(name, args):
-    """(label, brief) list for a shell or native sub-agent tool call; [] when none."""
+BACKGROUND_CALLS = {}  # Claude tool call ids that only launched a CLI in the background, oldest first
+BACKGROUND_CALLS_LIMIT = 200
+
+
+def remember_background_call(call_id):
+    """Remember a tool call whose result will only report that the launching shell returned."""
+    if not call_id:
+        return
+    BACKGROUND_CALLS[call_id] = True
+    while len(BACKGROUND_CALLS) > BACKGROUND_CALLS_LIMIT:
+        BACKGROUND_CALLS.pop(next(iter(BACKGROUND_CALLS)))
+
+
+def child_launches(name, args):
+    """(label, brief, backgrounded) for a shell or native sub-agent tool call; [] when none."""
     args = args if isinstance(args, dict) else {}
     if name in ("Agent", "Task", "task", "subagent"):
         kind = args.get("subagent_type") or args.get("agent") or str(args.get("model") or "").rsplit("/", 1)[-1]
-        return [(f"Agent: {kind or args.get('description') or 'sub-agent'}", args.get("prompt", ""))]
+        return [(f"Agent: {kind or args.get('description') or 'sub-agent'}", args.get("prompt", ""),
+                 bool(args.get("run_in_background")))]
     if name in ("Bash", "shell", "bash") and isinstance(args.get("command"), str):
-        return cli_children(args["command"])
+        found = cli_launches(args["command"])
+        return [(label, brief, background or bool(args.get("run_in_background")))
+                for label, brief, background in found]
     return []
+
+
+def agent_child(name, args):
+    """(label, brief) list for a shell or native sub-agent tool call; [] when none."""
+    return [(label, brief) for label, brief, _ in child_launches(name, args)]
 
 
 def child_events(event):
@@ -300,13 +533,19 @@ def child_events(event):
         for block in content if isinstance(content, list) else []:
             if block.get("type") == "tool_use":
                 call_id = block.get("id")
-                for i, (label, brief) in enumerate(agent_child(block.get("name"), block.get("input"))):
+                launches = child_launches(block.get("name"), block.get("input"))
+                if any(background for _, _, background in launches):
+                    remember_background_call(call_id)
+                for i, (label, brief, _) in enumerate(launches):
                     yield child(call_id if i == 0 else f"{call_id}#{i}", label, brief)
             elif block.get("type") == "tool_result":
                 extra = event.get("tool_use_result")
                 extra = extra if isinstance(extra, dict) else {}
                 if extra.get("isAsync") or extra.get("backgroundTaskId"):
                     continue  # only launched; a task_notification says when it ends
+                background = BACKGROUND_CALLS.pop(block.get("tool_use_id"), False)
+                if background and not block.get("is_error"):
+                    continue  # the shell exited, not the CLI it started: outcome still unknown
                 yield child(block.get("tool_use_id"), status="error" if block.get("is_error") else "ok",
                             result=block_text(extra.get("content") or block.get("content")))
     elif kind == "system" and event.get("subtype") == "task_notification" and event.get("tool_use_id"):
@@ -315,26 +554,26 @@ def child_events(event):
     elif kind == "tool_use":  # OpenCode reports a tool once, when it has ended
         part = event.get("part", {})
         state = part.get("state") or {}
-        found = agent_child(part.get("tool"), state.get("input"))
+        found = child_launches(part.get("tool"), state.get("input"))
         if found:
             exit_code = ((state.get("metadata") or {}).get("metadata") or {}).get("exit")
             failed = state.get("status") == "error" or exit_code not in (None, 0)
             call_id = part.get("id") or part.get("callID")
-            for i, (label, brief) in enumerate(found):
+            for i, (label, brief, background) in enumerate(found):
                 yield child(call_id if i == 0 else f"{call_id}#{i}", label, brief,
-                            status="error" if failed else "ok",
+                            status=None if background else "error" if failed else "ok",
                             result=state.get("output") or state.get("error"))
     elif kind in ("item.started", "item.completed"):
         item = event.get("item", {})
         if item.get("type") == "command_execution":
-            found = cli_children(shell_command(item.get("command") or ""))
+            found = cli_launches(shell_command(item.get("command") or ""))
             if found:
                 done = kind == "item.completed"
                 call_id = item.get("id")
-                for i, (label, brief) in enumerate(found):
+                for i, (label, brief, background) in enumerate(found):
                     yield child(call_id if i == 0 else f"{call_id}#{i}", label, brief,
                                 status=("ok" if item.get("exit_code") == 0 else "error")
-                                if done else None, result=item.get("aggregated_output"))
+                                if done and not background else None, result=item.get("aggregated_output"))
         elif item.get("type") == "collab_tool_call" and item.get("tool") == "spawn_agent":
             # Codex says neither the brief nor when the sub-agent ends; it closes with the parent's turn.
             yield child(item.get("id"), "Codex sub-agent", item.get("prompt"),

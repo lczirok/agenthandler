@@ -12,7 +12,8 @@ from unittest import mock
 from textual.widgets import Input, Markdown, Tree
 
 from . import commands
-from .__main__ import AgentHandler, Chat, Confirm, ContextMenu, FolderPicker, MessageBox, ProjectPicker, ProjectScreen, Settings, TasksScreen, context_label
+from .__main__ import (AgentHandler, Chat, Confirm, ContextMenu, FolderPicker, MessageBox, ProjectPicker,
+                       ProjectScreen, Settings, TasksScreen, child_label, context_label)
 from .providers import events
 from .workspace import Workspace
 
@@ -23,6 +24,12 @@ async def settle(app, pilot, done):
         if done():
             return
     raise AssertionError("timed out")
+
+
+def tree_nodes(node):
+    yield node
+    for child in node.children:
+        yield from tree_nodes(child)
 
 
 class DemoFlow(unittest.IsolatedAsyncioTestCase):
@@ -45,6 +52,27 @@ class DemoFlow(unittest.IsolatedAsyncioTestCase):
                 await pilot.press("l", "o", "f", "f", "enter")
                 self.assertEqual(workspace.setting("", "deepseek_key"), "")
                 self.assertNotIn("DEEPSEEK_API_KEY", os.environ)
+
+    async def test_ollama_settings_endpoint(self):
+        workspace = Workspace(":memory:", demo=True)
+        self.addCleanup(workspace.close)
+        app = AgentHandler(workspace, [Path.cwd()])
+        with mock.patch.dict(os.environ, {}, clear=False):
+            for key in ("OLLAMA_BASE_URL", "OLLAMA_HOST"):
+                os.environ.pop(key, None)
+            async with app.run_test(size=(120, 35)) as pilot:
+                await pilot.press("f3", "down", "down", "down", "down", "l")
+                field = app.screen.query_one(Input)
+                self.assertFalse(field.password)
+                self.assertEqual(field.value, "")
+                await pilot.press("escape")
+                await pilot.press("l", *"http://127.0.0.1:19999", "enter")
+                self.assertIsInstance(app.screen, Settings)
+                self.assertEqual(workspace.setting("", "ollama_url"), "http://127.0.0.1:19999")
+                self.assertEqual(os.environ.get("OLLAMA_BASE_URL"), "http://127.0.0.1:19999")
+                await pilot.press("l", *"default", "enter")
+                self.assertEqual(workspace.setting("", "ollama_url"), "")
+                self.assertNotIn("OLLAMA_BASE_URL", os.environ)
 
     async def test_long_chat_paging_switching_and_retention(self):
         project = Path(tempfile.mkdtemp())
@@ -250,6 +278,8 @@ class DemoFlow(unittest.IsolatedAsyncioTestCase):
                 await pilot.press("enter")  # back to the list
                 app.save_screenshot("project.svg", str(project))
                 await pilot.press("escape")
+                await pilot.pause(0.2)
+                await pilot.press("ctrl+k")  # unfold the compact knowledge line
                 await pilot.pause(0.2)
                 sidebar = str(app.query_one("#knowledge").render())
                 self.assertIn("demo-skill", sidebar)
@@ -723,6 +753,291 @@ class DemoFlow(unittest.IsolatedAsyncioTestCase):
         finally:
             workspace.close()
 
+    async def test_hierarchical_sidebar_rendering_siblings_and_selection(self):
+        project = Path(tempfile.mkdtemp())
+        workspace = Workspace(":memory:", demo=True)
+        self.addCleanup(workspace.close)
+        workspace.add_workers(project, [("worker", "claude", ""), ("sib", "codex", ""),
+                                        ("sub", "deepseek", ""), ("sub2", "deepseek", ""),
+                                        ("deep", "claude", "")])
+        parents = {"worker": "coordinator", "sib": "coordinator", "sub": "worker",
+                   "sub2": "worker", "deep": "sub"}
+        # One-argument hooks match the planned parallel backend shape; the app tolerates both forms.
+        workspace.parent_of = lambda name: parents.get(name)
+        workspace.branch_owner = lambda name: "coordinator"
+        workspace.delegation_requests = lambda: []
+        app = AgentHandler(workspace, [project])
+        async with app.run_test(size=(140, 40)) as pilot:
+            await pilot.pause(0.5)
+            coordinator = app.nodes[project, "coordinator"]
+            self.assertEqual(list(app.nodes[project, None].children), [coordinator])
+            self.assertEqual([node.data for node in coordinator.children],
+                             [(project, "sib"), (project, "worker")])
+            worker = app.nodes[project, "worker"]
+            self.assertEqual([node.data for node in worker.children],
+                             [(project, "sub"), (project, "sub2")])
+            sub = app.nodes[project, "sub"]
+            self.assertEqual([node.data for node in sub.children], [(project, "deep")])
+            self.assertIn("deep", str(app.nodes[project, "deep"].label))
+            self.assertIn("claude", str(app.nodes[project, "deep"].label))
+            self.assertGreater(app.nodes[project, "deep"].line, worker.line)
+            self.assertGreater(worker.line, coordinator.line)
+            self.assertLess(app.nodes[project, "sib"].line, worker.line)
+
+            tree = app.query_one(Tree)
+            tree.select_node(app.nodes[project, "deep"])
+            await pilot.pause(0.3)
+            self.assertEqual((app.role, app.child, app.shown), ("deep", None, (project, "deep")))
+            self.assertIn("deep", str(app.query_one("#header").render()))
+            self.assertIn((project, "deep"), app.chats)
+
+            tree.select_node(app.nodes[project, "sub2"])
+            await pilot.pause(0.3)
+            self.assertEqual((app.role, app.child), ("sub2", None))
+
+    async def test_delegation_request_rows_are_read_only_and_track_status(self):
+        project = Path(tempfile.mkdtemp())
+        workspace = Workspace(":memory:", demo=True)
+        self.addCleanup(workspace.close)
+        workspace.add_workers(project, [("worker", "claude", "")])
+        requests = [
+            {"id": 1, "requester": "worker", "owner": "worker", "worker": "pending-kid",
+             "status": "pending", "task": "Check parser", "provider": "deepseek",
+             "model": "deepseek-v4-pro"},
+            {"id": 2, "requester": "worker", "owner": "worker", "worker": "denied-kid",
+             "status": "rejected", "task": "Run deploy", "provider": "claude", "model": ""},
+            {"id": 3, "requester": "coordinator", "owner": "worker", "worker": "root-kid",
+             "status": "pending", "task": "Root task", "provider": "codex", "model": "gpt-x"},
+            {"id": 4, "requester": "worker", "owner": "worker", "worker": "approved-kid",
+             "status": "approved", "task": "Already running", "provider": "codex", "model": ""},
+        ]
+        workspace.parent_of = lambda name: "coordinator"
+        workspace.branch_owner = lambda name: name
+        workspace.delegation_requests = lambda: requests
+        app = AgentHandler(workspace, [project])
+        async with app.run_test(size=(140, 40)) as pilot:
+            await pilot.pause(0.5)
+            tree = app.query_one(Tree)
+            requests_nodes = {node.data[3]: node for node in tree_nodes(tree.root)
+                              if isinstance(node.data, tuple) and len(node.data) >= 4
+                              and node.data[2] == "request"}
+            self.assertEqual(set(requests_nodes), {1, 2, 3})
+            self.assertNotIn("pending-kid", workspace.agents(project))
+            self.assertEqual(requests_nodes[1].parent, app.nodes[project, "worker"])
+            self.assertEqual(requests_nodes[2].parent, app.nodes[project, "worker"])
+            self.assertEqual(requests_nodes[3].parent, app.nodes[project, "coordinator"])
+            pending = str(requests_nodes[1].label)
+            rejected = str(requests_nodes[2].label)
+            self.assertIn("pending-kid", pending)
+            self.assertIn("pending", pending)
+            self.assertIn("deepseek / deepseek-v4-pro", pending)
+            self.assertIn("Check parser", pending)
+            self.assertIn("denied-kid", rejected)
+            self.assertIn("rejected", rejected)
+            self.assertIn("claude / default", rejected)
+
+            tree.select_node(requests_nodes[1])
+            await pilot.pause(0.3)
+            self.assertEqual((app.role, app.child, app.shown), ("worker", None, (project, "worker")))
+            self.assertNotIn((project, "pending-kid"), app.chats)
+            self.assertNotIn((project, "denied-kid"), app.chats)
+            self.assertEqual(workspace.history(project, "pending-kid"), [])
+
+            requests[1]["status"] = "approved"  # approved requests leave the pending/rejected rows
+            requests[0]["status"] = "rejected"
+            app.tick()
+            await pilot.pause(0.3)
+            labels = {node.data[3]: str(node.label) for node in tree_nodes(tree.root)
+                      if isinstance(node.data, tuple) and len(node.data) >= 4 and node.data[2] == "request"}
+            self.assertNotIn(2, labels)
+            self.assertIn("rejected", labels[1])
+            self.assertIn("pending-kid", labels[1])
+
+    async def test_hierarchy_guards_cycles_and_missing_parents(self):
+        project = Path(tempfile.mkdtemp())
+        workspace = Workspace(":memory:", demo=True)
+        self.addCleanup(workspace.close)
+        workspace.add_workers(project, [("a", "codex", ""), ("b", "codex", ""),
+                                        ("orphan", "codex", ""), ("wanted", "codex", "")])
+        workspace.parent_of = lambda name: {"a": "b", "b": "a", "orphan": "ghost"}.get(name)
+        workspace.branch_owner = lambda name: "wanted" if name == "orphan" else name
+        workspace.delegation_requests = lambda: []
+        app = AgentHandler(workspace, [project])
+        async with app.run_test(size=(140, 40)) as pilot:
+            await pilot.pause(0.5)
+            tree = app.query_one(Tree)
+            managed = [node.data for node in tree_nodes(tree.root)
+                       if isinstance(node.data, tuple) and len(node.data) == 2 and node.data[1] is not None]
+            self.assertEqual(sorted(managed), sorted((project, name) for name in workspace.agents(project)))
+            self.assertEqual(len(managed), len(set(managed)))
+            self.assertEqual(app.nodes[project, "orphan"].parent, app.nodes[project, "wanted"])
+            self.assertNotIn((project, "ghost"), app.nodes)
+            self.assertEqual(app.nodes[project, "coordinator"].parent, app.nodes[project, None])
+
+    async def test_clean_stopped_agents_mixed_states_and_project_isolation(self):
+        project, other = Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp())
+        workspace = Workspace(":memory:", demo=True)
+        self.addCleanup(workspace.close)
+        workspace.add_workers(project, [
+            ("done-worker", "claude", ""), ("failed-worker", "codex", ""),
+            ("runner", "claude", ""), ("queued", "codex", ""), ("ready", "claude", ""),
+            ("parent", "claude", ""), ("active-child", "codex", ""),
+            ("nest-parent", "claude", ""), ("nest-kid", "codex", ""),
+            ("approver", "claude", ""),
+        ])
+        workspace.add(project, "done-worker", "Done-worker", "finished")
+        workspace.save_setting(project, "worktree:done-worker", str(project / "wt-done"))
+        workspace.add(project, "failed-worker", "Error", "failed turn")
+        workspace.add(project, "queued", "Queued", "finished")
+        workspace.pending[project, "queued"].append(("You", "queued message"))
+        workspace.add(project, "parent", "Parent", "finished")
+        workspace.active[project, "runner"] = ("demo", "")
+        workspace.active[project, "active-child"] = ("demo", "")
+        workspace.add(project, "nest-parent", "Nest-parent", "finished")
+        workspace.add(project, "nest-kid", "Nest-kid", "finished")
+        workspace.add(project, "approver", "Approver", "finished")
+        workspace._set_parent(project, "active-child", "parent")
+        workspace._set_parent(project, "nest-parent", "coordinator")
+        workspace._set_parent(project, "nest-kid", "nest-parent")
+        with workspace.db:
+            workspace.db.execute(
+                "INSERT INTO approvals(project, requester, owner, worker, status, task, provider, model, created) "
+                "VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?)",
+                (str(project), "approver", "approver", "approval-kid", "needs approval",
+                 "deepseek", "deepseek-v4-pro", 1.0))
+
+        done_task = workspace.add_task(project, "Done task")
+        workspace.update_task(project, done_task, status="done")
+        workspace.add_task(project, "Open task")
+        active_task = workspace.add_task(project, "Active task")
+        workspace.update_task(project, active_task, status="in-progress")
+
+        for role, call_id, status in (
+            ("done-worker", "j-ok", "ok"), ("done-worker", "j-err", "error"),
+            ("done-worker", "j-unknown", "unknown"), ("runner", "j-run-ok", "ok"),
+        ):
+            workspace.child(project, role, {"id": call_id, "label": call_id, "brief": ""})
+            workspace.child(project, role, {"id": call_id, "status": status, "result": ""})
+        workspace.child(project, "runner", {"id": "j-run", "label": "j-run", "brief": ""})
+
+        # Another project's matching state must stay untouched.
+        workspace.add_workers(other, [("keep-done", "claude", "")])
+        workspace.add(other, "keep-done", "Keep-done", "finished")
+        other_task = workspace.add_task(other, "Other done")
+        workspace.update_task(other, other_task, status="done")
+        workspace.child(other, "keep-done", {"id": "keep-job", "label": "keep", "brief": ""})
+        workspace.child(other, "keep-done", {"id": "keep-job", "status": "ok", "result": ""})
+
+        app = AgentHandler(workspace, [project, other])
+        async with app.run_test(size=(140, 40)) as pilot:
+            await pilot.pause(0.4)
+            self.assertIn("/clean stopped-agents ", [text for text, _ in commands.candidates(app, "/clean")])
+            self.assertTrue(commands.ready("/clean stopped-agents"))
+            self.assertFalse(commands.ready("/clean"))
+            self.assertFalse(commands.ready("/clean s"))
+            self.assertFalse(commands.ready("/clean x"))
+            self.assertTrue(commands.ready("/interrupt"))
+            self.assertTrue(commands.ready("/agents"))
+            self.assertEqual(commands.options(app, "clean", []),
+                             [("stopped-agents", "close stopped workers and clear finished tasks and jobs")])
+
+            app.select(project, "done-worker")
+            await pilot.pause(0.2)
+            before_agents = workspace.agents(project)
+            before_tasks = [row[1:] for row in workspace.tasks(project)]
+            for bad in ("/clean", "/clean nope", "/clean stopped-agents extra"):
+                with self.assertRaises(ValueError):
+                    commands.run(app, bad)
+                self.assertEqual((workspace.agents(project), app.role), (before_agents, "done-worker"))
+                self.assertEqual([row[1:] for row in workspace.tasks(project)], before_tasks)
+
+            result = commands.run(app, "/clean stopped-agents")
+            await pilot.pause(0.4)
+            self.assertIn("closed 4 worker(s)", result)
+            self.assertIn("cleared 1 done task(s)", result)
+            self.assertIn("removed 3 finished job(s)", result)
+            self.assertEqual(app.role, "coordinator")  # selected removed worker returns to coordinator
+            self.assertEqual(app.project, project)
+            agents = workspace.agents(project)
+            for closed in ("done-worker", "failed-worker", "nest-parent", "nest-kid"):
+                self.assertNotIn(closed, agents)
+                self.assertNotIn((project, closed), app.nodes)
+            for kept in ("coordinator", "runner", "queued", "ready", "parent",
+                         "active-child", "approver"):
+                self.assertIn(kept, agents)
+            self.assertEqual(workspace.pending[project, "queued"][0], ("You", "queued message"))
+            self.assertIn((project, "runner"), workspace.active)
+            self.assertIn((project, "active-child"), workspace.active)
+            self.assertEqual(workspace.history(project, "done-worker"), [("Done-worker", "finished")])
+            self.assertEqual(workspace.history(project, "nest-kid"), [("Nest-kid", "finished")])
+            self.assertEqual(workspace.setting(project, "worktree:done-worker"), str(project / "wt-done"))
+
+            tasks = {row[2]: row[1] for row in workspace.tasks(project)}
+            self.assertEqual(tasks, {"Open task": "open", "Active task": "in-progress"})
+            children = {row[0] for row in workspace.db.execute(
+                "SELECT call_id FROM children WHERE project=?", (str(project),))}
+            self.assertEqual(children, {"j-unknown", "j-run"})
+            approval = workspace.db.execute(
+                "SELECT status FROM approvals WHERE project=? AND requester='approver'", (str(project),)).fetchone()
+            self.assertEqual(approval[0], "pending")
+
+            self.assertEqual(workspace.agents(other), ["coordinator", "keep-done"])
+            self.assertEqual([(row[1], row[2]) for row in workspace.tasks(other)], [("done", "Other done")])
+            self.assertEqual({row[0] for row in workspace.db.execute(
+                "SELECT call_id FROM children WHERE project=?", (str(other),))}, {"keep-job"})
+
+            tree = app.query_one(Tree)
+            node_keys = {node.data for node in tree_nodes(tree.root) if isinstance(node.data, tuple)}
+            self.assertNotIn((project, "done-worker"), node_keys)
+            self.assertIn((project, "coordinator"), node_keys)
+
+            again = commands.run(app, "/clean stopped-agents")
+            await pilot.pause(0.2)
+            self.assertIn("closed 0 worker(s)", again)
+            self.assertIn("cleared 0 done task(s)", again)
+            self.assertIn("removed 0 finished job(s)", again)
+            self.assertEqual(workspace.agents(project), agents)
+
+            field = app.query_one("#message", MessageBox)
+            field.value = "/clean bogus"
+            await pilot.press("enter")
+            await pilot.pause(0.2)
+            self.assertEqual(field.value, "/clean bogus")  # invalid args keep the text and change nothing
+            self.assertEqual(workspace.agents(project), agents)
+
+    async def test_incomplete_clean_enter_only_completes(self):
+        project = Path(tempfile.mkdtemp())
+        workspace = Workspace(":memory:", demo=True)
+        self.addCleanup(workspace.close)
+        workspace.add_workers(project, [("done-worker", "claude", "")])
+        workspace.add(project, "done-worker", "Done-worker", "finished")
+        task = workspace.add_task(project, "Done task")
+        workspace.update_task(project, task, status="done")
+        app = AgentHandler(workspace, [project])
+        async with app.run_test(size=(140, 40)) as pilot:
+            await pilot.pause(0.3)
+            field = app.query_one("#message", MessageBox)
+            with mock.patch.object(app, "clean_stopped_agents", wraps=app.clean_stopped_agents) as clean:
+                for partial in ("/clean", "/clean s", "/clean x"):
+                    field.value = partial
+                    await pilot.pause(0.1)
+                    await pilot.press("enter")
+                    await pilot.pause(0.2)
+                    # Incomplete or inexact commands only complete or stay, never run.
+                    self.assertIn(field.value, ("/clean stopped-agents ", partial))
+                    clean.assert_not_called()
+                    self.assertIn("done-worker", workspace.agents(project))
+                    self.assertEqual([(row[1], row[2]) for row in workspace.tasks(project)],
+                                     [("done", "Done task")])
+
+                field.value = "/clean stopped-agents"
+                await pilot.pause(0.1)
+                await pilot.press("enter")  # the exact command runs
+                await pilot.pause(0.2)
+                clean.assert_called_once_with(project)
+                self.assertNotIn("done-worker", workspace.agents(project))
+                self.assertEqual(workspace.tasks(project), [])
+
     async def test_sidebar_selection(self):
         project = Path(tempfile.mkdtemp())
         workspace = Workspace(":memory:", demo=True)
@@ -1068,6 +1383,61 @@ class DemoFlow(unittest.IsolatedAsyncioTestCase):
         finally:
             workspace.close()
 
+    async def test_project_knowledge_folds_expands_and_remembers(self):
+        project, other = Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp())
+        (project / "AGENTS.md").write_text("# Rules\n")
+        workspace = Workspace(":memory:", demo=True)
+        self.addCleanup(workspace.close)
+        app = AgentHandler(workspace, [project, other])
+        async with app.run_test(size=(120, 35)) as pilot:
+            await pilot.pause(0.2)
+            widget = app.query_one("#knowledge")
+            folded = str(widget.render())
+            self.assertIn("Project knowledge", folded)
+            self.assertNotIn("AGENTS.md", folded)
+            self.assertEqual(len(folded.strip().splitlines()), 1)
+
+            await pilot.press("ctrl+k")
+            await pilot.pause(0.1)
+            self.assertFalse(app.knowledge_folded)
+            self.assertEqual(workspace.setting(project, "knowledge_folded"), "0")
+            expanded = str(widget.render())
+            self.assertIn("AGENTS.md", expanded)
+            self.assertIn("Skills:", expanded)
+            self.assertGreater(len(expanded.strip().splitlines()), 1)
+
+            await pilot.click("#knowledge")
+            await pilot.pause(0.1)
+            self.assertTrue(app.knowledge_folded)
+            self.assertEqual(workspace.setting(project, "knowledge_folded"), "1")
+            self.assertEqual(len(str(widget.render()).strip().splitlines()), 1)
+
+            await pilot.press("ctrl+k")  # remember expanded for this project
+            app.select(other, "coordinator")
+            await pilot.pause(0.1)
+            self.assertTrue(app.knowledge_folded)  # the other project still has the default folded state
+            app.select(project, "coordinator")
+            await pilot.pause(0.1)
+            self.assertFalse(app.knowledge_folded)
+            self.assertIn("AGENTS.md", str(widget.render()))
+
+        restarted = AgentHandler(workspace, [project])
+        async with restarted.run_test(size=(120, 35)) as pilot:
+            await pilot.pause(0.2)
+            self.assertFalse(restarted.knowledge_folded)
+            self.assertIn("AGENTS.md", str(restarted.query_one("#knowledge").render()))
+            await pilot.press("ctrl+k")
+            await pilot.pause(0.1)
+            self.assertTrue(restarted.knowledge_folded)
+            self.assertEqual(workspace.setting(project, "knowledge_folded"), "1")
+            await pilot.press("f4")
+            self.assertIsInstance(restarted.screen, ProjectScreen)
+        restarted_again = AgentHandler(workspace, [project])
+        async with restarted_again.run_test(size=(120, 35)) as pilot:
+            await pilot.pause(0.2)
+            self.assertTrue(restarted_again.knowledge_folded)
+            self.assertEqual(len(str(restarted_again.query_one("#knowledge").render()).strip().splitlines()), 1)
+
 
 class MarkdownTest(unittest.TestCase):
     def test_only_real_urls_become_links(self):
@@ -1097,6 +1467,16 @@ class ChildWorkspaceTest(unittest.TestCase):
         rows = workspace.children(project, "helper")
         self.assertEqual([row[3] for row in rows], ["ok", "ok", "ok", "ok"])
         self.assertEqual([row[1] for row in rows], ["deepseek-flash"] * 4)
+
+    def test_child_label_displays_unknown_outcome_distinctly(self):
+        unknown = child_label((1, "helper", "brief", "unknown", "", 0, 1))
+        failed = child_label((1, "helper", "brief", "error", "boom", 0, 1))
+        done = child_label((1, "helper", "brief", "ok", "ok", 0, 1))
+        self.assertIn("?", unknown.plain)
+        self.assertNotIn("✗", unknown.plain)
+        self.assertNotIn("✓", unknown.plain)
+        self.assertIn("✗", failed.plain)
+        self.assertIn("✓", done.plain)
 
 
 if __name__ == "__main__":

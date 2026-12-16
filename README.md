@@ -81,7 +81,7 @@ agenthandler /path/to/project /path/to/another-project
 
 Press **F3**, select a provider, then:
 
-- **L** opens a masked API key field for DeepSeek or signs in with the other providers.
+- **L** opens a masked API key field for DeepSeek, an endpoint field for Ollama, or signs in with the other providers.
 - **R** refreshes the sign-in status (account, plan, stored keys).
 - **T** sends one tiny real prompt. This is the check that access actually works.
 - **M** picks the default model: Claude aliases, any model your OpenCode lists, or a typed
@@ -110,13 +110,87 @@ stronger model. `/deepseek-key` with no argument shows the masked key, and `/dee
 off` clears it. Running DeepSeek through OpenCode (`opencode` with `deepseek/...` models)
 still works as the fallback.
 
+## Ollama (local chat)
+
+Ollama is available as a first-class local chat provider. It is **chat-only**: it has no
+file, shell or tool access, so it cannot edit code or run commands. It talks to
+`http://127.0.0.1:11434` by default with no API key and no cloud fallback. Press **F3**,
+select **ollama**, press **L** to change the endpoint if needed, press **M** to pick an
+installed tag (discovered from Ollama's `/api/tags`, e.g. the exact Qwen 4 tag), and press
+**T** to test it.
+
+```sh
+/ollama-url http://127.0.0.1:11434   # or export OLLAMA_BASE_URL
+/ollama-url http://proxy:8080/ollama # a reverse proxy may add a path prefix
+/ollama-url default                 # back to loopback (or $OLLAMA_HOST if set)
+/provider ollama qwen4:latest        # switch the selected agent to an exact tag
+/default ollama qwen4:latest         # default model for new ollama workers
+/new chat ollama qwen4:latest        # start a direct chat on Ollama
+```
+
+Use an `http://` or `https://` endpoint with a hostname, an optional port, and an
+optional reverse proxy path prefix. AgentHandler rejects credentials, query strings,
+and fragments and shows the scheme, host, and port in endpoint status. `OLLAMA_HOST`
+also accepts a bare `host:port`. A pasted endpoint ending in `/v1` or `/api` is
+normalized to its base so chat and model discovery do not double the API path.
+
+Ollama workers are chat-only and are marked that way in the coordinator prompt. Ordinary
+chat delegation works; delegation items that explicitly require tools (for example
+`"requires": "tools"`, `"isolation"`, or `"repo"`) are refused for chat-only providers
+with a message to use a tool-capable provider. A missing tag, an empty model library,
+and an unreachable endpoint get separate diagnostics that name the configured endpoint.
+
+Local Ollama history is kept separately from DeepSeek state under
+`$XDG_STATE_HOME/agenthandler/ollama/`.
+
+### Project configuration (`.agenthandler.yaml`)
+
+The declarative project config lives in the project root, hidden like the legacy
+`.agenthandler.json` file. `.agenthandler.yaml` takes precedence over
+`.agenthandler.json` (still read as a fallback when no YAML exists). It is a
+defaults layer: explicit database settings from coordinator/coder choices, `/default`,
+`/provider`, `/model` and `/ollama-url` still win.
+
+```yaml
+# /path/to/project/.agenthandler.yaml
+ollama:
+  endpoint: http://127.0.0.1:11575
+  model: qwen4:latest
+  server:
+    models: /run/media/laci/Small-disk/CityLife/adult-game-ai/ollama-models
+    noprune: true
+    no_cloud: true
+```
+
+- **Client settings:** `ollama.endpoint` drives model discovery (`/api/tags`),
+  connection status, `/test` and the chat subprocess, which also receives the
+  configured model and endpoint explicitly so no shell export is needed.
+  `ollama.model` is the project default for Ollama routes when no database model
+  override is set. Explicit `OLLAMA_BASE_URL` or the saved global `/ollama-url`
+  setting overrides the YAML endpoint; `OLLAMA_HOST` is used only when neither is
+  present.
+- **Server settings:** when `ollama.server` is present for a loopback endpoint,
+  launching AgentHandler with the project (or opening it later) checks the endpoint
+  and, if it is not reachable, starts `ollama serve` detached with `OLLAMA_HOST`
+  from `endpoint`, `OLLAMA_MODELS` from `server.models`, and optional
+  `OLLAMA_NOPRUNE=1` / `OLLAMA_NO_CLOUD=1`. An existing listener is reused, not
+  restarted, and non-loopback endpoints are never launched locally.
+- Optional server keys include `binary`, `startup_timeout`, `noprune` and
+  `no_cloud`. Role defaults such as a `coordinator:` mapping remain supported in
+  the same YAML file as in the legacy JSON schema.
+
+The YAML reader is a small built-in subset (nested mappings, simple lists,
+scalars, comments) so AgentHandler keeps Textual as its only runtime dependency.
+
 ## Working with agents
 
 - **Delegation.** Workers appear when the coordinator submits its delegation. They use the
   default models unless it names one, keep their provider and model, and are reused by
   name. A model the provider's CLI does not list is refused (anything is allowed while the
-  list is unknown). The coordinator does only instant work itself and hands longer jobs to
-  workers. `skills/background-delegation` is the same rule as a skill for plain Claude Code
+  list is unknown, except for Ollama tags, which must resolve to an installed tag or a clear
+  endpoint diagnostic). Chat-only workers are marked in the roster and reject tool-requiring
+  routes. The coordinator does only instant work itself and hands longer jobs to workers.
+  `skills/background-delegation` is the same rule as a skill for plain Claude Code
   or Codex sessions: link it into `~/.claude/skills` or `~/.codex/skills`.
 - **Direct chats.** F5 or `/new NAME` starts an agent you talk to yourself. Messages to a
   busy agent queue in order; the working line shows the run time, latest step and queue
@@ -205,15 +279,16 @@ Type `/` in the message box for a list of every command: **↑/↓** move, **Ent
 | `/merge NAME` | Merge worktree worker NAME's branch `ah/NAME` into the selected repository's current branch |
 | `/close [NAME\|all]` | Close a worker (default: the selected one) or every worker; chat history is kept |
 | `/model ID` | Switch the selected agent's model (`default` = CLI default) |
-| `/provider NAME [MODEL]` | Switch the selected agent to claude, codex, opencode or deepseek; it gets the recent conversation |
+| `/provider NAME [MODEL]` | Switch the selected agent to claude, codex, opencode, deepseek or ollama; it gets the recent conversation |
 | `/default PROVIDER [MODEL]` | Model new workers get for that provider |
 | `/coder [PROVIDER MODEL\|off]` | Route implementation work in all projects to a cheaper model; `off` clears it |
 | `/deepseek-key [KEY\|off]` | Set the DeepSeek API key (stored, shown masked); `off` clears it |
 | `/deepseek-url [URL\|default]` | DeepSeek API base URL for a proxy; `default` resets it |
+| `/ollama-url [URL\|default]` | Ollama endpoint URL (default `http://127.0.0.1:11434`); `default` resets it |
 | `/clear [NAME]` | Start a fresh session for the selected agent (or NAME); chat history is kept |
 | `/compact [NAME]` | Summarize the conversation, then start a fresh session with the summary |
 | `/autocompact TOKENS\|off` | Auto-compact when an agent's context passes TOKENS (default 150000) |
-| `/login PROVIDER [TARGET]` | Sign in, then run a test call. DeepSeek uses `/deepseek-key` instead |
+| `/login PROVIDER [TARGET]` | Sign in, then run a test call. DeepSeek uses `/deepseek-key` and Ollama needs no login |
 | `/test [PROVIDER] [MODEL]` | Send one tiny real prompt to check access (default: the selected agent's model) |
 | `/permissions read\|project\|full` | What agents may do in this project without asking |
 | `/skill add PATH-OR-GIT-URL` | Copy every skill found there into the library and load it here |
@@ -249,9 +324,10 @@ Type `/` in the message box for a list of every command: **↑/↓** move, **Ent
 ## Data and limits
 
 Transcripts, session IDs and settings are in SQLite under `$XDG_STATE_HOME/agenthandler/`
-(default `~/.local/state/agenthandler/`). Older per-project `.agenthandler.json` routes are
-still read as fallback defaults. Settings shows costs reported by OpenCode; billing
-reconciliation and subscription quota meters are not done yet.
+(default `~/.local/state/agenthandler/`). Per-project `.agenthandler.yaml` (or the older
+`.agenthandler.json` fallback) supplies declarative route and local Ollama client/server
+defaults; explicit SQLite settings keep precedence. Settings shows costs reported by
+OpenCode; billing reconciliation and subscription quota meters are not done yet.
 
 ## Development
 

@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 
@@ -20,11 +21,12 @@ from textual.screen import ModalScreen, Screen
 from textual.widgets import (DataTable, DirectoryTree, Footer, Input, Markdown, OptionList, Static,
                              TabbedContent, TabPane, TextArea, Tree)
 
-from . import commands, knowledge
-from .providers import AUTH_COMMANDS, connection_status, models, test
+from . import commands, config, knowledge
+from .providers import AUTH_COMMANDS, OLLAMA_BASE_URL, connection_status, models, test
 from .workspace import DELEGATION, TASKS, PROVIDERS, Workspace
 
-STATES = {"running": ("●", "yellow"), "done": ("✓", "green"), "failed": ("✗", "red"), "ready": ("○", "dim")}
+STATES = {"running": ("●", "yellow"), "done": ("✓", "green"), "failed": ("✗", "red"),
+          "unknown": ("?", "dim"), "ready": ("○", "dim")}
 AUTHORS = {"You": "bold cyan", "Coordinator": "bold magenta", "Error": "bold red", "Delegated": "bold blue"}
 
 
@@ -303,10 +305,61 @@ def agent_label(workspace, project, role, marked=False):
 
 def child_label(row):
     _, label, _, status, _, started, ended = row
-    icon, style = STATES["running" if status == "running" else "done" if status == "ok" else "failed"]
+    state = {"running": "running", "ok": "done", "error": "failed"}.get(status, "unknown")
+    icon, style = STATES[state]
     elapsed = int(time.time() - started)
     return Text.assemble(("↳ ", "dim"), label, (f" {icon}", style),
                          (f" {elapsed // 60}m {elapsed % 60:02d}s" if status == "running" else "", "yellow"))
+
+
+REQUEST_MARKER = "request"
+TERMINAL_CHILD_STATUSES = {"ok", "error", "failed", "done", "success", "completed", "cancelled", "canceled"}
+
+
+def is_managed_agent(data):
+    """A real agent row: (project, role). The project row has role None."""
+    return isinstance(data, tuple) and len(data) == 2 and data[1] is not None
+
+
+def is_external_child(data):
+    """An observed CLI sub-agent row: (project, parent_role, child_id)."""
+    return isinstance(data, tuple) and len(data) == 3
+
+
+def is_request(data):
+    """A pending or rejected delegation request row."""
+    return isinstance(data, tuple) and len(data) >= 4 and data[2] == REQUEST_MARKER
+
+
+def request_label(request):
+    """One pending or rejected delegation request, shown read-only under its requester."""
+    status = str(request.get("status") or "pending").strip().lower()
+    pending = status.startswith("pending")
+    icon, style = ("…", "yellow") if pending else ("✗", "red")
+    worker = str(request.get("worker") or "?")
+    provider = str(request.get("provider") or "")
+    model = str(request.get("model") or "")
+    route = f"{provider} / {model or 'default'}" if provider else ""
+    task = " ".join(str(request.get("task") or "").split())
+    if len(task) > 48:
+        task = task[:47] + "…"
+    return Text.assemble((f"{icon} ", style), (worker, "bold"), (f"  {status}", style),
+                         (f"  {route}" if route else "", "dim"), (f"  {task}" if task else "", "dim"))
+
+
+def workspace_call(workspace, method, calls, default=None):
+    """Call a workspace hook if this checkout has it, trying both project-style signatures."""
+    function = getattr(workspace, method, None)
+    if not callable(function):
+        return default
+    for args in calls:
+        try:
+            return function(*args)
+        except TypeError:
+            continue  # a parallel unit test may supply the one-argument form
+        except (KeyError, ValueError, AttributeError, OSError):
+            return default
+    return default
 
 
 def project_label(workspace, project):
@@ -344,7 +397,7 @@ class Settings(ModalScreen):
         self.query_one(DataTable).add_columns("Provider", "Default model", "Connection", "Test call")
         self.action_check()
         if not self.workspace.demo:
-            self.models = {name: self.workspace.pool.submit(models, name) for name in PROVIDERS}
+            self.models = {name: self.workspace.fetch_models(self.project, name) for name in PROVIDERS}
         self.render_rows()
         self.set_interval(0.5, self.render_rows)
 
@@ -368,7 +421,10 @@ class Settings(ModalScreen):
                 status = "No key · L to add API key"
             tested = self.tests.get(name)
             result = "T to test" if tested is None else tested.result() if tested.done() else "Testing…"
-            table.add_row(name, self.workspace.setting(self.project, f"model:{name}") or "CLI default", status,
+            default = self.workspace.default_model(self.project, name)
+            if name == "ollama" and not default:
+                default = "Select tag (M)"
+            table.add_row(name, default or "CLI default", status,
                           Text(result, "green" if result.startswith("✓") else "red" if result.startswith("✗") else "dim"))
         table.move_cursor(row=row)
         cost = self.workspace.cost(self.project)
@@ -387,7 +443,7 @@ class Settings(ModalScreen):
             return self.notify("Start without --demo to test providers.")
         name = self.provider
         self.tests[name] = self.workspace.pool.submit(
-            test, name, self.workspace.setting(self.project, f"model:{name}"), self.project)
+            test, name, self.workspace.default_model(self.project, name), self.project)
 
     def edit(self, kind, value, placeholder):
         self.editing = kind
@@ -401,11 +457,13 @@ class Settings(ModalScreen):
         if known:
             picker = self.query_one(OptionList)
             picker.clear_options()
-            picker.add_options(["CLI default", *known, "Custom…"])
+            choices = [*known, "Custom…"] if self.provider == "ollama" else ["CLI default", *known, "Custom…"]
+            picker.add_options(choices)
             picker.display = True
             return picker.focus()
-        self.edit("model", self.workspace.setting(self.project, f"model:{self.provider}"),
-                  f"Default {self.provider} model (blank = CLI default)")
+        placeholder = ("Ollama model tag (e.g. qwen4:latest)" if self.provider == "ollama"
+                       else f"Default {self.provider} model (blank = CLI default)")
+        self.edit("model", self.workspace.default_model(self.project, self.provider), placeholder)
 
     def action_add_project(self):
         self.edit("project", "", "Project folder path")
@@ -414,7 +472,8 @@ class Settings(ModalScreen):
         event.option_list.display = False
         choice = str(event.option.prompt)
         if choice == "Custom…":
-            return self.edit("model", "", f"{self.provider} model ID")
+            placeholder = "Ollama model tag" if self.provider == "ollama" else f"{self.provider} model ID"
+            return self.edit("model", "", placeholder)
         self.workspace.save_setting(self.project, f"model:{self.provider}", "" if choice == "CLI default" else choice)
         self.notify(f"{self.provider} default: {choice}. Press T to test it.")
         self.query_one(DataTable).focus()
@@ -436,9 +495,11 @@ class Settings(ModalScreen):
         self.render_rows()
 
     def action_coordinator(self):
+        model = self.workspace.default_model(self.project, self.provider)
+        if self.provider == "ollama" and not model:
+            return self.notify("Pick an Ollama model tag first (M).", severity="warning")
         try:
-            self.workspace.set_route(self.project, "coordinator", self.provider,
-                                     self.workspace.setting(self.project, f"model:{self.provider}"))
+            self.workspace.set_route(self.project, "coordinator", self.provider, model)
         except ValueError as error:
             return self.notify(str(error), severity="warning")
         self.notify(f"Coordinator now uses {self.provider}.")
@@ -449,8 +510,26 @@ class Settings(ModalScreen):
             prompt = NamePrompt("DeepSeek API key for all projects · type off to clear", password=True)
             self.app.push_screen(prompt, self.save_deepseek_key)
             return
+        if self.provider == "ollama":
+            prompt = NamePrompt(f"Ollama endpoint for all projects · type default for {OLLAMA_BASE_URL}")
+            self.app.push_screen(prompt, self.save_ollama_url)
+            return
         self.app.run_login(self.provider, AUTH_COMMANDS[self.provider][1])
         self.action_check()
+
+    def save_ollama_url(self, url):
+        if not url:
+            return
+        try:
+            message = commands.run(self.app, f"/ollama-url {url}")
+        except ValueError as error:
+            return self.notify(str(error), severity="error")
+        self.tests.pop("ollama", None)
+        if not self.workspace.demo:
+            self.checks["ollama"] = self.workspace.pool.submit(connection_status, "ollama", self.project)
+            self.models["ollama"] = self.workspace.fetch_models(self.project, "ollama")
+        self.render_rows()
+        self.notify(message)
 
     def save_deepseek_key(self, key):
         if not key:
@@ -870,7 +949,11 @@ class AgentTree(Tree):
 
     def action_collapse_or_parent(self):
         node = self.cursor_node
-        if node is not None and node.is_expanded and node.children:
+        # Coordinator is the agent-tree root under its project row; Left goes to the project (as before)
+        # instead of folding the whole tree away.
+        coordinator = (node is not None and isinstance(node.data, tuple)
+                       and len(node.data) == 2 and node.data[1] == "coordinator")
+        if node is not None and node.is_expanded and node.children and not coordinator:
             node.collapse()
         else:
             self.action_cursor_parent()
@@ -974,6 +1057,7 @@ class AgentHandler(App):
         Binding("f8", "interrupt", "Interrupt"),
         Binding("f9", "close", "Close agent"),
         Binding("ctrl+t", "mark", "Mark"),
+        Binding("ctrl+k", "fold_knowledge", "Fold knowledge", priority=True),
         Binding("escape", "clear_marks", show=False),
         Binding("ctrl+o", "sidebar", "Sidebar"),
         Binding("up", "hint(-1)", show=False),
@@ -988,10 +1072,12 @@ class AgentHandler(App):
         self.workspace, self.projects = workspace, projects
         self.project, self.role = projects[0], "coordinator"
         self.child, self.shown = None, None  # selected sub-agent row id; key of the chat on screen
-        self.nodes, self.chats, self.completions = {}, {}, []
+        self.nodes, self.request_nodes, self.chats, self.completions = {}, {}, {}, []
         self.marks = set()  # (project, worker) pairs picked for closing together
         self.task_seen, self.task_noticed = {}, {}  # per project: changes looked at; (changes, blink until)
         self.anchor = self.range_end = None  # where a Shift range starts, and where Shift+arrows left it
+        self.knowledge_folded = True  # default collapsed; restored from the project setting on mount/select
+        self.knowledge_view = None
 
     def compose(self) -> ComposeResult:
         with Horizontal():
@@ -1015,10 +1101,12 @@ class AgentHandler(App):
         self.query_one(Tree).show_root = False
         self.query_one("#hints", OptionList).can_focus = False  # typing stays in the message box
         self.set_interval(0.2, self.tick)
+        self.set_interval(1, self.workspace.supervise)
         self.set_interval(3, self.refresh_knowledge)
         for project in self.projects:
             self.load_builtin_skills(project)
         self.select(self.project, self.role)
+        self.restore_knowledge_folded(self.project)
         self.refresh_knowledge()
         for provider in PROVIDERS:
             self.model_list(provider)  # prefetch so /model lists models at once
@@ -1031,6 +1119,10 @@ class AgentHandler(App):
             with self.workspace.db:
                 self.workspace.db.execute("DELETE FROM settings WHERE project='' AND name=?", (f"closed:{path}",))
             self.load_builtin_skills(path)
+            if not self.workspace.demo:
+                problem = config.ensure_ollama_server(path)
+                if problem:
+                    self.notify(problem, severity="warning", timeout=10)
         self.select(path, "coordinator")
 
     def load_builtin_skills(self, project):
@@ -1078,11 +1170,27 @@ class AgentHandler(App):
     def drop_agent(self, project, name):
         self.workspace.close_agent(project, name)
         self.marks.discard((project, name))
-        self.nodes.pop((project, name)).remove()
+        node = self.nodes.pop((project, name), None)
         if chat := self.chats.pop((project, name), None):
             chat.remove()
+        if node is not None:
+            # A removed parent's managed descendants are re-parented by tick(); only prune a leaf subtree now.
+            if not any(is_managed_agent(child.data) for child in node.children):
+                doomed = self.subtree_ids(node)
+                for key in [key for key, request in self.request_nodes.items() if id(request) in doomed]:
+                    del self.request_nodes[key]
+                node.remove()
         if path := self.workspace.worktree(project, name):
             self.offer_worktree_removal(project, name, path)
+
+    @staticmethod
+    def subtree_ids(node):
+        found, stack = {id(node)}, list(node.children)
+        while stack:
+            child = stack.pop()
+            found.add(id(child))
+            stack.extend(child.children)
+        return found
 
     def offer_worktree_removal(self, project, name, path):
         def remove():
@@ -1125,6 +1233,118 @@ class AgentHandler(App):
             return self.notify(f"{project.name} has no workers to close.")
         self.close_agents(project, names, f"Close all {len(names)} workers in {project.name}?")
 
+    def clean_stopped_agents(self, project):
+        """Close stopped workers and clear done tasks/finished observed jobs for PROJECT only.
+
+        Active or queued workers, the coordinator, unresolved unknown jobs, open tasks, pending
+        approvals and workers with live descendants are left untouched. Chats and worktrees stay.
+        """
+        workspace = self.workspace
+        closed, tasks_cleared, jobs_cleared = [], 0, 0
+
+        def pending_approval_names():
+            try:
+                rows = workspace.db.execute(
+                    "SELECT requester, owner, worker FROM approvals WHERE project=? AND status='pending'",
+                    (str(project),)).fetchall()
+            except Exception:
+                return set()
+            names = set()
+            for row in rows:
+                for value in row:
+                    if isinstance(value, str) and value:
+                        names.add(value)
+            return names
+
+        def descendants_of(role, roles):
+            child_map = self.hierarchy(project, roles)
+            found, stack = set(), list(child_map.get(role, []))
+            while stack:
+                child = stack.pop()
+                if child in found:
+                    continue
+                found.add(child)
+                stack.extend(child_map.get(child, []))
+            return found
+
+        def eligible(name):
+            roles = workspace.agents(project)
+            if name == "coordinator" or name not in roles:
+                return False
+            if (project, name) in workspace.active:
+                return False
+            if workspace.pending.get((project, name)):
+                return False
+            if workspace.status(project, name) not in ("done", "failed"):
+                return False
+            if descendants_of(name, roles):
+                return False
+            if name in pending_approval_names():
+                return False
+            return True
+
+        roles = workspace.agents(project)
+        child_map = self.hierarchy(project, roles)
+        order, seen = [], set()
+
+        def walk(role):
+            if role in seen:
+                return
+            seen.add(role)
+            for child in child_map.get(role, []):
+                walk(child)
+            order.append(role)
+
+        walk("coordinator")
+        for role in roles:
+            walk(role)
+
+        for name in order:  # deepest descendants first, so nested stopped workers go before their parents
+            if name == "coordinator" or not eligible(name):
+                continue
+            workspace.close_agent(project, name)  # existing close semantics: halt, remove from sidebar, keep chat
+            closed.append(name)
+            self.marks.discard((project, name))
+            self.nodes.pop((project, name), None)
+            for key in [key for key in self.chats if key[:2] == (project, name)]:
+                chat = self.chats.pop(key)
+                if chat is not None:
+                    chat.remove()
+
+        for row in workspace.tasks(project):
+            task_id, status = row[0], row[1]
+            if status != "done":
+                continue
+            current = workspace.task(project, task_id)
+            if current is None or current[1] != "done":  # recheck immediately before deleting
+                continue
+            workspace.delete_task(project, task_id)
+            tasks_cleared += 1
+
+        try:
+            child_rows = workspace.db.execute(
+                "SELECT id, status FROM children WHERE project=?", (str(project),)).fetchall()
+        except Exception:
+            child_rows = []
+        for child_id, status in child_rows:
+            if status not in TERMINAL_CHILD_STATUSES:
+                continue
+            current = workspace.db.execute("SELECT status FROM children WHERE project=? AND id=?",
+                                           (str(project), child_id)).fetchone()
+            if current is None or current[0] not in TERMINAL_CHILD_STATUSES:
+                continue  # recheck immediately: never delete running or unknown jobs
+            with workspace.db:
+                cursor = workspace.db.execute("DELETE FROM children WHERE project=? AND id=? AND status=?",
+                                              (str(project), child_id, current[0]))
+            jobs_cleared += max(0, cursor.rowcount)
+
+        if self.project == project and (self.role in closed or self.role not in workspace.agents(project)):
+            self.select(project, "coordinator")
+        else:
+            self.tick()
+        return (f"Cleaned {project.name}: closed {len(closed)} worker(s), "
+                f"cleared {tasks_cleared} done task(s), removed {jobs_cleared} finished job(s).")
+
     def action_close(self):
         if isinstance(self.screen, ModalScreen):
             return
@@ -1150,9 +1370,21 @@ class AgentHandler(App):
         self.tick()
 
     def agent_keys(self, project):
-        """(project, role) of its agents in sidebar order; the coordinator is first."""
-        node = self.nodes[project, None]
-        return [leaf.data for leaf in node.children]
+        """(project, role) of its managed agents in sidebar tree order; the coordinator is first."""
+        root = self.nodes.get((project, "coordinator")) or self.nodes.get((project, None))
+        keys, seen = [], set()
+
+        def visit(node):
+            data = node.data
+            if is_managed_agent(data) and data[0] == project and data not in seen:
+                seen.add(data)
+                keys.append(data)
+            for child in node.children:
+                visit(child)
+
+        if root is not None:
+            visit(root)
+        return keys
 
     def mark_range(self, project, start, end):
         """Make the selection in PROJECT the workers from START to END."""
@@ -1175,6 +1407,8 @@ class AgentHandler(App):
             return tree.action_cursor_down() if step > 0 else tree.action_cursor_up()
         project, role = node.data[:2]  # a sub-agent counts as its parent
         keys, key = self.agent_keys(project), (project, role)
+        if key not in keys:
+            return
         end = keys[max(0, min(len(keys) - 1, keys.index(key) + step))]
         if key != self.range_end:  # the cursor was moved: a new range starts here
             self.anchor = key
@@ -1241,6 +1475,8 @@ class AgentHandler(App):
             self.nodes.pop((project, None)).remove()  # its agent nodes go with it
             for key in [key for key in self.nodes if key[0] == project]:
                 del self.nodes[key]
+            for key in [key for key in self.request_nodes if key[0] == project]:
+                del self.request_nodes[key]
             for key in [key for key in self.chats if key[0] == project]:
                 self.chats.pop(key).remove()
             self.select(self.projects[0], "coordinator")
@@ -1251,7 +1487,7 @@ class AgentHandler(App):
             close()
 
     def show_menu(self, node, at=None):
-        if len(node.data) == 3:  # sub-agents are read-only
+        if len(node.data) != 2:  # observed sub-agents and requests are read-only
             return
         project, role = node.data
         self.select(project, role or "coordinator")
@@ -1288,6 +1524,20 @@ class AgentHandler(App):
                 if event.button == 1:
                     return self.click_node(node, event)
                 self.show_menu(node, (event.screen_x, event.screen_y))
+        elif event.widget is not None and event.widget.id == "knowledge" and event.button == 1:
+            event.stop()
+            self.toggle_knowledge()
+
+    def restore_knowledge_folded(self, project):
+        self.knowledge_folded = self.workspace.setting(project, "knowledge_folded") != "0"
+
+    def toggle_knowledge(self):
+        self.knowledge_folded = not self.knowledge_folded
+        self.workspace.save_setting(self.project, "knowledge_folded", "1" if self.knowledge_folded else "0")
+        self.refresh_knowledge()
+
+    def action_fold_knowledge(self):
+        self.toggle_knowledge()
 
     def refresh_knowledge(self):
         if not self.is_running:
@@ -1298,20 +1548,46 @@ class AgentHandler(App):
         found = knowledge.skills(project)
         loaded = [skill["name"] for skill in found if skill["state"] in ("loaded", "in repo")]
         globals_ = sum(skill["state"].startswith("global") for skill in found)
-        self.query_one("#knowledge", Static).update(Text.assemble(
+        self.knowledge_text = Text.assemble(
             ("Project knowledge  ", "bold"), ("F4\n", "dim"), *files,
-            f"Skills: {', '.join(loaded) if loaded else 'none loaded'}", (f"  +{globals_} global", "dim")))
+            f"Skills: {', '.join(loaded) if loaded else 'none loaded'}", (f"  +{globals_} global", "dim"))
+        if self.knowledge_folded:
+            present = sum((project / name).is_file() for name in knowledge.FILES)
+            view = Text.assemble(("▸ ", "dim"), ("Project knowledge", "bold"),
+                                 (f" · {present + len(loaded)} loaded  ", ""), ("(F4)", "dim"))
+        else:
+            view = self.knowledge_text
+        if view != self.knowledge_view:
+            self.knowledge_view = view
+            self.query_one("#knowledge", Static).update(view)
 
     def select(self, project, role, child=None):
         changed = project != self.project
         self.project, self.role, self.child = project, role, child
-        if not child:
+        if child is None:
             self.anchor = project, role
         if changed:
+            self.restore_knowledge_folded(project)
             self.refresh_knowledge()
         self.tick()
-        node = self.nodes[project, role]
-        self.query_one(Tree).move_cursor(next((leaf for leaf in node.children if leaf.data[2] == child), node))
+        node = self.nodes.get((project, role))
+        if node is None:
+            return
+        target = node
+        if child is not None:
+            target = next((leaf for leaf in node.children
+                           if is_external_child(leaf.data) and leaf.data[2] == child), node)
+        self.query_one(Tree).move_cursor(target)
+
+    def select_requester(self, project, role):
+        """A pending/rejected request row has no chat of its own; keep its requester's chat on screen."""
+        changed = project != self.project
+        self.project, self.role, self.child = project, role, None
+        self.anchor = project, role
+        if changed:
+            self.restore_knowledge_folded(project)
+            self.refresh_knowledge()
+        self.tick()
 
     def set_node_label(self, node, label):
         """Set a sidebar row's label only when it changed.
@@ -1332,32 +1608,202 @@ class AgentHandler(App):
         for project in self.projects:
             if (project, None) not in self.nodes:
                 self.nodes[project, None] = tree.root.add("", data=(project, None), expand=True)
-            parent = self.nodes[project, None]
-            self.set_node_label(parent, project_label(self.workspace, project))
-            for role in self.workspace.agents(project):
-                if (project, role) not in self.nodes:
-                    self.nodes[project, role] = parent.add_leaf("", data=(project, role))
-                self.set_node_label(self.nodes[project, role],
-                                    agent_label(self.workspace, project, role, (project, role) in self.marks))
-                self.show_children(project, role)
+            self.reconcile_project(project)
         self.show_badge()
         self.render_chat()
 
-    def show_children(self, project, role):
-        """Sub-agents as leaves under the agent that started them."""
-        node = self.nodes[project, role]
-        rows = {row[0]: row for row in self.workspace.children(project, role)}
-        for leaf in list(node.children):
-            if leaf.data[2] not in rows:
-                leaf.remove()
-        leaves = {leaf.data[2]: leaf for leaf in node.children}
-        if rows and not node.allow_expand:
-            node.allow_expand = True
-            node.expand()
-        for child, row in rows.items():
-            leaf = leaves.get(child) or node.add_leaf("", data=None)
-            leaf.data = (project, role, child)  # the role changes on rename
-            self.set_node_label(leaf, child_label(row))
+    def hierarchy(self, project, roles):
+        """Parent -> ordered managed children, tolerating missing/legacy hooks and bad parents."""
+        role_set = set(roles)
+        parents = {"coordinator": None}
+        for role in roles:
+            if role == "coordinator":
+                continue
+            parent = workspace_call(self.workspace, "parent_of", [(project, role), (role,)], default=None)
+            if not isinstance(parent, str) or parent not in role_set or parent == role:
+                owner = workspace_call(self.workspace, "branch_owner", [(project, role), (role,)], default=None)
+                parent = owner if isinstance(owner, str) and owner in role_set and owner != role else "coordinator"
+            parents[role] = parent
+        # Break any parent cycle or chain into a missing parent by falling back to the branch owner/root.
+        for _ in range(len(roles) + 1):
+            changed = False
+            for role in roles:
+                current, seen = role, set()
+                while current != "coordinator" and current in role_set:
+                    if current in seen:
+                        owner = workspace_call(self.workspace, "branch_owner", [(project, current), (current,)],
+                                               default=None)
+                        fallback = owner if (isinstance(owner, str) and owner in role_set
+                                             and owner not in seen and owner != current) else "coordinator"
+                        if parents.get(current) != fallback:
+                            parents[current] = fallback
+                            changed = True
+                        break
+                    seen.add(current)
+                    current = parents.get(current, "coordinator")
+            if not changed:
+                break
+        child_roles = {role: [] for role in roles}
+        for role in roles:
+            if role == "coordinator":
+                continue
+            parent = parents.get(role)
+            if parent not in child_roles or parent == role:
+                parent = "coordinator"
+            child_roles[parent].append(role)
+        return child_roles
+
+    def pending_requests(self, project):
+        """Pending and rejected delegation requests for PROJECT, tolerant of an absent backend hook."""
+        raw = workspace_call(self.workspace, "delegation_requests", [(project,), ()], default=[])
+        if isinstance(raw, dict):
+            raw = list(raw.values())
+        try:
+            raw = list(raw or [])
+        except TypeError:
+            return []
+        requests = []
+        for request in raw:
+            if not isinstance(request, dict):
+                continue
+            req_project = request.get("project")
+            if req_project is not None and str(req_project) != str(project):
+                continue
+            status = str(request.get("status") or "pending").strip().lower()
+            if status.startswith("pending") or status == "rejected":
+                requests.append(request)
+        return requests
+
+    def reconcile_project(self, project):
+        project_node = self.nodes[project, None]
+        self.set_node_label(project_node, project_label(self.workspace, project))
+        roles = list(dict.fromkeys(self.workspace.agents(project)))
+        if "coordinator" not in roles:
+            roles.insert(0, "coordinator")
+        role_set = set(roles)
+        child_roles = self.hierarchy(project, roles)
+        # Keep existing siblings where they already sit (renames and late additions don't reshuffle the tree).
+        for role in roles:
+            parent_node = self.nodes.get((project, role))
+            if parent_node is None:
+                continue
+            positions = {child.data[1]: index for index, child in enumerate(parent_node.children)
+                         if is_managed_agent(child.data)}
+            wanted = child_roles.get(role, [])
+            existing = sorted((name for name in wanted if name in positions), key=positions.__getitem__)
+            child_roles[role] = existing + [name for name in wanted if name not in positions]
+
+        order = []
+
+        def ensure(role, parent_node):
+            node = self.nodes.get((project, role))
+            if node is None:
+                node = parent_node.add_leaf("", data=(project, role))
+                self.nodes[project, role] = node
+            elif node.data != (project, role):
+                node.data = (project, role)
+            order.append(role)
+            for child_role in child_roles.get(role, []):
+                ensure(child_role, node)
+            return node
+
+        coordinator_node = ensure("coordinator", project_node)
+        for role in order:
+            self.set_node_label(self.nodes[project, role],
+                                agent_label(self.workspace, project, role, (project, role) in self.marks))
+
+        desired_requests, desired_request_keys = {}, set()
+        for index, request in enumerate(self.pending_requests(project)):
+            requester = request.get("requester")
+            if not isinstance(requester, str) or requester not in role_set:
+                requester = "coordinator"
+            request_id = request.get("id")
+            if request_id is None:
+                request_id = (request.get("worker"), request.get("task"), index)
+            key = (project, request_id)
+            try:
+                hash(key)
+            except TypeError:
+                key = (project, f"request-{index}")
+            if key in desired_request_keys:
+                continue
+            data = (project, requester, REQUEST_MARKER, request_id)
+            node = self.request_nodes.get(key)
+            if node is None:
+                node = self.request_nodes[key] = self.nodes[project, requester].add_leaf("", data=data)
+            elif node.data != data:
+                node.data = data
+            self.set_node_label(node, request_label(request))
+            desired_requests.setdefault(requester, []).append(node)
+            desired_request_keys.add(key)
+
+        external = {}
+        for role in order:
+            node = self.nodes[project, role]
+            existing = {child.data[2]: child for child in node.children if is_external_child(child.data)}
+            leaves = []
+            for row in self.workspace.children(project, role):
+                child_id = row[0]
+                leaf = existing.get(child_id)
+                if leaf is None:
+                    leaf = node.add_leaf("", data=(project, role, child_id))
+                else:
+                    leaf.data = (project, role, child_id)  # the parent role changes on rename
+                self.set_node_label(leaf, child_label(row))
+                leaves.append(leaf)
+            external[role] = leaves
+
+        desired = {project_node: [coordinator_node]}
+        for role in order:
+            node = self.nodes[project, role]
+            desired[node] = ([self.nodes[project, child_role] for child_role in child_roles.get(role, [])]
+                             + desired_requests.get(role, []) + external.get(role, []))
+        self.apply_structure(desired)
+        for key in [key for key in self.request_nodes if key[0] == project and key not in desired_request_keys]:
+            del self.request_nodes[key]
+        for key in [key for key in self.nodes if key[0] == project and key[1] not in (None, *role_set)]:
+            del self.nodes[key]
+
+    def apply_structure(self, desired):
+        """Move/reorder/remove tree nodes to match DESIRED while keeping stable node objects intact."""
+        tree = self.query_one(Tree)
+        desired_ids = {id(node) for nodes in desired.values() for node in nodes}
+        changed = False
+        for parent_node, nodes in desired.items():
+            for node in nodes:
+                old = node.parent
+                if old is not parent_node:
+                    if old is not None:
+                        try:
+                            old._children.remove(node)
+                        except ValueError:
+                            pass
+                        old._updates += 1
+                    node._parent = parent_node
+                    parent_node._children.append(node)
+                    parent_node._updates += 1
+                    changed = True
+        for parent_node, nodes in desired.items():
+            keep = {id(node) for node in nodes}
+            for child in list(parent_node.children):
+                if id(child) not in keep and id(child) not in desired_ids:
+                    child.remove()
+                    changed = True
+        for parent_node, nodes in desired.items():
+            if list(parent_node._children) != nodes:
+                parent_node._children[:] = nodes
+                parent_node._updates += 1
+                changed = True
+            for node in nodes:
+                if node.parent is not parent_node:
+                    node._parent = parent_node
+                    changed = True
+            if nodes and not parent_node.allow_expand:
+                parent_node.allow_expand = True
+                parent_node.expand()
+                changed = True
+        if changed:
+            tree._invalidate()
 
     def show_chat(self, key, items):
         self.shown = key
@@ -1472,15 +1918,22 @@ class AgentHandler(App):
             self.notify(f"Could not open {path}: {error}", severity="error", markup=False)
 
     def on_tree_node_selected(self, event):
-        project, role, *child = event.node.data
-        self.select(project, role or "coordinator", *child)
+        data = event.node.data
+        if data is None:
+            return
+        project, role = data[:2]
+        if is_request(data):
+            return self.select_requester(project, role)
+        child = data[2] if is_external_child(data) else None
+        self.select(project, role or "coordinator", child)
 
     def send(self, field):
         text = field.value.strip()
         if not text:
             return
         if self.completions:
-            return self.pick(self.query_one("#hints", OptionList).highlighted or 0, run=True)
+            index = self.query_one("#hints", OptionList).highlighted or 0
+            return self.pick(index, run=commands.ready(text))
         if text.startswith("/"):
             try:
                 message = commands.run(self, text)
@@ -1547,7 +2000,7 @@ class AgentHandler(App):
 
     def model_list(self, provider):
         # The list arrives in the background; redraw the hints when it does.
-        return self.workspace.model_list(provider, self.hints_from_any_thread)
+        return self.workspace.model_list(provider, self.hints_from_any_thread, self.project)
 
     def hints_from_any_thread(self, _future=None):
         if threading.current_thread() is threading.main_thread():
@@ -1569,7 +2022,7 @@ class AgentHandler(App):
         if model is None:
             used, model = self.workspace.route(project, self.role)
             if used != provider:
-                model = self.workspace.setting(project, f"model:{provider}")
+                model = self.workspace.default_model(project, provider)
         if self.workspace.demo:
             return self.notify("Start without --demo to test providers.")
 
@@ -1582,6 +2035,8 @@ class AgentHandler(App):
     def run_login(self, provider, command):
         if provider == "deepseek":
             return self.notify("DeepSeek uses an API key: /deepseek-key KEY")
+        if provider == "ollama":
+            return self.notify("Ollama needs no login; set the endpoint with /ollama-url [URL].")
         if self.workspace.demo:
             return self.notify("Start without --demo to sign in.")
         with self.suspend():
@@ -1663,6 +2118,11 @@ def main():
             closed = {name for (name,) in workspace.db.execute(
                 "SELECT name FROM settings WHERE project='' AND name LIKE 'closed:%'")}
             projects = [path for path in projects if f"closed:{path}" not in closed] or projects[:1]
+        if not args.demo:
+            for path in projects:
+                problem = config.ensure_ollama_server(path)
+                if problem:
+                    print(f"AgentHandler: {problem}", file=sys.stderr)
         AgentHandler(workspace, projects).run()
     finally:
         workspace.close()

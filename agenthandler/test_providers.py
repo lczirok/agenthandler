@@ -11,7 +11,8 @@ from concurrent.futures import Future
 from unittest import mock
 
 from .__main__ import project_label
-from .providers import cli_children, codex_context, command, events, input_tokens, models, shell_command, tool_line
+from .providers import (cli_children, cli_launches, codex_context, command, events, input_tokens, models,
+                        shell_command, strip_heredocs, tool_line)
 from .workspace import Workspace
 
 
@@ -334,6 +335,125 @@ class ChildTest(unittest.TestCase):
             {"type": "tool_result", "tool_use_id": "toolu_2", "is_error": True, "content": "boom"}]}}
         self.assertEqual(self.children("claude", result), [{"id": "toolu_2", "status": "error", "result": "boom"}])
 
+    def test_background_launch_is_not_finished_by_the_shell(self):
+        # A worker backgrounds the CLI: the shell returns at once, but the CLI it started is still running.
+        launch = {"type": "assistant", "message": {"content": [{
+            "type": "tool_use", "id": "toolu_bg", "name": "Bash", "input": {
+                "command": "nohup opencode run --model deepseek/deepseek-v4-pro -- 'review the diff' "
+                           "> /tmp/bg.out 2>&1 &"}}]}}
+        start, = self.children("claude", launch)
+        self.assertEqual((start["id"], start["label"], start["brief"]),
+                         ("toolu_bg", "deepseek-v4-pro", "review the diff"))
+        self.assertNotIn("status", start)  # launched and visibly running
+        shell_exited = {"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "toolu_bg", "content": "[1] 4242"}]}}
+        self.assertEqual(self.children("claude", shell_exited), [])  # not its outcome: still unknown
+        # A failed launch still reports the failure.
+        failed = {"type": "assistant", "message": {"content": [{
+            "type": "tool_use", "id": "toolu_bg_err", "name": "Bash",
+            "input": {"command": "opencode run x &"}}]}}
+        failed_result = {"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "toolu_bg_err", "is_error": True,
+             "content": "bash: syntax error"}]}}
+        self.children("claude", failed)
+        error, = self.children("claude", failed_result)
+        self.assertEqual((error["id"], error["status"]), ("toolu_bg_err", "error"))
+
+    def test_multiline_background_pipeline_events_keep_the_child_running(self):
+        # A worker writes a small script: first a backgrounded pipeline, then a foreground command.
+        command = ("cd /x\n"
+                   "opencode run --model deepseek/deepseek-flash 'review it' 2>&1 | tee /tmp/r.log &\n"
+                   "codex exec 'urgent'")
+        self.assertEqual(cli_launches(command), [("deepseek-flash", "review it", True), ("codex", "urgent", False)])
+
+        # Claude: the launch opens both rows; the shell's own exit closes neither of the backgrounded ones.
+        launch = {"type": "assistant", "message": {"content": [{
+            "type": "tool_use", "id": "toolu_multi", "name": "Bash", "input": {"command": command}}]}}
+        first, second = self.children("claude", launch)
+        self.assertEqual([first["id"], second["id"]], ["toolu_multi", "toolu_multi#1"])
+        self.assertNotIn("status", first)
+        self.assertNotIn("status", second)
+        shell_exited = {"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "toolu_multi", "content": "urgent ok"}]}}
+        self.assertEqual(self.children("claude", shell_exited), [])
+
+        # Codex: the backgrounded pipeline member stays running after item.completed; the awaited one closes.
+        item = {"id": "item_multi", "type": "command_execution",
+                "command": f'/bin/bash -lc "{command}"', "aggregated_output": "",
+                "exit_code": None, "status": "in_progress"}
+        started = self.children("codex", {"type": "item.started", "item": item})
+        self.assertEqual([kid["label"] for kid in started], ["deepseek-flash", "codex"])
+        self.assertTrue(all("status" not in kid for kid in started))
+        completed = self.children("codex", {"type": "item.completed",
+                                          "item": dict(item, exit_code=0, status="completed")})
+        self.assertEqual([(kid["id"], kid.get("status")) for kid in completed],
+                         [("item_multi", None), ("item_multi#1", "ok")])
+
+    def test_backgrounded_pipeline_stays_running_in_every_provider(self):
+        command = "opencode run --model deepseek/a 'go' | tee /tmp/log &"
+        # Claude
+        launch = {"type": "assistant", "message": {"content": [{
+            "type": "tool_use", "id": "toolu_pipe", "name": "Bash", "input": {"command": command}}]}}
+        started, = self.children("claude", launch)
+        self.assertEqual((started["label"], started["brief"]), ("a", "go"))
+        self.assertEqual(self.children("claude", {"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "toolu_pipe", "content": ""}]}}), [])
+        # Codex
+        item = {"id": "item_pipe", "type": "command_execution", "command": f"/bin/bash -lc '{command}'",
+                "aggregated_output": "", "exit_code": 0, "status": "completed"}
+        done, = self.children("codex", {"type": "item.completed", "item": item})
+        self.assertNotIn("status", done)
+        # OpenCode
+        shell = {"type": "tool_use", "part": {"tool": "shell", "id": "call_pipe", "state": {
+            "status": "completed", "input": {"command": command}, "output": "started",
+            "metadata": {"metadata": {"exit": 0}}}}}
+        ran, = self.children("opencode", shell)
+        self.assertNotIn("status", ran)
+
+    def test_backgrounded_codex_and_opencode_launches_stay_running(self):
+        loop = '/bin/bash -lc "cd /x && (timeout 580 codex exec --model gpt-a review > /tmp/o 2>&1) & wait"'
+        item = {"id": "item_bg", "type": "command_execution", "command": loop, "aggregated_output": "",
+                "exit_code": None, "status": "in_progress"}
+        start, = self.children("codex", {"type": "item.started", "item": item})
+        self.assertEqual((start["label"], start["brief"]), ("gpt-a", "review"))
+        done, = self.children("codex", {"type": "item.completed",
+                                        "item": dict(item, exit_code=0, status="completed")})
+        self.assertNotIn("status", done)  # the backgrounded shell's exit says nothing about the CLI
+        shell = {"type": "tool_use", "part": {"tool": "shell", "id": "call_bg", "state": {
+            "status": "completed", "input": {"command": "opencode run --model deepseek/a 'go' &"},
+            "output": "", "metadata": {"metadata": {"exit": 0}}}}}
+        ran, = self.children("opencode", shell)
+        self.assertEqual((ran["id"], ran["label"], ran["brief"]), ("call_bg", "a", "go"))
+        self.assertNotIn("status", ran)
+
+    def test_background_agent_closes_on_its_completion_signal(self):
+        # Claude reports a background agent twice: the tool result says only that it launched, and the
+        # task notification is the real completion signal.
+        launch = {"type": "assistant", "message": {"content": [{
+            "type": "tool_use", "id": "toolu_async", "name": "Agent", "input": {
+                "subagent_type": "Explore", "prompt": "find it", "run_in_background": True}}]}}
+        start, = self.children("claude", launch)
+        self.assertEqual((start["label"], start["brief"]), ("Agent: Explore", "find it"))
+        self.assertNotIn("status", start)
+        launched = {"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "toolu_async", "content": "Async agent launched"}]}}
+        self.assertEqual(self.children("claude", launched), [])  # the shell returned, the agent has not
+        noted = {"type": "system", "subtype": "task_notification", "tool_use_id": "toolu_async",
+                 "status": "completed", "summary": "found it"}
+        done, = self.children("claude", noted)
+        self.assertEqual((done["id"], done["status"], done["result"]), ("toolu_async", "ok", "found it"))
+
+    def test_foreground_launch_completes_when_the_shell_returns(self):
+        launch = {"type": "assistant", "message": {"content": [{
+            "type": "tool_use", "id": "toolu_fg", "name": "Bash",
+            "input": {"command": "opencode run --model deepseek/deepseek-flash -- 'fix it'"}}]}}
+        start, = self.children("claude", launch)
+        self.assertEqual((start["label"], start["brief"]), ("deepseek-flash", "fix it"))
+        self.assertNotIn("status", start)
+        done = {"type": "user", "tool_use_result": {"content": "fixed"}, "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "toolu_fg", "content": "fixed"}]}}
+        self.assertEqual(self.children("claude", done), [{"id": "toolu_fg", "status": "ok", "result": "fixed"}])
+
     def test_shell_commands_that_start_an_agent(self):
         command = ('cd /tmp && timeout 600 opencode --standalone run --auto --model deepseek/deepseek-v4-pro '
                    '-- "Fix the bug; then: run tests"')
@@ -345,6 +465,84 @@ class ChildTest(unittest.TestCase):
         bash = {"type": "assistant", "message": {"content": [
             {"type": "tool_use", "id": "t", "name": "Bash", "input": {"command": command}}]}}
         self.assertEqual(self.children("claude", bash)[0]["label"], "deepseek-v4-pro")
+
+    def test_heredoc_body_does_not_hide_a_launch(self):
+        command = "cat > f <<'EOF'\nit's fine\nEOF\ncodex exec \"do it\""
+        self.assertEqual(cli_children(command), [("codex", "do it")])
+        self.assertEqual(cli_children("codex exec \"do it\""), [("codex", "do it")])  # a plain launch still works
+
+    def test_help_and_version_calls_are_not_launches(self):
+        for other in ("codex exec --help 2>&1 | grep x", "codex exec -h", "claude -p --version",
+                      "opencode run -V", "opencode run --help | head -3"):
+            self.assertEqual(cli_children(other), [], other)
+        # Only the help call is skipped; a real launch in the same command still counts.
+        self.assertEqual(cli_children("codex exec --help && codex exec 'do it'"), [("codex", "do it")])
+
+    def test_here_strings_do_not_swallow_later_launches(self):
+        # <<< feeds a string to a command: it opens no heredoc body, so a later line still counts.
+        self.assertEqual(cli_children("cat <<<EOF\ncodex exec 'do it'"), [("codex", "do it")])
+        self.assertEqual(cli_children("cat <<< 'note'\nopencode run --model deepseek/a go"), [("a", "go")])
+        self.assertEqual(strip_heredocs("cat <<<EOF\ncodex exec 'do it'"), "cat <<<EOF\ncodex exec 'do it'")
+        self.assertEqual(cli_children("cat <<<EOF"), [])
+
+    def test_only_unawaited_commands_are_background(self):
+        def backgrounded(command):
+            return [flag for _, _, flag in cli_launches(command)]
+
+        for awaited in ("codex exec 'a'", "codex exec 'a' && echo ok", "codex exec 'a' &> /tmp/log",
+                        "codex exec 'a' | tee log", "cat > n.md <<'EOF'\nrun opencode run x &\nEOF\ncodex exec 'a'"):
+            self.assertEqual(backgrounded(awaited), [False], awaited)  # a & in a heredoc body starts nothing
+        for unawaited in ("nohup opencode run --model deepseek/a x >/dev/null 2>&1 &",
+                          "(timeout 580 codex exec 'a' > /tmp/o 2>&1; echo done) & wait",
+                          "codex exec 'a' & wait"):
+            self.assertEqual(backgrounded(unawaited), [True], unawaited)
+        self.assertEqual(backgrounded("opencode run x & codex exec 'b'"), [True, False])
+
+    def test_multiline_commands_keep_their_own_background_state(self):
+        def backgrounded(command):
+            return [flag for _, _, flag in cli_launches(command)]
+
+        # A newline ends the command as surely as a semicolon: a later & does not reach back over it.
+        self.assertEqual(backgrounded("codex exec 'first'\ncodex exec 'second' &"), [False, True])
+        self.assertEqual(backgrounded("codex exec 'first' &\ncodex exec 'second'"), [True, False])
+        self.assertEqual(backgrounded("codex exec 'a' &&\ncodex exec 'b' ;\ncodex exec 'c'"), [False] * 3)
+        self.assertEqual(backgrounded("codex exec 'a'\ncodex exec 'b' &\nwait"), [False, True])
+        # A newline right after | continues the pipeline, so the & backgrounds its first member too.
+        self.assertEqual(backgrounded("opencode run x |\ncodex exec 'b' &"), [True, True])
+        self.assertEqual(backgrounded("opencode run x |\ncodex exec 'b'"), [False, False])
+        # Quoted newlines stay inside their argument.
+        self.assertEqual(backgrounded("codex exec 'line one\nline two' &"), [True])
+        self.assertEqual(backgrounded("codex exec 'line one\nline two'"), [False])
+        # Heredoc and here-string bodies still do not disturb the real launches around them.
+        self.assertEqual(backgrounded("cat > n.md <<'EOF'\nrun opencode run x &\nEOF\ncodex exec 'a' &"), [True])
+        self.assertEqual(backgrounded("cat <<< 'note'\ncodex exec 'a'\ncodex exec 'b' &"), [False, True])
+
+    def test_backgrounded_pipeline_runs_every_member_in_the_background(self):
+        def backgrounded(command):
+            return [flag for _, _, flag in cli_launches(command)]
+
+        # Every member of a pipeline shares its fate: the first one is as backgrounded as the last.
+        self.assertEqual(backgrounded("opencode run --model deepseek/a 'fix' | tee /tmp/log &"), [True])
+        self.assertEqual(backgrounded("opencode run --model deepseek/a 'fix' 2>&1 | tee /tmp/log &"), [True])
+        self.assertEqual(backgrounded("opencode run --model deepseek/a 'fix' > /tmp/o 2>&1 | tee log &"), [True])
+        self.assertEqual(backgrounded("sleep 1 | codex exec 'b' &"), [True])
+        self.assertEqual(backgrounded("opencode run x | tee log & wait"), [True])
+        # A pipeline the shell waits for is foreground, however long it runs.
+        self.assertEqual(backgrounded("opencode run x | tee log"), [False])
+        self.assertEqual(backgrounded("opencode run x 2>&1 | tee log; wait"), [False])
+        self.assertEqual(backgrounded("opencode run x & codex exec 'b' | tee log"), [True, False])
+
+    def test_strip_heredocs(self):
+        text = "cat <<-EOF\n\tline one\n\tit's two\n\tEOF\nnext line"
+        self.assertEqual(strip_heredocs(text), "cat <<-EOF\nnext line")
+        # A tab-indented delimiter closes <<- only; a plain << needs the delimiter exactly.
+        self.assertEqual(strip_heredocs("cat <<EOF\nEOF\ncodex exec 'x'"), "cat <<EOF\ncodex exec 'x'")
+        self.assertEqual(strip_heredocs("cat <<EOF\n\tEOF\ncodex exec 'x'"), "cat <<EOF")
+        self.assertEqual(strip_heredocs("cat > f <<'EOF'\nit's fine\nEOF\ncodex exec 'do it'"),
+                         "cat > f <<'EOF'\ncodex exec 'do it'")
+        # No closing delimiter: the rest of the command is its body.
+        self.assertEqual(strip_heredocs("cat <<EOF\nit's fine\ncodex exec 'do it'"), "cat <<EOF")
+        self.assertEqual(strip_heredocs("codex exec 'do it'"), "codex exec 'do it'")
 
     def test_loop_starts_one_child_per_value(self):
         loop = ('cd /x && for x in A B C D; do (timeout 580 opencode --standalone run --auto '
