@@ -4,11 +4,14 @@
 """
 
 import importlib.util
+import io
 import json
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import shutil
+import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -140,6 +143,39 @@ class DeepSeekTest(unittest.TestCase):
         self.assertEqual([value for kind, value in found if kind == "text"], ["Hello world!"])
         self.assertEqual(len([value for kind, value in found if kind == "session"]), 1)
 
+    def test_api_connect_timeout_falls_back_to_ipv4_with_long_stream_timeout(self):
+        module = self.deepseek_module()
+        module.BASE_URL = "https://deepseek.invalid"
+        module.KEY = "test-key"
+        ipv6_address = ("2001:db8::1", 443, 0, 0)
+        ipv4_address = ("192.0.2.1", 443)
+        addresses = [
+            (socket.AF_INET6, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ipv6_address),
+            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ipv4_address),
+        ]
+        ipv6, ipv4 = mock.Mock(), mock.Mock()
+        ipv6.connect.side_effect = socket.timeout("IPv6 connection stalled")
+        body = b"data: " + json.dumps(text_chunk("fallback worked")).encode() + b"\n\ndata: [DONE]\n\n"
+        response = (b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                    + f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+        ipv4.makefile.return_value = io.BytesIO(response)
+        with mock.patch.object(module.urllib.request, "getproxies", return_value={}), \
+                mock.patch.object(socket, "getaddrinfo", return_value=addresses), \
+                mock.patch.object(socket, "socket", side_effect=[ipv6, ipv4]), \
+                mock.patch.object(ssl.SSLContext, "wrap_socket", return_value=ipv4) as wrap_socket, \
+                mock.patch.object(module, "emit"):
+            result = module.call_api([], [])
+
+        self.assertEqual(result, ("fallback worked", "", [], None))
+        self.assertEqual(ipv6.mock_calls, [
+            mock.call.settimeout(3), mock.call.connect(ipv6_address), mock.call.close(),
+        ])
+        self.assertEqual(ipv4.mock_calls[:3], [
+            mock.call.settimeout(3), mock.call.connect(ipv4_address), mock.call.settimeout(300),
+        ])
+        self.assertEqual(ipv4.settimeout.call_args_list, [mock.call(3), mock.call(300)])
+        wrap_socket.assert_called_once_with(ipv4, server_hostname="deepseek.invalid")
+
     def test_streamed_events_are_emitted_during_the_stream(self):
         module = self.deepseek_module()
         emitted, snapshots = [], []
@@ -167,7 +203,7 @@ class DeepSeekTest(unittest.TestCase):
                         snapshots.append((index, [event["message"]["content"] for event in emitted]))
                     yield line
 
-        with mock.patch.object(module.urllib.request, "urlopen", return_value=Stream()), \
+        with mock.patch.object(module, "_open_api_request", return_value=Stream()), \
                 mock.patch.object(module, "emit", side_effect=emitted.append):
             text, reasoning, calls, prompt_tokens = module.call_api([], [])
         self.assertEqual(snapshots[0][1], [])
@@ -193,7 +229,7 @@ class DeepSeekTest(unittest.TestCase):
         stream = mock.MagicMock()
         stream.__enter__.return_value = [b"data: " + json.dumps(chunk).encode() for chunk in chunks]
         emitted = []
-        with mock.patch.object(module.urllib.request, "urlopen", return_value=stream), \
+        with mock.patch.object(module, "_open_api_request", return_value=stream), \
                 mock.patch.object(module, "emit", side_effect=emitted.append):
             module.call_api([], [])
         blocks = [block for event in emitted for block in event["message"]["content"]]

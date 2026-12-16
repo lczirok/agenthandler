@@ -11,11 +11,13 @@ import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import urllib.error
 import urllib.request
 import uuid
+from functools import partial
 from pathlib import Path
 
 MAX_CALLS = 50
@@ -551,13 +553,47 @@ def parse_arguments(text):
     return (args if isinstance(args, dict) else {}), None
 
 
+def _create_api_connection(address, timeout, source_address):
+    sock = socket.create_connection(address, timeout=3, source_address=source_address)
+    try:
+        # Restore the request timeout before proxy negotiation, TLS, and response reads.
+        sock.settimeout(timeout)
+    except OSError:
+        sock.close()
+        raise
+    return sock
+
+
+def _api_connection(connection_class, host, **kwargs):
+    connection = connection_class(host, **kwargs)
+    # http.client uses this per-connection hook for the initial TCP dial.
+    connection._create_connection = _create_api_connection
+    return connection
+
+
+class _APIHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, request):
+        return self.do_open(partial(_api_connection, http.client.HTTPConnection), request)
+
+
+class _APIHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, request):
+        return self.do_open(partial(_api_connection, http.client.HTTPSConnection), request,
+                            context=self._context)
+
+
+def _open_api_request(request):
+    opener = urllib.request.build_opener(_APIHTTPHandler(), _APIHTTPSHandler())
+    return opener.open(request, timeout=300)
+
+
 def call_api(messages, tools):
     payload = json.dumps({"model": MODEL, "messages": messages, "tools": tools,
                           "stream": True, "stream_options": {"include_usage": True}}).encode("utf-8")
     request = urllib.request.Request(BASE_URL + "/chat/completions", data=payload, method="POST",
                                      headers={"Authorization": "Bearer " + KEY,
                                               "Content-Type": "application/json"})
-    with urllib.request.urlopen(request, timeout=300) as response:
+    with _open_api_request(request) as response:
         text_parts, reasoning_parts, tool_calls, prompt_tokens = [], [], {}, None
         emitted = set()
         pending = []
