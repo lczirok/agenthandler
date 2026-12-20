@@ -4,7 +4,9 @@ from concurrent.futures import Future
 import json
 import os
 from pathlib import Path
+import socket
 import sqlite3
+import subprocess
 import tempfile
 import time
 import unittest
@@ -1411,6 +1413,74 @@ class CloseTest(unittest.TestCase):
             workspace.pool.submit(lambda: None)
         with self.assertRaises(sqlite3.ProgrammingError):
             workspace.db.execute("SELECT 1")
+
+
+class InflightTest(unittest.TestCase):
+    def setUp(self):
+        self.path = Path(tempfile.mkdtemp()) / "chat.sqlite3"
+
+    def row(self, workspace, role, pid, host):
+        workspace.db.execute("INSERT INTO inflight VALUES ('/tmp/p', ?, 'claude', 0, ?, ?)", (role, pid, host))
+        workspace.db.commit()
+
+    def reports(self, workspace):
+        return workspace.db.execute("SELECT body FROM messages WHERE author LIKE 'Worker %'").fetchall()
+
+    def test_close_leaves_rows_for_the_next_instance(self):
+        workspace = Workspace(self.path, demo=True)
+        self.row(workspace, "w1", os.getpid(), socket.gethostname())
+        workspace.active[Path("/tmp/p"), "w1"] = ("/tmp/p", "w1", "claude", "")
+        workspace.close()
+        db = sqlite3.connect(self.path)
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM messages").fetchone()[0], 0)
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM inflight").fetchone()[0], 1)
+
+    def test_periodic_recovery_reports_a_row_once_and_arms_wake(self):
+        workspace = Workspace(self.path, demo=True)
+        self.addCleanup(workspace.close)
+        dead = subprocess.Popen(["true"])
+        dead.wait()
+        self.row(workspace, "w1", dead.pid, socket.gethostname())
+        later = time.monotonic() + 10
+        with mock.patch("agenthandler.workspace.time.monotonic", return_value=later):
+            workspace.wake_coordinators()
+            workspace.wake_coordinators()  # throttled, and the row is gone anyway
+        workspace.recover_inflight()
+        self.assertFalse(workspace.db.in_transaction)
+        self.assertEqual(len(self.reports(workspace)), 1)
+        self.assertIn(Path("/tmp/p"), workspace.wake_at)
+        self.assertEqual(workspace.db.execute("SELECT COUNT(*) FROM inflight").fetchone()[0], 0)
+
+    def test_start_records_and_finish_clears_inflight(self):
+        workspace = Workspace(self.path, demo=True)
+        self.addCleanup(workspace.close)
+        Capture(workspace)
+        project = self.path.parent
+        workspace.submit(project, "w1", "User", "hi")
+        self.assertEqual(workspace.db.execute("SELECT pid FROM inflight WHERE role='w1'").fetchone(),
+                         (os.getpid(),))
+        reply(workspace, project, "w1", "ok")
+        self.assertEqual(workspace.db.execute("SELECT COUNT(*) FROM inflight").fetchone()[0], 0)
+
+    def test_startup_recovers_dead_pid_and_arms_wake_but_keeps_live_and_foreign_rows(self):
+        first = Workspace(self.path, demo=True)
+        sleeper = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(lambda: (sleeper.kill(), sleeper.wait()))
+        dead = subprocess.Popen(["true"])
+        dead.wait()
+        host = socket.gethostname()
+        self.row(first, "dead", dead.pid, host)
+        self.row(first, "live", sleeper.pid, host)
+        self.row(first, "foreign", dead.pid, "other-host")
+        first.db.close()
+        second = Workspace(self.path, demo=True)
+        self.addCleanup(second.close)
+        self.assertEqual([body for (body,) in self.reports(second)],
+                         ["Interrupted: AgentHandler was closed while this worker was running; "
+                          "re-delegate to continue."])
+        self.assertEqual(second.db.execute("SELECT role FROM inflight ORDER BY role").fetchall(),
+                         [("foreign",), ("live",)])
+        self.assertIn(Path("/tmp/p"), second.wake_at)
 
 
 if __name__ == "__main__":

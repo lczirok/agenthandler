@@ -11,6 +11,7 @@ from queue import Empty, SimpleQueue
 import re
 import select
 import signal
+import socket
 import sqlite3
 import subprocess
 import threading
@@ -164,6 +165,10 @@ class Workspace:
                 worker TEXT, status TEXT, task TEXT, provider TEXT, model TEXT,
                 options TEXT, created REAL, decided REAL
             );
+            CREATE TABLE IF NOT EXISTS inflight (
+                project TEXT, role TEXT, provider TEXT, started REAL, pid INTEGER, host TEXT,
+                PRIMARY KEY(project, role)
+            );
             INSERT OR IGNORE INTO parents(project, name, parent)
                 SELECT project, name, 'coordinator' FROM workers WHERE name != 'coordinator';
             UPDATE children SET status='error', result='AgentHandler closed while this ran.', ended=started
@@ -202,6 +207,40 @@ class Workspace:
         self.compacting = {}  # (project, role) while a /compact or auto-compact turn is running
         self.seen = {}  # (project, role) -> newest worker-report id shown in the running turn's prompt
         self.pending_sent = {}  # (project, role) -> {setting: digest} of blocks the built prompt carries, committed on success
+        self.last_recovery = time.monotonic()
+        self.recover_inflight()
+
+    def report_interrupted(self, project, role, rearm=False):
+        """Report a worker turn that died with its AgentHandler; the caller has already claimed the inflight row."""
+        if role != "coordinator":
+            parent = self.parent_of(project, role) or "coordinator"
+            if not self._is_live_agent(project, parent):
+                parent = "coordinator"
+            self.add(project, parent, f"Worker {role}",
+                     "Interrupted: AgentHandler was closed while this worker was running; "
+                     "re-delegate to continue.")
+            if rearm and parent == "coordinator":
+                self.arm_wake(project, role, True)
+
+    def recover_inflight(self):
+        """Report turns left by a dead instance on this host; other hosts and live pids are not ours."""
+        host = socket.gethostname()
+        for project, role, pid in self.db.execute(
+                "SELECT project, role, pid FROM inflight WHERE host=?", (host,)).fetchall():
+            try:
+                os.kill(pid, 0)
+                continue
+            except ProcessLookupError:
+                pass
+            except OSError:  # PermissionError: the pid exists under another user
+                continue
+            if (Path(project), role) in self.active:
+                continue
+            with self.db:  # claim the row first so a second caller cannot report it again
+                claimed = self.db.execute("DELETE FROM inflight WHERE project=? AND role=? AND pid=? AND host=?",
+                                          (project, role, pid, host)).rowcount
+            if claimed:
+                self.report_interrupted(Path(project), role, rearm=True)
 
     @property
     def models(self):
@@ -670,6 +709,9 @@ class Workspace:
     def wake_coordinators(self):
         """Start one coordinator turn per project for worker reports it has not seen yet."""
         now = time.monotonic()
+        if now - self.last_recovery >= 5:  # rows left by an instance that has since died
+            self.last_recovery = now
+            self.recover_inflight()
         for project, due in list(self.wake_at.items()):
             key = project, "coordinator"
             if (now < due or key in self.active or self.pending.get(key)
@@ -829,6 +871,10 @@ class Workspace:
             self.add(project, role, "Error", str(error))
             return
         self.active[key] = identity
+        self.recover_inflight()  # report a dead instance's row for this key before replacing it
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO inflight VALUES (?, ?, ?, ?, ?, ?)",
+                            (str(project), role, provider, time.time(), os.getpid(), socket.gethostname()))
         if author == "Supervisor":  # a corrective turn must never queue another correction
             self.nudge_turns.add(key)
         self.started[key] = time.monotonic()
@@ -1270,6 +1316,8 @@ class Workspace:
         key = project, role
         identity = self.active.pop(key)
         self.nudge_turns.discard(key)
+        with self.db:
+            self.db.execute("DELETE FROM inflight WHERE project=? AND role=?", (str(project), role))
         output = self.live[key]
         for kind, entry in output:
             self.add(project, role, role.capitalize() if kind == "text" else "Tool", entry)
