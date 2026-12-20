@@ -714,12 +714,30 @@ def describe(path):
     return ""
 
 
+def native_skill_manifests():
+    """SKILL.md files the Claude and Codex CLIs load by themselves; a project link exists for only one of them."""
+    home = Path.home()
+    roots = [home / ".claude/skills", home / ".codex/skills", home / ".agents/skills"]
+    try:
+        installed = json.loads((home / ".claude/plugins/installed_plugins.json").read_text()).get("plugins", {})
+        enabled = json.loads((home / ".claude/settings.json").read_text()).get("enabledPlugins", {})
+        roots += [Path(installs[0]["installPath"]) / "skills" for plugin, installs in installed.items()
+                  if enabled.get(plugin) and installs]
+    except (OSError, ValueError, AttributeError, KeyError, IndexError, TypeError):
+        pass
+    for root in roots:
+        # .system skills need Codex-only tools
+        yield from (m for m in sorted(root.rglob("SKILL.md")) if ".system" not in m.parts)
+
+
 def skill_index(cwd):
-    """One line per skill visible from CWD (project links and built-ins), or ''."""
+    """One line per skill visible from CWD (project links, built-ins and the CLIs' own skills), or ''."""
     found = {}
     for folder in (".claude/skills", ".agents/skills"):
         for manifest in sorted(Path(cwd).glob(f"{folder}/*/SKILL.md")):
             found.setdefault(manifest.parent.name, manifest)
+    for manifest in native_skill_manifests():
+        found.setdefault(manifest.parent.name, manifest)  # a skill is listed once, project copy first
     return "\n".join(f"- {name}: {describe(found[name])} (file: {found[name].resolve()})"
                      for name in sorted(found))
 

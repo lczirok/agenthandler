@@ -11,7 +11,7 @@ import unittest
 from unittest import mock
 
 from . import knowledge, providers
-from .workspace import Workspace
+from .workspace import WAKE_PROMPT, Workspace
 
 
 def delegation(*items):
@@ -214,6 +214,115 @@ class SupervisionTest(unittest.TestCase):
             stop.assert_not_called()
         self.assertIn("Let fix finish.", self.pool.call_args.args[-2])
         self.assertNotIn(self.coord, self.w.supervising)
+
+    def test_worker_finish_wakes_coordinator_once(self):
+        reply(self.w, *self.worker, "Fixed it.")
+        self.w.supervise()
+        self.pool.assert_not_called()  # still inside the batching delay
+        self.clock.return_value = 163
+        self.w.supervise()
+        self.pool.assert_called_once()
+        self.assertIn("Worker fix: Fixed it.", self.pool.call_args.args[-2])
+        reply(self.w, *self.coord, "Noted.")
+        self.w.supervise()
+        self.pool.assert_called_once()
+
+    def test_worker_error_wakes_coordinator_once(self):
+        self.w.problems[self.worker] = "boom"
+        self.w.finish(*self.worker)
+        self.clock.return_value = 163
+        self.w.supervise()
+        self.pool.assert_called_once()
+        self.assertIn("boom", self.pool.call_args.args[-2])
+
+    def test_close_finishes_share_one_wake(self):
+        other = self.project, "fix2"
+        self.w.active[other] = (str(self.project), "fix2", "demo", "")
+        reply(self.w, *self.worker, "One.")
+        self.clock.return_value = 162
+        reply(self.w, *other, "Two.")
+        self.w.supervise()
+        self.pool.assert_not_called()  # the first finish set the due time
+        self.clock.return_value = 163
+        self.w.supervise()
+        self.pool.assert_called_once()
+        prompt = self.pool.call_args.args[-2]
+        self.assertIn("Worker fix: One.", prompt)
+        self.assertIn("Worker fix2: Two.", prompt)
+
+    def test_wake_waits_for_active_coordinator_turn(self):
+        self.w.active[self.coord] = (str(self.project), "coordinator", "demo", "")
+        reply(self.w, *self.worker, "Done.")
+        self.clock.return_value = 200
+        with mock.patch.object(self.w, "interrupt") as stop:
+            self.w.supervise()
+            stop.assert_not_called()
+        self.pool.assert_not_called()
+        self.assertIn(self.project, self.w.wake_at)
+        self.w.live[self.coord].append(("text", "Working."))
+        self.w.finish(*self.coord)  # this turn did not see the report
+        self.w.supervise()
+        self.pool.assert_called_once()
+        self.assertNotIn(self.project, self.w.wake_at)
+
+    def test_no_wake_when_reports_already_seen(self):
+        reply(self.w, *self.worker, "Done.")
+        rid = self.w.history_rows(*self.coord)[-1][0]
+        self.w.save_setting(self.project, "coordinator_seen", str(rid))
+        self.clock.return_value = 163
+        self.w.supervise()
+        self.pool.assert_not_called()
+        self.assertNotIn(self.project, self.w.wake_at)
+
+    def fail_and_wake(self, advance=40):
+        """The worker fails, time passes, one supervise tick; returns the pool call count."""
+        self.w.active[self.worker] = (str(self.project), "fix", "demo", "")
+        self.w.problems[self.worker] = "boom"
+        self.w.finish(*self.worker)
+        self.clock.return_value += advance
+        self.w.supervise()
+        count = self.pool.call_count
+        if self.coord in self.w.active:
+            reply(self.w, *self.coord, "Looking.")
+        return count
+
+    def test_failure_wake_prompt_asks_for_diagnosis(self):
+        self.assertEqual(self.fail_and_wake(5), 1)
+        prompt = self.pool.call_args.args[-2]
+        for text in ("fix failed", "diagnose", "re-brief", "stronger model", "ask the user"):
+            self.assertIn(text, prompt)
+        reply(self.w, *self.worker, "All good.")
+        self.clock.return_value += 40
+        self.w.supervise()
+        self.assertEqual(self.pool.call_count, 2)
+        self.assertTrue(self.pool.call_args.args[-2].endswith(WAKE_PROMPT))
+
+    def test_wakes_are_at_least_30s_apart(self):
+        reply(self.w, *self.worker, "One.")
+        self.clock.return_value = 163
+        self.w.supervise()
+        reply(self.w, *self.coord, "Noted.")
+        reply(self.w, *self.worker, "Two.")
+        self.clock.return_value = 190  # 27s after the wake
+        self.w.supervise()
+        self.assertEqual(self.pool.call_count, 1)
+        self.clock.return_value = 193
+        self.w.supervise()
+        self.assertEqual(self.pool.call_count, 2)
+
+    def test_three_failure_wakes_then_pause_and_reset(self):
+        self.assertEqual([self.fail_and_wake() for _ in range(3)], [1, 2, 3])
+        self.assertEqual(self.fail_and_wake(), 3)  # fourth failure: paused
+        self.assertEqual(self.fail_and_wake(), 3)
+        notes = [body for author, body in self.w.history(*self.coord) if author == "System" and "paused" in body]
+        self.assertEqual(len(notes), 1)
+        self.assertIn("fix", notes[0])
+        self.w.submit(*self.coord, "I looked at it.")  # the user stepping in resets the count
+        self.assertFalse(self.w.fail_count)
+        reply(self.w, *self.coord, "Ok.")
+        self.assertEqual(self.fail_and_wake(), 5)  # the user turn used call 4
+        reply(self.w, *self.worker, "Fixed.")  # a success also resets
+        self.assertFalse(self.w.fail_count)
 
     def test_builtin(self):
         name = "coordinator-supervision"

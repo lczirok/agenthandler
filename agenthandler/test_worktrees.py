@@ -73,7 +73,7 @@ class WorktreeTest(unittest.TestCase):
     def test_worktree_gets_the_builtin_skills_without_dirtying_it(self):
         project = repo()
         path = Path(self.workspace.make_worktree(project, "fix"))
-        self.assertTrue((path / ".claude/skills/ponytail/SKILL.md").is_file())
+        self.assertTrue((path / ".claude/skills/delegation-briefs/SKILL.md").is_file())  # ponytail is skipped when the plugin is on
         self.assertTrue((path / ".agents/skills/systematic-debugging/SKILL.md").is_file())
         self.assertEqual(git(path, "status", "--porcelain").stdout, "")
 

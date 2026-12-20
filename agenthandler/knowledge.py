@@ -90,8 +90,39 @@ def skills(project):
     return sorted(found.values(), key=lambda entry: ("builtin" in entry, order[entry["state"]], entry["name"]))
 
 
-def load(project, skill):
-    for folder in PROJECT_DIRS:
+def native_labels():
+    """name -> labels of the CLIs that already load that skill themselves, in every project."""
+    found = {}
+    for label, manifest in global_manifests():
+        if label != "library":
+            found.setdefault(manifest.parent.name, []).append(label)
+    return found
+
+
+def path_labels(path):
+    """The label a skill at PATH would have as a CLI's own skill, judged by location only."""
+    path, home = Path(path), Path.home()
+    if path.is_relative_to(home / ".codex/skills/.system"):
+        return ["codex · built-in"]
+    if path.is_relative_to(home / ".codex"):
+        return ["codex"]
+    if path.is_relative_to(home / ".claude"):
+        return ["claude"]
+    return []
+
+
+def folders_for(skill):
+    """Project skill folders SKILL belongs in: never one a CLI that loads it natively already reads."""
+    labels = skill.get("global") or path_labels(skill["path"])
+    if "codex · built-in" in labels:  # depends on Codex-only tools: no other CLI can use it
+        return ()
+    native = {PROJECT_DIRS[0] for label in labels if label.startswith("claude")}
+    native |= {PROJECT_DIRS[1] for label in labels if label.startswith(("codex", "shared"))}
+    return tuple(folder for folder in PROJECT_DIRS if folder not in native)
+
+
+def load(project, skill, folders=None):
+    for folder in PROJECT_DIRS if folders is None else folders:
         target = project / folder / skill["name"]
         target.parent.mkdir(parents=True, exist_ok=True)
         if not target.exists() and not target.is_symlink():
@@ -99,10 +130,28 @@ def load(project, skill):
         exclude(project, f"/{folder}/{skill['name']}")
 
 
+def prune_links(project, native):
+    """Remove symlinks to skills AgentHandler links that sit where the CLI already loads them itself."""
+    home = Path.home()
+    sources = (BUILTIN, home / ".codex/skills", home / ".claude/skills", home / ".claude/plugins")
+    for folder in PROJECT_DIRS:
+        for link in sorted((project / folder).glob("*")):
+            if not link.is_symlink():  # real folders and files belong to the repo
+                continue
+            target = Path(os.path.abspath(link.parent / os.readlink(link)))
+            if not any(target.is_relative_to(source) for source in sources):
+                continue
+            skill = {"name": link.name, "path": target, "global": native.get(link.name, [])}
+            if folder not in folders_for(skill):
+                link.unlink()
+
+
 def load_builtins(project, turned_off):
     """Link the shipped skills into PROJECT, except those TURNED_OFF(name) says the user removed."""
     if project.resolve() == Path.home():  # there, a project link would be a global one
         return
+    native = native_labels()
+    prune_links(project, native)
     for manifest in BUILTIN.glob("*/SKILL.md"):
         name = manifest.parent.name
         if turned_off(name):
@@ -111,7 +160,8 @@ def load_builtins(project, turned_off):
             link = project / folder / name
             if link.is_symlink() and not link.exists():  # left by an install that has moved
                 link.unlink()
-        load(project, {"name": name, "path": manifest.parent})
+        skill = {"name": name, "path": manifest.parent, "global": native.get(name, [])}
+        load(project, skill, folders_for(skill))
 
 
 def offload(project, skill):

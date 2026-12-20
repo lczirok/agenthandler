@@ -18,6 +18,15 @@ import time
 from . import config, knowledge, providers
 
 
+WAKE_DELAY = 3  # seconds to batch worker reports before waking the coordinator
+WAKE_PROMPT = "Worker reports arrived. Review them, then delegate follow-ups or reply in one or two lines."
+WAKE_GAP = 30  # minimum seconds between automatic coordinator wakes per project
+WAKE_STRIKES = 3  # consecutive failure wakes per worker before auto-wake pauses for it
+WAKE_FAIL_PROMPT = (
+    "Worker failure: {names} failed or errored. Read its report and error, diagnose why it broke, "
+    "then help it: re-brief it, reuse the worker with a corrected task, or switch to a stronger model. "
+    "If you cannot resolve it, ask the user. Review any other new worker reports too."
+)
 PROVIDERS = ("codex", "claude", "opencode", "deepseek", "ollama")
 LEGACY_PROVIDERS = {"coordinator": "codex", "architect": "claude", "designer": "codex", "coder": "opencode"}
 CLAUDE_ALIASES = ("haiku", "sonnet", "opus")
@@ -176,6 +185,10 @@ class Workspace:
         self.supervision_marks = {}  # project -> (last checked state fingerprint, checked at)
         self.supervising = {}  # coordinator key -> worker start times shown on this check
         self.supervision_offset = {}
+        self.wake_failed = {}  # project -> workers whose pending wake is a failure
+        self.fail_count = {}  # (project, worker) -> consecutive failures since a success or user message
+        self.last_wake = {}  # project -> monotonic time of the last automatic wake
+        self.wake_at = {}  # project -> monotonic time a batched coordinator wake is due (first finish wins)
         self.nudge_turns = set()
         self.live = defaultdict(list)
         self.problems = {}
@@ -637,10 +650,43 @@ class Workspace:
         return self.db.execute("SELECT SUM(amount) FROM costs WHERE project=?",
                                (str(project),)).fetchone()[0]
 
+    def arm_wake(self, project, role, failed):
+        """Schedule a batched coordinator wake; pause it for a worker that keeps failing."""
+        key = project, role
+        if not failed:
+            self.fail_count.pop(key, None)
+        else:
+            count = self.fail_count[key] = self.fail_count.get(key, 0) + 1
+            if count > WAKE_STRIKES:
+                if count == WAKE_STRIKES + 1:
+                    self.add(project, "coordinator", "System",
+                             f"Auto-wake paused for {role} after {WAKE_STRIKES} failures in a row.")
+                return
+            self.wake_failed.setdefault(project, set()).add(role)
+        self.wake_at.setdefault(project, time.monotonic() + WAKE_DELAY)
+
+    def wake_coordinators(self):
+        """Start one coordinator turn per project for worker reports it has not seen yet."""
+        now = time.monotonic()
+        for project, due in list(self.wake_at.items()):
+            key = project, "coordinator"
+            if (now < due or key in self.active or self.pending.get(key)
+                    or now - self.last_wake.get(project, -WAKE_GAP) < WAKE_GAP):
+                continue  # not due, or behind a running/queued turn: retry on the next tick
+            del self.wake_at[project]
+            failed = sorted(self.wake_failed.pop(project, ()))
+            seen = int(self.setting(project, "coordinator_seen") or 0)
+            if any(name.startswith("Worker ") and rid > seen
+                   for rid, name, _ in self.history_rows(project, "coordinator", 24)):
+                self.last_wake[project] = now
+                prompt = WAKE_FAIL_PROMPT.format(names=", ".join(failed)) if failed else WAKE_PROMPT
+                self.submit(project, "coordinator", prompt, author="System")
+
     def supervise(self):
         """Check each busy project at most once per interval, without queueing ticks."""
         if self._closed:
             return
+        self.wake_coordinators()
         now = time.monotonic()
         projects = defaultdict(list)
         for project, role in self.active:
@@ -740,6 +786,8 @@ class Workspace:
                 self.submit(project, role, message.strip(), author="Supervisor")
 
     def submit(self, project, role, message, author="You"):
+        if author == "You":  # the user stepping in resets the failure strikes
+            self.fail_count = {k: v for k, v in self.fail_count.items() if k[0] != project}
         self.add(project, role, author, message)
         self.pending[project, role].append((author, message))
         self.start(project, role)
@@ -819,7 +867,9 @@ class Workspace:
                 'Optionally set "repo":"subfolder" to select a Git root relative to the project for that worker. '
                 'Optionally set "requires":"tools" on any worker that must read or edit files, inspect the repo '
                 "or run commands; chat-only providers refuse such tool-requiring routes. "
-                "Then reply in one or two lines."
+                "Answer questions, brainstorming, design discussion, opinions and explanations yourself "
+                "in your reply, from this chat, project memory and worker reports; do not delegate them. "
+                "After delegating, reply in one or two lines."
             )
             if coder:
                 provider, _, model = coder.partition(" ")
@@ -1230,6 +1280,8 @@ class Workspace:
                 parent = "coordinator"
             self.add(project, parent, f"Worker {role}",
                      (error or report or "No response received.") + self.worktree_report(project, role))
+            if parent == "coordinator":
+                self.arm_wake(project, role, bool(error) or not reply.strip())
         if not error:
             self.maybe_autocompact(project, role)
         self.start(project, role)

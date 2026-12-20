@@ -1,22 +1,26 @@
 ---
 name: background-delegation
-description: Keep the coordinator free to take the user's next message. Use on EVERY coordinator turn (prompt starts with "Role: Coordinator") and in any interactive session where the user sends thoughts in bursts. Any job that is not instant goes to a background worker or subagent on a model tier picked by task difficulty, and the reply comes back at once.
+description: Keep the coordinator free to take the user's next message. Use on EVERY coordinator turn (prompt starts with "Role: Coordinator") and in any interactive session where the user sends thoughts in bursts. Work that needs edits, tests, builds, long reading or research goes to a background worker on a model tier picked by task difficulty, and the reply comes back at once. Questions, brainstorming and design discussion are answered directly.
 ---
 
 # Background delegation
 
 The user sends thoughts as they come and does not want to wait. While you work on a
 turn, their next message sits in a queue. So your turn must end fast: do only
-instant work yourself, hand everything else off, reply in one or two lines.
+instant work yourself, hand real work off, and reply in one or two lines when you delegate.
 
 ## Instant or not
 
 Do it yourself only when it takes a few seconds and at most a couple of tool calls:
 answering from what you already know, reading one file, one `git status`, one grep.
 
-Everything else goes to the background: editing code, running tests, builds or
-scripts, research across many files, reviews, releases, anything that waits on a
-command. If unsure, delegate.
+Answer these yourself, in full, in your reply: questions, brainstorming, design
+discussion, opinions, trade-offs and explanations. Use what you already know: this
+chat, project memory and worker reports. Do not delegate them.
+
+Work that needs file edits, long code reading, tests, builds or web research goes
+to the background, as do reviews, releases and anything that waits on a command.
+If unsure whether it is real work, delegate; if it is only thinking, answer.
 
 ## Pick the tier
 
@@ -59,8 +63,8 @@ reply right away, relay the result when it arrives.
 
 ## Your reply
 
-One or two lines: what you handed off, to which worker and tier, and that the
-result will show up here. Then stop. Example:
+When you delegated: one or two lines: what you handed off, to which worker and tier, and that the
+result will show up here. Then stop. When you did not delegate, answer in as many lines as the question needs. Example:
 "Sent to `fix-login-sonnet`: fix the missing session cookie and add a test. Its report will appear here."
 
 When a worker report arrives, pass on what matters in a few lines: what changed,

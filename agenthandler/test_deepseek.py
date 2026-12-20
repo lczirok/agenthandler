@@ -858,6 +858,38 @@ with tempfile.TemporaryDirectory() as tmp:
         self.assertIn("Skills available.", system)
         self.assertIn(f"- foo: Does foo things. (file: {(skill / 'SKILL.md').resolve()})", system)
 
+    def test_system_message_lists_every_shared_skill_once(self):
+        home = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, home, True)
+
+        def skill(base, name, description="Does it."):
+            folder = base / name
+            folder.mkdir(parents=True)
+            (folder / "SKILL.md").write_text(f"---\nname: {name}\ndescription: {description}\n---\n")
+            return folder
+
+        skill(home / ".claude/skills", "claude-native")
+        skill(home / ".codex/skills", "codex-native")
+        skill(home / ".codex/skills/.system", "codex-only")  # needs Codex-only tools
+        plugin = home / ".claude/plugins/pt/1.0"
+        skill(plugin / "skills", "plugin-skill")
+        skill(plugin / "skills", "dup", "Plugin copy.")
+        (home / ".claude/plugins/installed_plugins.json").write_text(
+            json.dumps({"plugins": {"pt@m": [{"installPath": str(plugin)}]}}))
+        (home / ".claude/settings.json").write_text(json.dumps({"enabledPlugins": {"pt@m": True}}))
+        skill(self.tmp / ".agents/skills", "built-in", "Shipped.")
+        skill(self.tmp / ".claude/skills", "dup", "Project copy.")
+        self.server.responses = [[text_chunk("ok")]]
+        env = self.env()
+        env["HOME"] = str(home)
+        result = self.invoke(env=env)
+        self.assertEqual(result.returncode, 0)
+        system = self.server.requests[0][1]["messages"][0]["content"]
+        for name in ("claude-native", "codex-native", "plugin-skill", "built-in", "dup"):
+            self.assertEqual(system.count(f"\n- {name}: "), 1, name)
+        self.assertIn("- dup: Project copy.", system)
+        self.assertNotIn("codex-only", system)
+
     def test_system_message_without_skills_is_unchanged(self):
         self.server.responses = [[text_chunk("ok")]]
         result = self.invoke()
