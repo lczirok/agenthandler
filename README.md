@@ -1,10 +1,10 @@
 # AgentHandler
 
 One terminal. Multiple AI coding agents. Your existing subscriptions.
-Coordinate Claude Code, Codex, OpenCode and DeepSeek: delegate tasks, isolate parallel changes in git worktrees, keep project knowledge and control AI spending. MIT licensed, local-first.
+Coordinate Claude Code, Codex, OpenCode, DeepSeek and local Ollama chat: delegate tasks, isolate parallel changes in git worktrees, keep project knowledge and control AI spending. MIT licensed, local-first.
 
 AgentHandler is one terminal app for running a coordinator and named worker agents on
-each of your projects, across Claude Code, Codex, OpenCode and DeepSeek. You talk to the
+each of your projects, across Claude Code, Codex, OpenCode, DeepSeek and Ollama. You talk to the
 coordinator or to any worker directly, and every agent runs through its provider's own
 installed CLI (or, for DeepSeek, straight to its API) and your own accounts. It is a
 local Linux TUI with no containers and no always-running service.
@@ -20,11 +20,14 @@ local Linux TUI with no containers and no always-running service.
   brings the work back.
 - **Coder route.** `/coder deepseek deepseek-v4-pro` sends implementation work to
   DeepSeek while the coordinator stays on a stronger model.
+- **Automatic wake-ups.** The coordinator is woken when a worker finishes or fails, and
+  checks on running workers every 300s (skipped when nothing changed).
 - **Tasks window** (F7) that you and the agents both keep up to date.
 - **Project memory.** `AGENTS.md` and `PROJECT_MEMORY.md` go to every agent on every turn.
 - **Context control.** The header shows each agent's context size; `/compact` summarizes
   it into a fresh session, automatically past 150k.
-- **Skills** (F4): browse, load, create and edit them per project.
+- **Skills** (F4): browse, load, create and edit them per project. Superpowers, ponytail,
+  `delegation-briefs` and others ship built in.
 
 | Tasks (F7) | Skills (F4) |
 | --- | --- |
@@ -107,8 +110,8 @@ To remove the key, enter `off` in the same field. The following commands also wo
 The provider offers the `deepseek-v4-pro` and `deepseek-flash` models; `/coder deepseek
 deepseek-v4-pro` routes implementation work to DeepSeek while the coordinator stays on a
 stronger model. `/deepseek-key` with no argument shows the masked key, and `/deepseek-key
-off` clears it. Running DeepSeek through OpenCode (`opencode` with `deepseek/...` models)
-still works as the fallback.
+off` clears it. Running DeepSeek through OpenCode (`opencode` with `deepseek/...` models) is an optional
+alternative route. A direct DeepSeek worker stops after 50 model calls in one turn.
 
 ## Ollama (local chat)
 
@@ -184,13 +187,19 @@ scalars, comments) so AgentHandler keeps Textual as its only runtime dependency.
 
 ## Working with agents
 
+- **Coordinator tree.** The coordinator is the root and its direct children are workers.
+  Workers may start their own subagents freely; each deeper launch needs approval from
+  the first-level worker that owns the branch, which decides pending requests with a
+  fenced `approvals` block.
 - **Delegation.** Workers appear when the coordinator submits its delegation. They use the
   default models unless it names one, keep their provider and model, and are reused by
   name. A model the provider's CLI does not list is refused (anything is allowed while the
   list is unknown, except for Ollama tags, which must resolve to an installed tag or a clear
   endpoint diagnostic). Chat-only workers are marked in the roster and reject tool-requiring
-  routes. The coordinator does only instant work itself and hands longer jobs to workers.
-  `skills/background-delegation` is the same rule as a skill for plain Claude Code
+  routes. The coordinator answers questions and design discussion itself and hands edits, tests
+  and long reads to workers. When a worker finishes or fails, the coordinator is woken
+  to collect the result. Failure wakes are at least 30s apart and pause for a worker
+  after 3 failures in a row. `skills/background-delegation` is the same rule as a skill for plain Claude Code
   or Codex sessions: link it into `~/.claude/skills` or `~/.codex/skills`.
 - **Direct chats.** F5 or `/new NAME` starts an agent you talk to yourself. Messages to a
   busy agent queue in order; the working line shows the run time, latest step and queue
@@ -230,8 +239,8 @@ scalars, comments) so AgentHandler keeps Textual as its only runtime dependency.
 agents changed something, until you open the list. Agents manage tasks with a fenced
 `tasks` block in their reply, applied when the turn ends and hidden from the chat; every
 agent's prompt lists the open ones. The rules are in the built-in `agenthandler-tasks`
-skill, linked into each project you open (`.claude/skills` and `.agents/skills`, kept out
-of git). Turn it off per project in F4 or with `/skill off agenthandler-tasks`.
+skill, linked into each project you open (kept out of git). Open tasks are listed to
+agents only when they change, capped at the 10 newest plus a count of older ones. Turn it off per project in F4 or with `/skill off agenthandler-tasks`.
 
 ## Skills and project memory
 
@@ -239,9 +248,13 @@ of git). Turn it off per project in F4 or with `/skill off agenthandler-tasks`.
 synced from claude.ai), enabled Claude plugins, `~/.codex/skills`, `~/.agents/skills` and
 the AgentHandler library `~/.local/share/agenthandler/skills`. Each row shows its state
 (*loaded* here, *global*, *in repo* or *off*) and source, with a preview of `SKILL.md`.
-Loading symlinks the skill into the project's `.claude/skills` (Claude, OpenCode) and
-`.agents/skills` (Codex, OpenCode) and adds those paths to `.git/info/exclude`;
-offloading only removes the symlinks.
+Skills are shared by Claude, Codex and DeepSeek, and each CLI sees each skill once.
+Loading symlinks the skill only into the folder of a CLI that does not already load it
+natively (`.claude/skills` for Claude, `.agents/skills` for Codex; OpenCode reads both) and adds those paths to
+`.git/info/exclude`; offloading only removes the symlinks. Built-in skills (Superpowers,
+ponytail, `delegation-briefs`, `agenthandler-tasks`, `coordinator-supervision`) are on
+by default; turn one off with `/skill off NAME`. DeepSeek does not get skills synced from
+claude.ai, which need Claude's connectors.
 
 The other two tabs show `AGENTS.md` (instructions) and `PROJECT_MEMORY.md` (shared notes);
 `/remember TEXT` appends to the notes.
@@ -251,7 +264,10 @@ The other two tabs show `AGENTS.md` (instructions) and `PROJECT_MEMORY.md` (shar
 `ctx 85k` in the header means about 85,000 input tokens, as last reported by the provider
 CLI; it turns yellow past 100k and red past 150k. A resumed session keeps the whole
 conversation, so this grows every turn. `/compact` has the agent summarize it and starts a
-fresh session with the summary; `/clear` just drops the session. Agents are compacted
+fresh session with the summary; `/clear` just drops the session. To save tokens, resumed
+turns resend the static rules, provider list, project memory and open tasks only when they
+changed or were never delivered; `scripts/token_usage.py` measures token usage from
+Claude Code transcripts. Agents are compacted
 automatically past 150000 tokens; change that with `/autocompact TOKENS` or
 `/autocompact off`. In a narrow terminal the header may cut the `ctx` label off.
 
@@ -326,8 +342,8 @@ Type `/` in the message box for a list of every command: **↑/↓** move, **Ent
 Transcripts, session IDs and settings are in SQLite under `$XDG_STATE_HOME/agenthandler/`
 (default `~/.local/state/agenthandler/`). Per-project `.agenthandler.yaml` (or the older
 `.agenthandler.json` fallback) supplies declarative route and local Ollama client/server
-defaults; explicit SQLite settings keep precedence. Settings shows costs reported by
-OpenCode; billing reconciliation and subscription quota meters are not done yet.
+defaults; explicit SQLite settings keep precedence. The spend report currently works only with OpenCode;
+per-integration spend reporting (Claude, Codex, DeepSeek, Ollama) is planned. Billing reconciliation and subscription quota meters are not done yet.
 
 ## Development
 

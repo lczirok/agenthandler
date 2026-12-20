@@ -675,7 +675,7 @@ if prompt.startswith('Role: Coordinator') and 'demo delegate' in prompt.lower():
     words = prompt.rsplit('Current message:\n', 1)[-1].split()
     count = min(int(words[-1]), 20) if words[-1].isdigit() else 2
     jobs = [
-        {'worker': f'review-{i + 1}', 'provider': ('claude', 'opencode', 'codex')[i % 3],
+        {'worker': f'review-{i + 1}', 'provider': ('claude', 'deepseek', 'codex')[i % 3],
          'task': f'Review project component {i + 1}.'}
         for i in range(count)
     ]
