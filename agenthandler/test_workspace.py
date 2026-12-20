@@ -409,6 +409,36 @@ class PromptSizeTest(WorkspaceTest):
         self.assertIn("provider claude with model sonnet",
                       self.workspace.prompt(self.project, "coordinator", "You", "go", True))
 
+    def test_failed_fresh_turn_gives_the_full_coordinator_rules_on_retry(self):
+        self.workspace.prompt(self.project, "coordinator", "You", "go", False)
+        self.deliver("coordinator", error="CLI could not start")
+        retry = self.workspace.prompt(self.project, "coordinator", "You", "go", True)
+        self.assertIn("Coordinate the project.", retry)
+        self.assertIn('[{"worker":"docs-review"', retry)
+        self.assertNotIn("Same coordinator rules", retry)
+
+    def test_failed_fresh_turn_gives_the_full_worker_rules_on_retry(self):
+        self.workspace.prompt(self.project, "lead", "You", "go", False)
+        self.deliver("lead", error="CLI could not start")
+        retry = self.workspace.prompt(self.project, "lead", "You", "go", True)
+        self.assertIn("Workers do not see other chats", retry)
+        self.assertNotIn("Same delegation rules", retry)
+
+    def test_delivered_coordinator_rules_come_back_as_a_stub(self):
+        self.workspace.prompt(self.project, "coordinator", "You", "go", False)
+        self.deliver("coordinator")
+        resumed = self.workspace.prompt(self.project, "coordinator", "You", "go", True)
+        self.assertIn("Same coordinator rules", resumed)
+        self.assertNotIn("Coordinate the project.", resumed)
+
+    def test_cleared_coding_route_is_announced_on_a_resumed_turn(self):
+        self.workspace.save_setting("", "coder", "deepseek deepseek-flash")
+        self.workspace.prompt(self.project, "coordinator", "You", "go", False)
+        self.deliver("coordinator")
+        self.workspace.save_setting("", "coder", "")
+        self.assertIn("No fixed coding route is set.",
+                      self.workspace.prompt(self.project, "coordinator", "You", "go", True))
+
     def test_static_blocks_are_per_session_not_per_role(self):
         memory = self.project / "PROJECT_MEMORY.md"
         memory.write_text("- one\n")

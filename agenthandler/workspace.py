@@ -863,16 +863,11 @@ class Workspace:
             )
             # The user's next message waits until this turn ends, so the coordinator must end turns fast.
             coder = self.setting("", "coder")
-            # With a coding route set, the generic claude tier hint would pull coding back to sonnet/haiku.
-            tiers = ("Match the model to the task: coding goes to the coding route below; use stronger models "
-                     "only for design, hard bugs and review. " if coder else
-                     "Match the model to the task, e.g. for claude: haiku for mechanical work, sonnet for "
-                     "normal fixes and features, opus for design or hard bugs. ")
             sections.append(
                 "Stay responsive: messages the user sends while you work wait until your turn ends. "
                 "Do only instant work yourself (a few seconds, a couple of tool calls). Delegate anything "
                 "longer (edits, tests, builds, research, reviews) to workers instead of your own subagents, "
-                "which would keep this turn busy. " + tiers +
+                "which would keep this turn busy. "
                 "Workers do not see this chat, so give each a self-contained task. Workers share the project "
                 'folder; to run workers on overlapping files in parallel, add "isolation":"worktree" to '
                 "each such item: that worker gets its own git worktree on branch ah/NAME. You cannot merge "
@@ -890,16 +885,22 @@ class Workspace:
                 "avoid), append one line `- YYYY-MM-DD (coordinator): ...` to PROJECT_MEMORY.md in the "
                 "project root, creating it if missing; every agent reads that file."
             )
-            if resumed:
+            # Gated by delivery: a resumed session that never received the full rules gets them again.
+            if not self.changed(project, role, "rules", "\n\n".join(sections[fixed:]), resumed, provider, model):
                 del sections[fixed:]
                 sections.append(
                     "Same coordinator rules as at the start of this session. Answer questions, brainstorming, "
                     "design discussion, opinions and explanations yourself in your reply, from this chat, "
                     "project memory and worker reports; do not delegate them. After delegating, reply in one "
                     "or two lines. Record lasting user decisions as one line in PROJECT_MEMORY.md.")
+            # With a coding route set, the generic claude tier hint would pull coding back to sonnet/haiku.
+            tiers = ("Match the model to the task: coding goes to the coding route below; use stronger models "
+                     "only for design, hard bugs and review." if coder else
+                     "Match the model to the task, e.g. for claude: haiku for mechanical work, sonnet for "
+                     "normal fixes and features, opus for design or hard bugs.")
             if coder:
                 coding_provider, _, coding_model = coder.partition(" ")
-                coding = (
+                route = (
                     "Coding route: send all implementation work (code edits, tests, refactors) to workers on "
                     f"provider {coding_provider} with model {coding_model or 'CLI default'}. Write each coding brief so a "
                     "less capable model can follow it: goal, exact files, functions to change, interfaces to "
@@ -908,8 +909,11 @@ class Workspace:
                     "worker on a stronger model check the diff before you call it done. Write each brief step "
                     "by step as described in the delegation-briefs skill; weak models do not infer missing steps."
                 )
-                if self.changed(project, role, "coder", coding, resumed, provider, model):
-                    sections.append(coding)
+            else:
+                route = "No fixed coding route is set."  # a resumed session must learn that a route was cleared
+            block = route + " " + tiers
+            if self.changed(project, role, "coder", block, resumed, provider, model):
+                sections.append(block)
             roster = ", ".join(
                 f"{name} ({provider}, "
                 f"{model or ('no tag selected' if provider in providers.CHAT_ONLY_PROVIDERS else 'CLI default')}"
@@ -994,7 +998,7 @@ class Workspace:
                 '"requires":"tools" when file, shell or repo access is needed. '
                 "Then reply in one or two lines."
             )
-            if resumed:
+            if not self.changed(project, role, "rules", "\n\n".join(sections[fixed:]), resumed, provider, model):
                 del sections[fixed:]
                 sections.append("Same delegation rules as at the start of this session. Then reply in one or two lines.")
             refs = len(sections)
