@@ -871,6 +871,7 @@ with tempfile.TemporaryDirectory() as tmp:
         skill(home / ".claude/skills", "claude-native")
         skill(home / ".codex/skills", "codex-native")
         skill(home / ".codex/skills/.system", "codex-only")  # needs Codex-only tools
+        skill(home / ".claude/skills/synced/org_x", "cloud-docx")  # needs Claude connectors
         plugin = home / ".claude/plugins/pt/1.0"
         skill(plugin / "skills", "plugin-skill")
         skill(plugin / "skills", "dup", "Plugin copy.")
@@ -889,6 +890,7 @@ with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(system.count(f"\n- {name}: "), 1, name)
         self.assertIn("- dup: Project copy.", system)
         self.assertNotIn("codex-only", system)
+        self.assertNotIn("cloud-docx", system)
 
     def test_system_message_without_skills_is_unchanged(self):
         self.server.responses = [[text_chunk("ok")]]

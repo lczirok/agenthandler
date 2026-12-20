@@ -348,6 +348,89 @@ class SupervisionTest(unittest.TestCase):
             (self.project / knowledge.PROJECT_DIRS[0] / name).resolve(), knowledge.BUILTIN / name)
 
 
+class PromptSizeTest(WorkspaceTest):
+    def test_resumed_turn_omits_the_static_blocks_and_a_fresh_turn_has_them(self):
+        (self.project / "PROJECT_MEMORY.md").write_text("- 2026-12-20: keep it short.\n")
+        for role in ("coordinator", "lead"):
+            fresh = self.workspace.prompt(self.project, role, "You", "go", False)
+            self.deliver(role)
+            resumed = self.workspace.prompt(self.project, role, "You", "go", True)
+            self.assertIn("Provider defaults:", fresh)
+            self.assertIn("Chat-only providers:", fresh)
+            self.assertIn("keep it short", fresh)
+            for gone in ("Provider defaults:", "Chat-only providers:", "Model ids you may set", "keep it short"):
+                self.assertNotIn(gone, resumed)
+            self.assertLess(len(resumed), len(fresh) - 800)
+        coordinator = self.workspace.prompt(self.project, "coordinator", "You", "go", True)
+        self.assertIn("do not delegate them", coordinator)  # the answer-it-yourself rule stays
+        self.assertIn("PROJECT_MEMORY.md", coordinator)
+        self.assertNotIn("Coordinate the project.", coordinator)
+        self.assertIn("Coordinate the project.", self.workspace.prompt(self.project, "coordinator", "You", "go", False))
+
+    def test_changed_blocks_come_back_on_a_resumed_turn(self):
+        memory = self.project / "PROJECT_MEMORY.md"
+        memory.write_text("- one\n")
+        self.workspace.prompt(self.project, "coordinator", "You", "go", False)
+        self.deliver("coordinator")
+        memory.write_text("- one\n- two\n")
+        self.assertIn("- two", self.workspace.prompt(self.project, "coordinator", "You", "go", True))
+        self.deliver("coordinator")
+        self.assertNotIn("- two", self.workspace.prompt(self.project, "coordinator", "You", "go", True))
+
+    def deliver(self, role, error=None, provider="demo", model=""):
+        """End ROLE's turn the way update() does, so the blocks of its prompt count as sent unless ERROR."""
+        key = self.project, role
+        self.workspace.active[key] = (str(self.project), role, provider, model)
+        if error:
+            self.workspace.problems[key] = error
+        else:
+            self.workspace.live[key].append(("text", "ok"))
+        self.workspace.finish(self.project, role)
+
+    def test_failed_turn_resends_the_static_blocks(self):
+        (self.project / "PROJECT_MEMORY.md").write_text("- keep it short.\n")
+        self.assertIn("keep it short", self.workspace.prompt(self.project, "lead", "You", "go", True))
+        self.deliver("lead", error="CLI could not start")
+        self.assertIn("keep it short", self.workspace.prompt(self.project, "lead", "You", "go", True))
+
+    def test_successful_turn_omits_the_static_blocks_next_time(self):
+        (self.project / "PROJECT_MEMORY.md").write_text("- keep it short.\n")
+        self.workspace.prompt(self.project, "lead", "You", "go", False)
+        self.deliver("lead")
+        self.assertNotIn("keep it short", self.workspace.prompt(self.project, "lead", "You", "go", True))
+
+    def test_changed_coding_route_is_resent_on_a_resumed_turn(self):
+        self.workspace.save_setting("", "coder", "deepseek deepseek-flash")
+        self.workspace.prompt(self.project, "coordinator", "You", "go", False)
+        self.deliver("coordinator")
+        self.assertNotIn("Coding route:", self.workspace.prompt(self.project, "coordinator", "You", "go", True))
+        self.deliver("coordinator")
+        self.workspace.save_setting("", "coder", "claude sonnet")
+        self.assertIn("provider claude with model sonnet",
+                      self.workspace.prompt(self.project, "coordinator", "You", "go", True))
+
+    def test_static_blocks_are_per_session_not_per_role(self):
+        memory = self.project / "PROJECT_MEMORY.md"
+        memory.write_text("- one\n")
+        self.workspace.prompt(self.project, "lead", "You", "go", False, "claude", "sonnet")
+        self.deliver("lead", provider="claude", model="sonnet")
+        memory.write_text("- one\n- two\n")
+        self.workspace.prompt(self.project, "lead", "You", "go", True, "deepseek", "deepseek-flash")
+        self.deliver("lead", provider="deepseek", model="deepseek-flash")
+        self.assertIn("- two", self.workspace.prompt(self.project, "lead", "You", "go", True, "claude", "sonnet"))
+
+    def test_open_tasks_are_capped_at_ten_with_a_count(self):
+        with self.workspace.db:
+            for number in range(13):
+                self.workspace.db.execute(
+                    "INSERT INTO tasks (project, title, notes, status, owner, created, updated) "
+                    "VALUES (?, ?, '', 'open', 'coordinator', 0, 0)", (str(self.project), f"job {number}"))
+        prompt = self.workspace.prompt(self.project, "coordinator", "You", "go", False)
+        self.assertIn("job 12", prompt)
+        self.assertNotIn("job 2 ", prompt)
+        self.assertIn("+3 older open tasks", prompt)
+
+
 class OllamaRouteTest(WorkspaceTest):
     def test_silent_worker_exit_reports_ollama_guidance_to_both_chats(self):
         key = self.project, "local"

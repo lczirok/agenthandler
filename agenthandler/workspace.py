@@ -3,6 +3,7 @@
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from itertools import chain, zip_longest
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -200,6 +201,7 @@ class Workspace:
         self.context = {}  # (project, role) -> latest input-token count the CLI reported
         self.compacting = {}  # (project, role) while a /compact or auto-compact turn is running
         self.seen = {}  # (project, role) -> newest worker-report id shown in the running turn's prompt
+        self.pending_sent = {}  # (project, role) -> {setting: digest} of blocks the built prompt carries, committed on success
 
     @property
     def models(self):
@@ -812,7 +814,7 @@ class Workspace:
             if key in self.supervising:
                 existing, prompt, access = None, message, "read"
             else:
-                prompt = self.prompt(project, role, author, message, bool(existing))
+                prompt = self.prompt(project, role, author, message, bool(existing), provider, model)
                 access = self.setting(project, "permissions", "project")
             repo = self.worker_repo(project, role)
             cwd = self.worktree(project, role) or repo
@@ -834,9 +836,21 @@ class Workspace:
         self.problems.pop(key, None)
         self.pool.submit(self.run, key, provider, command, stdin, cwd)
 
-    def prompt(self, project, role, author, message, resumed):
+    def changed(self, project, role, name, text, resumed, provider="", model=""):
+        """True if TEXT must be sent: always on a fresh session, else only when it differs from the last delivered send.
+
+        The digest is only pending here; finish() commits it once the turn succeeds.
+        """
+        digest = hashlib.sha1(text.encode()).hexdigest()
+        setting = f"sent:{role}:{provider}:{model}:{name}"  # per session: a model switch A->B->A resends
+        self.pending_sent.setdefault((project, role), {})[setting] = digest
+        return not (resumed and self.setting(project, setting) == digest)  # else the session already holds it
+
+    def prompt(self, project, role, author, message, resumed, provider="", model=""):
+        self.pending_sent.pop((project, role), None)  # an unstarted earlier build delivered nothing
         sections = [f"Role: {role.capitalize()}"]
         if role == "coordinator":
+            fixed = len(sections)  # everything from here to the roster is static instructions
             sections.append(
                 "Coordinate the project. Choose how many workers the task needs, including zero. "
                 "To delegate, include one fenced delegate block with a JSON list of objects. "
@@ -871,22 +885,31 @@ class Workspace:
                 "in your reply, from this chat, project memory and worker reports; do not delegate them. "
                 "After delegating, reply in one or two lines."
             )
-            if coder:
-                provider, _, model = coder.partition(" ")
+            sections.append(
+                "When the user states a lasting decision or preference (providers, models, rules, things to "
+                "avoid), append one line `- YYYY-MM-DD (coordinator): ...` to PROJECT_MEMORY.md in the "
+                "project root, creating it if missing; every agent reads that file."
+            )
+            if resumed:
+                del sections[fixed:]
                 sections.append(
+                    "Same coordinator rules as at the start of this session. Answer questions, brainstorming, "
+                    "design discussion, opinions and explanations yourself in your reply, from this chat, "
+                    "project memory and worker reports; do not delegate them. After delegating, reply in one "
+                    "or two lines. Record lasting user decisions as one line in PROJECT_MEMORY.md.")
+            if coder:
+                coding_provider, _, coding_model = coder.partition(" ")
+                coding = (
                     "Coding route: send all implementation work (code edits, tests, refactors) to workers on "
-                    f"provider {provider} with model {model or 'CLI default'}. Write each coding brief so a "
+                    f"provider {coding_provider} with model {coding_model or 'CLI default'}. Write each coding brief so a "
                     "less capable model can follow it: goal, exact files, functions to change, interfaces to "
                     "keep, acceptance criteria, exact test command, no commit or push. Keep design, debugging "
                     "hard problems and review on stronger models. After a coding worker reports, have a review "
                     "worker on a stronger model check the diff before you call it done. Write each brief step "
                     "by step as described in the delegation-briefs skill; weak models do not infer missing steps."
                 )
-            sections.append(
-                "When the user states a lasting decision or preference (providers, models, rules, things to "
-                "avoid), append one line `- YYYY-MM-DD (coordinator): ...` to PROJECT_MEMORY.md in the "
-                "project root, creating it if missing; every agent reads that file."
-            )
+                if self.changed(project, role, "coder", coding, resumed, provider, model):
+                    sections.append(coding)
             roster = ", ".join(
                 f"{name} ({provider}, "
                 f"{model or ('no tag selected' if provider in providers.CHAT_ONLY_PROVIDERS else 'CLI default')}"
@@ -896,6 +919,7 @@ class Workspace:
                 for provider, model in [self.configured_route(project, name)]
             )
             sections.append("Current workers: " + (roster or "none"))
+            refs = len(sections)
             sections.append("Provider defaults: " + ", ".join(
                 f"{provider}={self.default_model(project, provider) or ('no tag selected' if provider in providers.CHAT_ONLY_PROVIDERS else 'CLI default')}"
                 for provider in PROVIDERS
@@ -914,6 +938,8 @@ class Workspace:
             if available:
                 sections.append("Model ids you may set (never invent one; omit model for the default): "
                                 + "; ".join(available))
+            if not self.changed(project, role, "refs", "\n".join(sections[refs:]), resumed, provider, model):
+                del sections[refs:]
             reports = [(rid, name, body) for rid, name, body in self.history_rows(project, role, 24)
                        if name.startswith("Worker ")]
             if resumed:
@@ -923,8 +949,9 @@ class Workspace:
             else:
                 reports = reports[-6:]
             if reports:
+                limit = 3000 if resumed else 1500  # a fresh session replays old reports; keep them short
                 sections.append("Recent worker reports:\n" + "\n".join(
-                    f"{name}: {body[:3000]}" for _, name, body in reports))
+                    f"{name}: {body[:limit]}" for _, name, body in reports))
                 # Marked seen only once this turn ends successfully; a failed turn's retry repeats them.
                 self.seen[project, role] = max(rid for rid, _, _ in reports)
             direct = self.db.execute(
@@ -936,6 +963,7 @@ class Workspace:
         else:
             parent = self.parent_of(project, role)
             owner = self.branch_owner(project, role)
+            fixed = len(sections)
             if parent == "coordinator":
                 sections.append(
                     "You are a first-level worker and may open direct subagents freely. To delegate, include "
@@ -966,6 +994,10 @@ class Workspace:
                 '"requires":"tools" when file, shell or repo access is needed. '
                 "Then reply in one or two lines."
             )
+            if resumed:
+                del sections[fixed:]
+                sections.append("Same delegation rules as at the start of this session. Then reply in one or two lines.")
+            refs = len(sections)
             sections.append("Provider defaults: " + ", ".join(
                 f"{provider}={self.default_model(project, provider) or ('no tag selected' if provider in providers.CHAT_ONLY_PROVIDERS else 'CLI default')}"
                 for provider in PROVIDERS
@@ -984,6 +1016,8 @@ class Workspace:
             if available:
                 sections.append("Model ids you may set (never invent one; omit model for the default): "
                                 + "; ".join(available))
+            if not self.changed(project, role, "refs", "\n".join(sections[refs:]), resumed, provider, model):
+                del sections[refs:]
             own = [name for name in self.agents(project)[1:] if self.parent_of(project, name) == role]
             if own:
                 sections.append("Your subagents: " + ", ".join(own))
@@ -991,7 +1025,7 @@ class Workspace:
                        if name.startswith("Worker ")]
             if reports:
                 sections.append("Recent worker reports:\n" + "\n".join(
-                    f"{name}: {body[:3000]}" for _, name, body in reports[-6:]))
+                    f"{name}: {body[:3000 if resumed else 1500]}" for _, name, body in reports[-6:]))
         pending = self.delegation_requests(project, status="pending")
         owned = [request for request in pending if request["owner"] == role]
         if owned:
@@ -1016,10 +1050,14 @@ class Workspace:
                 for request in mine))
         todo = self.tasks(project, include_done=False)
         if todo:
-            sections.append("Open tasks:\n" + "\n".join(
-                f"#{task_id} [{status}] {title} ({owner})"
-                for task_id, status, title, owner, *_ in sorted(todo, reverse=True)[:20])
-                + "\nManage tasks with a ```tasks block; see the agenthandler-tasks skill.")
+            shown = sorted(todo, reverse=True)[:10]
+            lines = "\n".join(f"#{task_id} [{status}] {title} ({owner})"
+                              for task_id, status, title, owner, *_ in shown)
+            if len(todo) > len(shown):
+                lines += f"\n+{len(todo) - len(shown)} older open tasks; F7 lists them"
+            if self.changed(project, role, "tasks", lines, resumed, provider, model):
+                sections.append("Open tasks:\n" + lines
+                                + "\nManage tasks with a ```tasks block (agenthandler-tasks skill).")
         if not resumed:
             sections.append("Use project instructions in AGENTS.md when present.")
             summary = self.setting(project, f"summary:{role}")
@@ -1031,11 +1069,13 @@ class Workspace:
                 earlier = [(name, body) for name, body in self.history(project, role, 13)[:-1] if name != "Tool"]
                 if earlier:
                     sections.append("Earlier conversation with this agent:\n" + "\n".join(
-                        f"{name}: {body[:1500]}" for name, body in earlier))
+                        f"{name}: {body[:500]}" for name, body in earlier))
         memory = project / "PROJECT_MEMORY.md"
         if memory.is_file():
             with memory.open(errors="replace") as stream:
-                sections.append("Shared project memory:\n" + stream.read(12000))
+                text = stream.read(12000)
+            if self.changed(project, role, "memory", text, resumed, provider, model):
+                sections.append("Shared project memory:\n" + text)
         sections.append(f"Message from {author}.\nCurrent message:\n{message}")
         return "\n\n".join(sections)
 
@@ -1232,6 +1272,7 @@ class Workspace:
         reply = "\n".join(entry for kind, entry in output if kind == "text")
         output.clear()
         error = self.problems.pop(key, None)
+        pending = self.pending_sent.pop(key, {})
         if not error and not reply.strip() and identity[2] == "ollama":
             error = ("No reply from Ollama. Check that Ollama is running and verify /ollama-url, "
                      "then pick an installed tag with /model.")
@@ -1265,6 +1306,9 @@ class Workspace:
                 self.add(project, role, "Error", f"Compaction failed, the session is kept: {error or 'no summary received.'}")
             self.start(project, role)
             return
+        if not error and reply.strip():  # a failed turn may not have reached the agent: keep the blocks pending
+            for setting, digest in pending.items():
+                self.save_setting(project, setting, digest)
         if error or not reply:
             self.add(project, role, "Error", error or "No response received. Check CLI login and model configuration.")
         if not error:

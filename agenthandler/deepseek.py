@@ -726,8 +726,8 @@ def native_skill_manifests():
     except (OSError, ValueError, AttributeError, KeyError, IndexError, TypeError):
         pass
     for root in roots:
-        # .system skills need Codex-only tools
-        yield from (m for m in sorted(root.rglob("SKILL.md")) if ".system" not in m.parts)
+        # .system needs Codex-only tools; synced are Claude cloud skills that need its connectors
+        yield from (m for m in sorted(root.rglob("SKILL.md")) if not {".system", "synced"} & set(m.parts))
 
 
 def skill_index(cwd):

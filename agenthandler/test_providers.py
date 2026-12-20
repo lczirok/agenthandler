@@ -637,7 +637,7 @@ class TaskTest(unittest.TestCase):
         delegate = json.dumps([{"worker": "helper", "provider": "codex", "task": "do it"}])
         self.reply("coordinator", f"Plan.\n\n{self.block({'add': 'Big job'})}\n\n```delegate\n{delegate}\n```")
         self.assertIn("helper", self.workspace.agents(self.project))
-        prompt = self.workspace.prompt(self.project, "helper", "You", "hi", True)
+        prompt = self.workspace.prompt(self.project, "helper", "You", "hi", False)
         self.assertIn("#1 [open] Big job (coordinator)", prompt)
         self.assertIn("agenthandler-tasks", prompt)
         self.workspace.update_task(self.project, 1, status="done")
