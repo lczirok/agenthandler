@@ -16,6 +16,7 @@ import sqlite3
 import subprocess
 import threading
 import time
+import uuid
 
 from . import config, knowledge, providers
 
@@ -134,6 +135,16 @@ class Workspace:
     def __init__(self, path, demo=False):
         self.demo = demo
         self.db = sqlite3.connect(path)
+        self.token = uuid.uuid4().hex
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS owner (
+                id INTEGER PRIMARY KEY CHECK(id=1), token TEXT, pid INTEGER, host TEXT, started REAL
+            );
+""")
+        # Taking over: the previously running instance sees its token vanish and closes itself.
+        self.db.execute("INSERT OR REPLACE INTO owner VALUES (1, ?, ?, ?, ?)",
+                        (self.token, os.getpid(), os.uname().nodename, time.time()))
+        self.db.commit()
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS messages (
                 id INTEGER PRIMARY KEY, project TEXT, role TEXT, author TEXT, body TEXT
@@ -708,6 +719,8 @@ class Workspace:
 
     def wake_coordinators(self):
         """Start one coordinator turn per project for worker reports it has not seen yet."""
+        if not self.owns():
+            return
         now = time.monotonic()
         if now - self.last_recovery >= 5:  # rows left by an instance that has since died
             self.last_recovery = now
@@ -728,7 +741,7 @@ class Workspace:
 
     def supervise(self):
         """Check each busy project at most once per interval, without queueing ticks."""
-        if self._closed:
+        if self._closed or not self.owns():
             return
         self.wake_coordinators()
         now = time.monotonic()
@@ -838,7 +851,7 @@ class Workspace:
 
     def start(self, project, role):
         key = project, role
-        if key in self.active or not self.pending[key]:
+        if key in self.active or not self.pending[key] or not self.owns():
             return
         author, message = self.pending[key].popleft()
         # Only the turn that really carries the summary prompt is a compaction, not one queued before it.
@@ -1763,6 +1776,13 @@ class Workspace:
                     return False
                 return True
         return False
+
+    def owns(self):
+        try:
+            row = self.db.execute("SELECT token FROM owner WHERE id=1").fetchone()
+        except sqlite3.OperationalError:  # busy DB: assume still owner and retry next tick
+            return True
+        return bool(row) and row[0] == self.token
 
     def close(self):
         """Stop every running turn and shut the workspace down; safe to call more than once.
