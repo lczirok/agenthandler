@@ -1103,6 +1103,7 @@ class AgentHandler(App):
         self.set_interval(0.2, self.tick)
         self.set_interval(1, self.workspace.supervise)
         self.set_interval(3, self.refresh_knowledge)
+        self.set_interval(3, self.check_owner)
         for project in self.projects:
             self.load_builtin_skills(project)
         self.select(self.project, self.role)
@@ -1599,6 +1600,11 @@ class AgentHandler(App):
             return
         node._last_label = label
         node.set_label(label)
+
+    def check_owner(self):
+        if not self.workspace.demo and not self.workspace.owns():
+            self.notify("Another AgentHandler instance took over; closing", severity="warning")
+            self.set_timer(1.5, self.action_quit)
 
     def tick(self):
         if not self.is_running:

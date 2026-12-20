@@ -1134,6 +1134,28 @@ class ProviderDefaultTest(WorkspaceTest):
         self.assertEqual(self.workspace.route(self.project, "worker-sub"), ("ollama", "qwen4:latest"))
 
 
+class OwnerTest(unittest.TestCase):
+    def test_newest_instance_owns_and_old_close_keeps_row(self):
+        database = Path(tempfile.mkdtemp()) / "owner.db"
+        first = Workspace(database, demo=True)
+        self.assertTrue(first.owns())
+        second = Workspace(database, demo=True)
+        try:
+            self.assertFalse(first.owns())
+            self.assertTrue(second.owns())
+            first.pending[("p", "r")].append(("user", "hi"))
+            first.start("p", "r")
+            self.assertEqual(len(first.pending[("p", "r")]), 1)  # the old instance starts nothing
+            self.assertFalse(first.active)
+            first.close()
+            self.assertTrue(second.owns())
+            self.assertEqual(
+                second.db.execute("SELECT token FROM owner").fetchall(), [(second.token,)])
+        finally:
+            first.close()
+            second.close()
+
+
 class OllamaModelCacheTest(unittest.TestCase):
     def test_cache_is_keyed_by_effective_normalized_endpoint_including_in_flight(self):
         project_a = Path(tempfile.mkdtemp())
