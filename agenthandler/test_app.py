@@ -472,6 +472,7 @@ class DemoFlow(unittest.IsolatedAsyncioTestCase):
                 app.close_project(first)
                 self.assertEqual(app.projects, [first])
                 app.open_project(second)
+                await settle(app, pilot, lambda: not workspace.active)  # a running agent makes close ask y/n instead
                 app.close_project(first)
                 await pilot.pause(0.2)
                 self.assertEqual((app.projects, app.project), ([second], second))
