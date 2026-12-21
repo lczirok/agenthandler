@@ -35,12 +35,15 @@ COMMANDS = {
     "memory": ("/memory", "view or edit PROJECT_MEMORY.md"),
     "project": ("/project [PATH]", "switch, browse or create projects (PATH opens or creates it)"),
     "settings": ("/settings", "connections, default models, coordinator"),
+    "usage": ("/usage [today|7d|all]", "local token usage summary grouped by provider and model"),
     "interrupt": ("/interrupt", "stop the selected agent's current turn"),
+    "frontier": ("/frontier approve|reject ID", "user-only decision on one pending frontier-model launch"),
 }
 REQUIRED = {"merge": 1, "new": 1, "rename": 2, "model": 1, "provider": 1, "default": 1, "login": 1, "skill": 2,
-            "remember": 1, "clean": 1}
+            "remember": 1, "clean": 1, "frontier": 2}
 SKILL_ACTIONS = {"load": "load into this project", "off": "offload from this project",
                  "add": "add from a folder path or git URL, then load", "new": "create one and open it in $EDITOR"}
+USAGE_PERIODS = ("today", "7d", "all")
 
 
 def options(app, head, done):
@@ -58,6 +61,12 @@ def options(app, head, done):
         return [(name, "") for name in app.workspace.agents(project)]
     if head == "clean" and not done:
         return [("stopped-agents", "close stopped workers and clear finished tasks and jobs")]
+    if head == "frontier" and not done:
+        return [("approve", "allow one exact pending frontier turn"), ("reject", "deny it")]
+    if head == "frontier" and len(done) == 1:
+        return [(str(request["id"]),
+                 f"{request['worker']} {request['provider']}/{request['model']}")
+                for request in app.workspace.frontier_requests(project, status="pending")]
     if head == "merge" and not done:
         return [(name, "") for name in app.workspace.agents(project)[1:] if app.workspace.worktree(project, name)]
     if head == "login" and done == ["opencode"]:
@@ -68,6 +77,8 @@ def options(app, head, done):
             or (head == "new" and len(done) == 2):
         provider = done[-1] if done and head != "model" else app.workspace.configured_route(project, app.role)[0]
         return [("default", "CLI default"), *((model, "") for model in app.model_list(provider))]
+    if head == "usage" and not done:
+        return [("today", "since local midnight"), ("7d", "last seven days"), ("all", "all recorded calls")]
     if head == "skill" and not done:
         return list(SKILL_ACTIONS.items())
     if head == "skill" and len(done) == 1 and done[0] in ("load", "off"):
@@ -103,8 +114,13 @@ def ready(text):
         return args == ["stopped-agents"]
     if head == "permissions":
         return len(args) == 1 and args[0] in ACCESS
+    if head == "usage":
+        return len(args) <= 1 and (not args or args[0] in USAGE_PERIODS)
     if head == "skill":
         return len(args) == 2 and args[0] in SKILL_ACTIONS
+    if head == "frontier":
+        return (len(args) == 2 and args[0] in ("approve", "reject")
+                and args[1].isdigit() and int(args[1]) > 0)
     return True
 
 
@@ -132,6 +148,11 @@ def run(app, text):
     workspace, project = app.workspace, app.project
     if head in ("close", "rename") and app.child:
         raise ValueError("Sub-agents are read-only; select the parent agent first.")
+    if head == "frontier":
+        if (len(args) != 2 or args[0] not in ("approve", "reject")
+                or not args[1].isdigit() or int(args[1]) <= 0):
+            raise ValueError("Usage: /frontier approve|reject ID")
+        return workspace.decide_frontier(project, int(args[1]), args[0])
     if head == "model":
         if len(args) != 1:
             raise ValueError("Usage: /model ID   (Tab completes, 'default' = CLI default)")
@@ -329,6 +350,10 @@ def run(app, text):
         path.mkdir(parents=True, exist_ok=True)
         app.open_project(path)
         return f"{'Created and opened' if created else 'Opened'} {path}."
+    if head == "usage":
+        if len(args) > 1 or (args and args[0] not in USAGE_PERIODS):
+            raise ValueError("Usage: /usage [today|7d|all]")
+        return _usage_report(workspace, project, args[0] if args else "today")
     if head == "settings":
         app.action_settings()
         return ""
@@ -336,6 +361,49 @@ def run(app, text):
         app.action_interrupt()
         return ""
     raise ValueError(f"Unknown command /{head}. Type / to see the commands.")
+
+
+def _usage_report(workspace, project, period):
+    """Render the local token usage summary for PERIOD."""
+    now = datetime.datetime.now()
+    since = None
+    label = "all recorded calls"
+    if period == "today":
+        since = datetime.datetime.combine(now.date(), datetime.time.min).timestamp()
+        label = f"today ({now.date()})"
+    elif period == "7d":
+        since = now.timestamp() - 7 * 86400
+        label = "last 7 days"
+    summary = workspace.usage_summary(project, since=since)
+
+    def show(value):
+        return "unknown" if value is None else str(value)
+
+    def hit_rate(value):
+        return "unknown" if value is None else f"{value * 100:.1f}%"
+
+    def stamp(value):
+        return "unknown" if value is None else datetime.datetime.fromtimestamp(value).strftime("%Y-%m-%d %H:%M")
+
+    def detail(entry):
+        return (f"{entry['calls']} calls · input {show(entry['input_tokens'])} · "
+                f"cache hit {show(entry['cache_hit_tokens'])} · "
+                f"cache miss {show(entry['cache_miss_tokens'])} · "
+                f"output {show(entry['output_tokens'])} · "
+                f"cache hit rate {hit_rate(entry['cache_hit_rate'])} · "
+                f"incomplete usage {entry['incomplete']}")
+
+    if not summary["calls"]:
+        return f"Usage {label}: no API calls recorded."
+    lines = [
+        f"Usage {label}: {detail(summary)} · "
+        f"range {stamp(summary['start'])} to {stamp(summary['end'])}"
+    ]
+    for group in summary["groups"]:
+        provider = group["provider"] or "unknown"
+        model = group["model"] or "unknown"
+        lines.append(f"{provider}/{model}: {detail(group)}")
+    return "\n".join(lines)
 
 
 def skill(app, args):

@@ -11,8 +11,9 @@ from concurrent.futures import Future
 from unittest import mock
 
 from .__main__ import project_label
-from .providers import (cli_children, cli_launches, codex_context, command, events, input_tokens, models,
-                        shell_command, strip_heredocs, tool_line)
+from .providers import (affordable_agent_model, agent_model_allowed, agent_model_error, cli_children,
+                        cli_launches, codex_context, command, events, filter_agent_models, input_tokens,
+                        models, shell_command, strip_heredocs, tool_line)
 from .workspace import Workspace
 
 
@@ -240,6 +241,91 @@ class ContextTest(unittest.TestCase):
         workspace.incoming.put((key, "context", 80000))
         workspace.update()
         self.assertEqual(workspace.context_tokens(project, "docs"), 80000)
+
+
+DEEPSEEK_USAGE = json.dumps({"type": "usage", "request_id": "req-1", "model": "deepseek-v4-pro",
+                             "session_id": "sess-1", "outcome": "complete", "complete": True,
+                             "finish_reason": "stop", "usage": {
+                                 "prompt_tokens": 1234, "prompt_cache_hit_tokens": 0,
+                                 "prompt_cache_miss_tokens": 1234, "completion_tokens": 0,
+                                 "completion_tokens_details": {"reasoning_tokens": 0},
+                                 "total_tokens": 1234, "unknown_metric": {"nested": True}}})
+
+
+class UsageEventTest(unittest.TestCase):
+    def test_deepseek_usage_event_preserves_metrics_zeros_and_unknown_fields(self):
+        found = list(events("deepseek", DEEPSEEK_USAGE))
+        usage = [value for kind, value in found if kind == "usage"]
+        self.assertEqual(len(usage), 1)
+        self.assertEqual(usage[0]["request_id"], "req-1")
+        self.assertEqual(usage[0]["model"], "deepseek-v4-pro")
+        self.assertEqual(usage[0]["provider"], "deepseek")
+        self.assertEqual(usage[0]["session_id"], "sess-1")
+        self.assertEqual(usage[0]["outcome"], "complete")
+        self.assertIs(usage[0]["complete"], True)
+        self.assertIs(usage[0]["usage_complete"], True)
+        self.assertEqual(usage[0]["finish_reason"], "stop")
+        self.assertEqual(usage[0]["usage"], {
+            "prompt_tokens": 1234, "prompt_cache_hit_tokens": 0,
+            "prompt_cache_miss_tokens": 1234, "completion_tokens": 0,
+            "completion_tokens_details": {"reasoning_tokens": 0}, "reasoning_tokens": 0,
+            "total_tokens": 1234, "unknown_metric": {"nested": True},
+        })
+        self.assertEqual([value for kind, value in found if kind == "context"], [])
+
+    def test_interrupted_outcome_and_missing_values_are_preserved(self):
+        line = json.dumps({"type": "usage", "request_id": "req-2", "model": "deepseek-v4-pro",
+                           "outcome": "interrupted", "complete": False, "usage": {
+                               "prompt_tokens": 10, "prompt_cache_hit_tokens": 4,
+                               "prompt_cache_miss_tokens": 6}})
+        usage = [value for kind, value in events("deepseek", line) if kind == "usage"]
+        self.assertEqual(len(usage), 1)
+        self.assertEqual(usage[0]["outcome"], "interrupted")
+        self.assertIs(usage[0]["complete"], False)
+        self.assertIs(usage[0]["usage_complete"], False)  # completion_tokens is missing from this event
+        self.assertNotIn("finish_reason", usage[0])
+        self.assertNotIn("reasoning_tokens", usage[0]["usage"])
+        self.assertNotIn("completion_tokens", usage[0]["usage"])
+
+    def test_reasoning_tokens_are_read_from_completion_details_when_reported(self):
+        line = json.dumps({"type": "usage", "request_id": "req-3",
+                           "outcome": "complete", "complete": True, "usage": {
+                               "prompt_tokens": 10, "completion_tokens": 8,
+                               "completion_tokens_details": {"reasoning_tokens": 5}}})
+        usage = [value for kind, value in events("deepseek", line) if kind == "usage"][0]
+        self.assertEqual(usage["usage"]["reasoning_tokens"], 5)
+        self.assertEqual(usage["usage"]["completion_tokens_details"], {"reasoning_tokens": 5})
+        self.assertIs(usage["complete"], True)
+        self.assertIs(usage["usage_complete"], False)  # cache metrics were not reported
+
+    def test_usage_completeness_and_stream_completion_are_independent(self):
+        interrupted = json.dumps({"type": "usage", "request_id": "req-4",
+                                  "outcome": "interrupted", "complete": False, "usage": {
+                                      "prompt_tokens": 10, "prompt_cache_hit_tokens": 4,
+                                      "prompt_cache_miss_tokens": 6, "completion_tokens": 2}})
+        complete = json.dumps({"type": "usage", "request_id": "req-5",
+                               "outcome": "complete", "complete": True,
+                               "usage": {"prompt_tokens": 10}})
+        found_interrupted = [value for kind, value in events("deepseek", interrupted) if kind == "usage"][0]
+        self.assertIs(found_interrupted["complete"], False)
+        self.assertIs(found_interrupted["usage_complete"], True)
+        found_complete = [value for kind, value in events("deepseek", complete) if kind == "usage"][0]
+        self.assertIs(found_complete["complete"], True)
+        self.assertIs(found_complete["usage_complete"], False)
+
+    def test_missing_usage_is_not_a_usage_event(self):
+        for line in (json.dumps({"type": "usage", "request_id": "req-1"}),
+                     json.dumps({"type": "usage", "request_id": "req-1", "usage": {}}),
+                     json.dumps({"type": "usage", "request_id": "req-1", "usage": {},
+                                 "outcome": "interrupted", "complete": False}),
+                     json.dumps({"choices": [{"delta": {"content": "ok"}}]})):
+            self.assertEqual([value for kind, value in events("deepseek", line) if kind == "usage"], [])
+
+    def test_context_still_comes_from_the_assistant_usage_line(self):
+        line = json.dumps({"type": "assistant", "message": {"content": [], "usage": {"input_tokens": 1234}}})
+        found = list(events("deepseek", line))
+        self.assertIn(("context", 1234), found)
+        self.assertFalse([value for kind, value in found if kind == "usage"])
 
 
 class CoordinatorReportsTest(unittest.TestCase):
@@ -688,12 +774,92 @@ class ModelCheckTest(unittest.TestCase):
     def test_known_empty_and_unlisted_providers_pass(self):
         self.assertEqual(self.delegate(model="deepseek/deepseek-flash"), ["docs"])
         self.assertIn("other", self.delegate(worker="other", model=""))
-        self.assertIn("free", self.delegate(worker="free", provider="codex", model="anything"))
+        self.assertEqual(self.workspace.route(self.project, "other"),
+                         ("opencode", "deepseek/deepseek-flash"))
+        self.assertIn("free", self.delegate(worker="free", provider="codex", model="gpt-6.2-sol"))
+        # Unknown cloud models are refused for agent launches even without a cached model list.
+        self.assertNotIn("unknown", self.delegate(worker="unknown", provider="codex", model="anything"))
         self.workspace.models["claude"] = listed("fable")
         for model in ("haiku", "claude-opus-9", "fable"):
             self.workspace.check_model(self.project, "claude", model)
         with self.assertRaises(ValueError):
             self.workspace.check_model(self.project, "claude", "gpt-4")
+
+
+class AgentModelPolicyTest(unittest.TestCase):
+    def test_astra_and_frontier_models_are_rejected_case_insensitively(self):
+        for provider, model in (
+            ("codex", "gpt-6.3-astra"), ("codex", "GPT-6.3-ASTRA"),
+            ("opencode", "openai/gpt-6.2-Astra"), ("claude", "opus"),
+            ("claude", "claude-opus-5"), ("claude", "FABLE"),
+            ("claude", "claude-fable-5-2"),
+        ):
+            error = agent_model_error(provider, model)
+            self.assertIn("frontier", error.lower(), (provider, model))
+            self.assertFalse(agent_model_allowed(provider, model), (provider, model))
+
+    def test_allowed_families_unknown_cloud_and_cli_defaults(self):
+        for provider, model in (
+            ("codex", "gpt-6.2-sol"), ("codex", "gpt-6-luna"), ("codex", "gpt-6.1-terra"),
+            ("claude", "sonnet"), ("claude", "haiku"), ("claude", "claude-sonnet-5-5"),
+            ("claude", "claude-haiku-4-5"), ("deepseek", "deepseek-v4-pro"),
+            ("deepseek", "deepseek-flash"), ("opencode", "deepseek/deepseek-flash"),
+            ("opencode", "openai/gpt-5.6-luna-fast"),
+            ("opencode", "claude-agent/claude-haiku-4-5-20251001"),
+            ("opencode", "google/gemini-2.5-flash-lite"), ("opencode", "google/gemini-4-hydrogen"),
+        ):
+            self.assertEqual(agent_model_error(provider, model), "", (provider, model))
+        for provider, model in (
+            ("codex", "gpt-4o"), ("codex", "gpt-6.2-sol"), ("claude", "claude-unknown"),
+            ("deepseek", "other-model"),
+            ("opencode", "google/deep-research-preview-04-2026"),
+            ("opencode", "opencode/big-pickle"), ("claude", ""), ("codex", ""),
+            ("deepseek", ""), ("opencode", ""),
+        ):
+            supported = ["gpt-6-luna"] if (provider, model) == ("codex", "gpt-6.2-sol") else None
+            self.assertNotEqual(agent_model_error(provider, model, supported), "", (provider, model))
+        # Ollama and demo routes are exempt from the cloud model policy.
+        for provider, model in (("ollama", "qwen4:latest"), ("ollama", ""), ("demo", "anything")):
+            self.assertEqual(agent_model_error(provider, model), "")
+
+    def test_affordable_defaults_and_agent_suggestion_filter(self):
+        for provider in ("claude", "codex", "deepseek", "opencode"):
+            model = affordable_agent_model(provider)
+            self.assertTrue(model)
+            self.assertTrue(agent_model_allowed(provider, model), (provider, model))
+        self.assertEqual(affordable_agent_model("claude", ["fable", "claude-haiku-4-5"]),
+                         "claude-haiku-4-5")
+        self.assertEqual(filter_agent_models(
+            "opencode",
+            ["claude-agent/claude-fable-5", "google/gemini-2.5-flash-lite",
+             "deepseek/deepseek-flash", "openai/gpt-6.3-astra", "openai/gpt-5.6-luna",
+             "evil/deepseek-flash", "openai/deepseek-flash"]),
+            ["google/gemini-2.5-flash-lite", "deepseek/deepseek-flash", "openai/gpt-5.6-luna"])
+
+    def test_invented_names_and_spoofed_opencode_vendors_are_rejected(self):
+        for provider, model in (
+            ("opencode", "evil/deepseek-flash"),
+            ("opencode", "openai/deepseek-flash"),
+            ("opencode", "claude-agent/claude-haiku-4-5"),
+            ("opencode", "deepseek/deepseek-invented"),
+            ("opencode", "google/gemini-2.5-flash-lite-spoof"),
+            ("opencode", "openai/gpt-6.3-astra-invented"),
+            ("codex", "gpt-6.3-astra-invented"),
+            ("codex", "gpt-6.2-sol-fake"),
+            ("claude", "claude-sonnet-99"),
+            ("claude", "sonnet-ultra"),
+            ("deepseek", "deepseek-made-up"),
+        ):
+            error = agent_model_error(provider, model)
+            self.assertNotEqual(error, "", (provider, model))
+            self.assertFalse(agent_model_allowed(provider, model), (provider, model))
+        for provider, model in (
+            ("opencode", "openai/gpt-6.3-astra"),
+            ("codex", "gpt-6.3-astra"),
+            ("claude", "claude-opus-5"),
+            ("claude", "fable"),
+        ):
+            self.assertIn("frontier", agent_model_error(provider, model).lower())
 
 
 class ErrorTest(unittest.TestCase):

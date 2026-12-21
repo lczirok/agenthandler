@@ -67,9 +67,24 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         length = int(self.headers.get("Content-Length", 0))
         self.server.requests.append((self.path, json.loads(self.rfile.read(length).decode())))
-        chunks = self.server.responses.pop(0)
+        spec = self.server.responses.pop(0)
+        if isinstance(spec, dict) and "status" in spec:
+            payload = spec.get("body", {})
+            body = payload.encode() if isinstance(payload, str) else json.dumps(payload).encode()
+            self.send_response(spec["status"])
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        done = True
+        if isinstance(spec, dict) and "chunks" in spec:
+            chunks, done = spec["chunks"], spec.get("done", True)
+        else:
+            chunks = spec
         body = b"".join(b"data: " + json.dumps(chunk).encode() + b"\n\n" for chunk in chunks)
-        body += b"data: [DONE]\n\n"
+        if done:
+            body += b"data: [DONE]\n\n"
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Content-Length", str(len(body)))
@@ -227,7 +242,8 @@ class DeepSeekTest(unittest.TestCase):
                   tool_chunk(2, id="c", name="bash", arguments='{"command":'),
                   tool_chunk(3, id="d", name="bash")]
         stream = mock.MagicMock()
-        stream.__enter__.return_value = [b"data: " + json.dumps(chunk).encode() for chunk in chunks]
+        stream.__enter__.return_value = ([b"data: " + json.dumps(chunk).encode() for chunk in chunks]
+                                         + [b"data: [DONE]\n\n"])
         emitted = []
         with mock.patch.object(module, "_open_api_request", return_value=stream), \
                 mock.patch.object(module, "emit", side_effect=emitted.append):
@@ -261,24 +277,294 @@ class DeepSeekTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
         self.assertEqual([value for kind, value in self.parse(result.stdout) if kind == "context"], [1234])
 
+    def test_usage_event_preserves_cache_metrics_zero_and_unknown_fields(self):
+        module = self.deepseek_module()
+        lines = [
+            b"data: " + json.dumps(text_chunk("ok")).encode() + b"\n\n",
+            b"data: " + json.dumps({"choices": [], "usage": {
+                "prompt_tokens": 1234, "prompt_cache_hit_tokens": 0,
+                "prompt_cache_miss_tokens": 1234, "completion_tokens": 0,
+                "total_tokens": 1234, "unknown_metric": {"nested": True},
+            }}).encode() + b"\n\n",
+            b"data: [DONE]\n\n",
+        ]
+        stream = mock.MagicMock()
+        stream.__enter__.return_value = lines
+        emitted = []
+        with mock.patch.object(module, "_open_api_request", return_value=stream), \
+                mock.patch.object(module, "emit", side_effect=emitted.append):
+            text, reasoning, calls, prompt_tokens = module.call_api([], [])
+        self.assertEqual((text, reasoning, calls, prompt_tokens), ("ok", "", [], 1234))
+        usage_events = [event for event in emitted if event.get("type") == "usage"]
+        self.assertEqual(len(usage_events), 1)
+        event = usage_events[0]
+        self.assertTrue(event["request_id"])
+        self.assertEqual(event["model"], "deepseek-v4-pro")
+        self.assertEqual(event["outcome"], "complete")
+        self.assertIs(event["complete"], True)
+        self.assertIs(event["usage_complete"], True)
+        self.assertEqual(event["usage"], {
+            "prompt_tokens": 1234, "prompt_cache_hit_tokens": 0,
+            "prompt_cache_miss_tokens": 1234, "completion_tokens": 0,
+            "reasoning_tokens": None, "total_tokens": 1234, "unknown_metric": {"nested": True},
+        })
+        self.assertEqual(emitted[-1]["message"], {"content": [], "usage": {"input_tokens": 1234}})
+
+    def test_each_api_call_emits_one_usage_event_with_unique_request_id(self):
+        module = self.deepseek_module()
+
+        def call(usage_chunks):
+            lines = [b"data: " + json.dumps(text_chunk("ok")).encode() + b"\n\n"]
+            lines += [b"data: " + json.dumps({"choices": [], "usage": usage}).encode() + b"\n\n"
+                      for usage in usage_chunks]
+            lines.append(b"data: [DONE]\n\n")
+            stream = mock.MagicMock()
+            stream.__enter__.return_value = lines
+            emitted = []
+            with mock.patch.object(module, "_open_api_request", return_value=stream), \
+                    mock.patch.object(module, "emit", side_effect=emitted.append):
+                module.call_api([], [])
+            return [event for event in emitted if event.get("type") == "usage"]
+
+        first = call([{"prompt_tokens": 10}, {"prompt_tokens": 20, "completion_tokens": 3}])
+        second = call([{"prompt_tokens": 5, "prompt_cache_hit_tokens": 4,
+                        "prompt_cache_miss_tokens": 1, "completion_tokens": 0}])
+        self.assertEqual(len(first), 1)
+        self.assertEqual(len(second), 1)
+        self.assertEqual(first[0]["usage"]["prompt_tokens"], 20)
+        self.assertEqual(first[0]["usage"]["completion_tokens"], 3)
+        self.assertEqual(second[0]["usage"]["prompt_cache_hit_tokens"], 4)
+        self.assertNotEqual(first[0]["request_id"], second[0]["request_id"])
+        self.assertTrue(first[0]["request_id"] and second[0]["request_id"])
+
+    def test_missing_usage_emits_no_usage_event(self):
+        module = self.deepseek_module()
+        stream = mock.MagicMock()
+        stream.__enter__.return_value = [
+            b"data: " + json.dumps(text_chunk("ok")).encode() + b"\n\n",
+            b"data: [DONE]\n\n",
+        ]
+        emitted = []
+        with mock.patch.object(module, "_open_api_request", return_value=stream), \
+                mock.patch.object(module, "emit", side_effect=emitted.append):
+            _, _, _, prompt_tokens = module.call_api([], [])
+        self.assertIsNone(prompt_tokens)
+        self.assertEqual([event for event in emitted if event.get("type") == "usage"], [])
+
+    def test_usage_event_reports_outcome_complete_and_reasoning_tokens(self):
+        module = self.deepseek_module()
+
+        def call(usage):
+            lines = [b"data: " + json.dumps(text_chunk("ok")).encode() + b"\n\n",
+                     b"data: " + json.dumps({"choices": [{"delta": {}, "finish_reason": "stop"}]}).encode() + b"\n\n",
+                     b"data: " + json.dumps({"choices": [], "usage": usage}).encode() + b"\n\n",
+                     b"data: [DONE]\n\n"]
+            stream = mock.MagicMock()
+            stream.__enter__.return_value = lines
+            emitted = []
+            with mock.patch.object(module, "_open_api_request", return_value=stream), \
+                    mock.patch.object(module, "emit", side_effect=emitted.append):
+                module.call_api([], [])
+            return [event for event in emitted if event.get("type") == "usage"][0]
+
+        reported = call({"prompt_tokens": 100, "completion_tokens": 20, "prompt_cache_hit_tokens": 80,
+                         "prompt_cache_miss_tokens": 20,
+                         "completion_tokens_details": {"reasoning_tokens": 12}})
+        self.assertEqual(reported["outcome"], "complete")
+        self.assertIs(reported["complete"], True)
+        self.assertIs(reported["usage_complete"], True)
+        self.assertEqual(reported["finish_reason"], "stop")
+        self.assertEqual(reported["usage"]["reasoning_tokens"], 12)
+        self.assertEqual(reported["usage"]["completion_tokens_details"], {"reasoning_tokens": 12})
+        zero = call({"prompt_tokens": 100, "completion_tokens": 20,
+                     "completion_tokens_details": {"reasoning_tokens": 0}})
+        self.assertEqual(zero["usage"]["reasoning_tokens"], 0)
+        self.assertIs(zero["complete"], True)
+        self.assertIs(zero["usage_complete"], False)  # stream finished, but cache fields were not reported
+        missing = call({"prompt_tokens": 100, "completion_tokens": 20})
+        self.assertIs(missing["complete"], True)
+        self.assertIs(missing["usage_complete"], False)
+        self.assertIsNone(missing["usage"]["reasoning_tokens"])
+        self.assertIsNone(missing["usage"]["prompt_cache_hit_tokens"])
+        self.assertIsNone(missing["usage"]["prompt_cache_miss_tokens"])
+
+    def test_premature_eof_raises_interrupted_and_emits_received_usage_once(self):
+        module = self.deepseek_module()
+        lines = [
+            b"data: " + json.dumps(text_chunk("partial")).encode() + b"\n\n",
+            b"data: " + json.dumps({"choices": [], "usage": {
+                "prompt_tokens": 50, "completion_tokens": 0, "prompt_cache_hit_tokens": 40,
+                "prompt_cache_miss_tokens": 10}}).encode() + b"\n\n",
+        ]
+        stream = mock.MagicMock()
+        stream.__enter__.return_value = lines
+        emitted = []
+        with mock.patch.object(module, "_open_api_request", return_value=stream), \
+                mock.patch.object(module, "emit", side_effect=emitted.append):
+            with self.assertRaises(module.InterruptedTurn) as caught:
+                module.call_api([], [])
+        self.assertIn("interrupted", str(caught.exception).lower())
+        usage = [event for event in emitted if event.get("type") == "usage"]
+        self.assertEqual(len(usage), 1)
+        self.assertEqual(usage[0]["outcome"], "interrupted")
+        self.assertIs(usage[0]["complete"], False)
+        self.assertIs(usage[0]["usage_complete"], True)  # all usage fields arrived despite interruption
+        self.assertEqual(usage[0]["usage"]["prompt_tokens"], 50)
+        self.assertEqual(usage[0]["usage"]["prompt_cache_hit_tokens"], 40)
+        self.assertEqual(usage[0]["usage"]["prompt_cache_miss_tokens"], 10)
+
+    def test_usage_is_emitted_once_in_cleanup_even_when_stream_raises(self):
+        module = self.deepseek_module()
+
+        class BrokenStream:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def __iter__(self):
+                yield b"data: " + json.dumps(text_chunk("partial")).encode() + b"\n\n"
+                yield b"data: " + json.dumps({"choices": [], "usage": {
+                    "prompt_tokens": 15, "completion_tokens": 1,
+                    "prompt_cache_hit_tokens": 0, "prompt_cache_miss_tokens": 15,
+                    "completion_tokens_details": {"reasoning_tokens": 0}}}).encode() + b"\n\n"
+                raise ConnectionResetError("connection reset")
+
+        emitted = []
+        with mock.patch.object(module, "_open_api_request", return_value=BrokenStream()), \
+                mock.patch.object(module, "emit", side_effect=emitted.append):
+            with self.assertRaises(ConnectionResetError):
+                module.call_api([], [])
+        usage = [event for event in emitted if event.get("type") == "usage"]
+        self.assertEqual(len(usage), 1)
+        self.assertEqual(usage[0]["outcome"], "error")
+        self.assertIs(usage[0]["complete"], False)
+        self.assertIs(usage[0]["usage_complete"], True)
+        self.assertEqual(usage[0]["usage"], {
+            "prompt_tokens": 15, "prompt_cache_hit_tokens": 0,
+            "prompt_cache_miss_tokens": 15, "completion_tokens": 1,
+            "completion_tokens_details": {"reasoning_tokens": 0}, "reasoning_tokens": 0,
+        })
+
+    def test_premature_eof_reports_interrupted_turn_instead_of_partial_success(self):
+        self.server.responses = [{"chunks": [text_chunk("partial answer")], "done": False}]
+        result = self.invoke("hi")
+        self.assertNotEqual(result.returncode, 0)
+        found = self.parse(result.stdout)
+        errors = [value for kind, value in found if kind == "error"]
+        self.assertTrue(any("interrupted" in error.lower() and "premature" in error.lower()
+                            for error in errors), errors)
+        self.assertFalse(any(kind == "error" and "No response" in value for kind, value in found))
+        session_id = [value for kind, value in found if kind == "session"][0]
+        saved = json.loads((self.tmp / "agenthandler/deepseek" / f"{session_id}.json").read_text())
+        self.assertFalse(any(message.get("content") == "partial answer" for message in saved))
+
+    def test_finish_reason_length_is_interrupted_and_retains_usage(self):
+        module = self.deepseek_module()
+        lines = [
+            b"data: " + json.dumps(text_chunk("partial answer")).encode() + b"\n\n",
+            b"data: " + json.dumps({"choices": [{"delta": {}, "finish_reason": "length"}]}).encode() + b"\n\n",
+            b"data: " + json.dumps({"choices": [], "usage": {
+                "prompt_tokens": 70, "completion_tokens": 30, "prompt_cache_hit_tokens": 60,
+                "prompt_cache_miss_tokens": 10}}).encode() + b"\n\n",
+            b"data: [DONE]\n\n",
+        ]
+        stream = mock.MagicMock()
+        stream.__enter__.return_value = lines
+        emitted = []
+        with mock.patch.object(module, "_open_api_request", return_value=stream), \
+                mock.patch.object(module, "emit", side_effect=emitted.append):
+            with self.assertRaises(module.InterruptedTurn) as caught:
+                module.call_api([], [])
+        self.assertIn("length", str(caught.exception))
+        self.assertIn("truncated", str(caught.exception).lower())
+        usage = [event for event in emitted if event.get("type") == "usage"]
+        self.assertEqual(len(usage), 1)
+        self.assertEqual(usage[0]["outcome"], "interrupted")
+        self.assertIs(usage[0]["complete"], False)
+        self.assertIs(usage[0]["usage_complete"], True)
+        self.assertEqual(usage[0]["finish_reason"], "length")
+        self.assertEqual(usage[0]["usage"], {
+            "prompt_tokens": 70, "prompt_cache_hit_tokens": 60,
+            "prompt_cache_miss_tokens": 10, "completion_tokens": 30,
+            "reasoning_tokens": None,
+        })
+
+    def test_finish_reason_length_reports_interrupted_and_does_not_save_partial_turn(self):
+        self.server.responses = [[
+            text_chunk("partial answer"),
+            {"choices": [{"delta": {}, "finish_reason": "length"}]},
+            {"choices": [], "usage": {
+                "prompt_tokens": 70, "completion_tokens": 30,
+                "prompt_cache_hit_tokens": 60, "prompt_cache_miss_tokens": 10}},
+        ]]
+        result = self.invoke("hi")
+        self.assertNotEqual(result.returncode, 0)
+        found = self.parse(result.stdout)
+        errors = [value for kind, value in found if kind == "error"]
+        self.assertTrue(any("length" in error and "interrupted" in error.lower()
+                            and "partial output was not saved" in error for error in errors), errors)
+        usage = [value for kind, value in found if kind == "usage"]
+        self.assertEqual(len(usage), 1)
+        self.assertEqual(usage[0]["outcome"], "interrupted")
+        self.assertIs(usage[0]["complete"], False)
+        self.assertIs(usage[0]["usage_complete"], True)
+        self.assertEqual(usage[0]["finish_reason"], "length")
+        self.assertEqual(usage[0]["usage"]["prompt_tokens"], 70)
+        self.assertEqual(usage[0]["usage"]["completion_tokens"], 30)
+        self.assertEqual(usage[0]["usage"]["prompt_cache_hit_tokens"], 60)
+        session_id = [value for kind, value in found if kind == "session"][0]
+        saved = json.loads((self.tmp / "agenthandler/deepseek" / f"{session_id}.json").read_text())
+        self.assertFalse(any(message.get("content") == "partial answer" for message in saved))
+        self.assertFalse(any(message.get("role") == "assistant" for message in saved))
+
+    def test_legacy_session_rejected_for_stripped_reasoning_reports_recovery_and_keeps_file(self):
+        session_id = "a" * 32
+        history = [
+            {"role": "system", "content": "you are a coding agent"},
+            {"role": "user", "content": "old question"},
+            {"role": "assistant", "content": "old reply"},
+        ]
+        session_file = self.tmp / "agenthandler/deepseek" / f"{session_id}.json"
+        session_file.parent.mkdir(parents=True, exist_ok=True)
+        original = json.dumps(history)
+        session_file.write_text(original)
+        self.server.responses = [{"status": 400, "body": {"error": {
+            "message": "Missing `reasoning_content` field in the assistant message at message index 2"}}}]
+        result = self.invoke("new question", session=session_id)
+        self.assertEqual(result.returncode, 1)
+        errors = [value for kind, value in self.parse(result.stdout) if kind == "error"]
+        self.assertTrue(any("reasoning_content" in error and "/clear" in error
+                            and "saved history" in error for error in errors), errors)
+        self.assertEqual(session_file.read_text(), original)
+
     def test_missing_key_fails_without_leaking_it(self):
         result = self.invoke(env=self.env(key=False))
         self.assertEqual(result.returncode, 1)
         errors = [value for kind, value in self.parse(result.stdout) if kind == "error"]
         self.assertTrue(any("/deepseek-key" in error for error in errors), errors)
 
-    def test_session_resume_strips_reasoning(self):
+    def test_session_resume_keeps_saved_history_intact(self):
         self.server.responses = [[reasoning_chunk("secret reasoning"), text_chunk("first reply")]]
         first = self.invoke("first question")
         session_id = [value for kind, value in self.parse(first.stdout) if kind == "session"][0]
+        history_path = self.tmp / "agenthandler/deepseek" / f"{session_id}.json"
+        saved_first = json.loads(history_path.read_text())
+        self.assertEqual(saved_first[-1]["reasoning_content"], "secret reasoning")
         self.server.responses = [[text_chunk("second reply")]]
-        self.invoke("second question", session=session_id)
+        second = self.invoke("second question", session=session_id)
+        self.assertEqual(second.returncode, 0)
         messages = self.server.requests[1][1]["messages"]
         contents = [message.get("content") for message in messages]
         self.assertIn("first question", contents)
         self.assertIn("first reply", contents)
         self.assertIn("second question", contents)
-        self.assertTrue(all("reasoning_content" not in message for message in messages))
+        assistant = next(message for message in messages if message.get("content") == "first reply")
+        self.assertEqual(assistant["reasoning_content"], "secret reasoning")
+        saved_second = json.loads(history_path.read_text())
+        self.assertEqual(saved_second[:len(saved_first)], saved_first)
+        self.assertIn("second reply", [message.get("content") for message in saved_second])
 
     def test_project_access_refuses_outside_writes(self):
         project = self.tmp / "proj"

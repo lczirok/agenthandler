@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -290,6 +291,73 @@ class DemoFlow(unittest.IsolatedAsyncioTestCase):
         print("screenshot:", project / "demo.svg")
 
 
+    async def test_usage_command_filters_completion_and_execution(self):
+        project = Path(tempfile.mkdtemp())
+        workspace = Workspace(":memory:", demo=True)
+        self.addCleanup(workspace.close)
+        app = AgentHandler(workspace, [project])
+        now = time.time()
+        rows = [
+            ("today", "deepseek", "deepseek-v4-pro", 100, 80, 20, 10, 1, now),
+            ("week", "claude", "sonnet", None, None, None, 5, 0, now - 2 * 86400),
+            ("old", "codex", "gpt-6.2-sol", 50, 10, 40, 1, 1, now - 10 * 86400),
+        ]
+        with workspace.db:
+            for request_id, provider, model, prompt, hit, miss, output, complete, created in rows:
+                workspace.db.execute(
+                    "INSERT INTO usage(request_id, project, role, provider, model, session, turn, "
+                    "prompt_tokens, prompt_cache_hit_tokens, prompt_cache_miss_tokens, completion_tokens, "
+                    "reasoning_tokens, outcome, complete, usage_complete, created) "
+                    "VALUES (?, ?, 'coordinator', ?, ?, '', '', ?, ?, ?, ?, NULL, NULL, NULL, ?, ?)",
+                    (request_id, str(project), provider, model,
+                     prompt, hit, miss, output, complete, created))
+        async with app.run_test(size=(120, 35)) as pilot:
+            self.assertIn("usage", commands.COMMANDS)
+            self.assertIn("today", commands.COMMANDS["usage"][0])
+            self.assertEqual([text for text, _ in commands.candidates(app, "/usage ")],
+                             ["/usage today ", "/usage 7d ", "/usage all "])
+            self.assertTrue(commands.ready("/usage"))
+            self.assertTrue(commands.ready("/usage 7d"))
+            self.assertFalse(commands.ready("/usage month"))
+
+            today = commands.run(app, "/usage")
+            self.assertIn("Usage today", today)
+            self.assertIn("deepseek/deepseek-v4-pro", today)
+            self.assertIn("1 calls", today)
+            self.assertIn("input 100", today)
+            self.assertIn("cache hit 80", today)
+            self.assertIn("cache miss 20", today)
+            self.assertIn("output 10", today)
+            self.assertIn("cache hit rate 80.0%", today)
+            self.assertIn("incomplete usage 0", today)
+            self.assertIn("range ", today)
+            self.assertNotIn("claude/sonnet", today)
+            self.assertNotIn("codex/gpt-6.2-sol", today)
+
+            week = commands.run(app, "/usage 7d")
+            self.assertIn("deepseek/deepseek-v4-pro", week)
+            self.assertIn("claude/sonnet", week)
+            self.assertIn("unknown", week)
+            self.assertIn("incomplete usage 1", week)
+            self.assertNotIn("codex/gpt-6.2-sol", week)
+
+            everything = commands.run(app, "/usage all")
+            for label in ("deepseek/deepseek-v4-pro", "claude/sonnet", "codex/gpt-6.2-sol"):
+                self.assertIn(label, everything)
+            self.assertIn("3 calls", everything)
+            self.assertIn("incomplete usage 1", everything)
+            with self.assertRaisesRegex(ValueError, r"Usage: /usage \[today\|7d\|all\]"):
+                commands.run(app, "/usage month")
+
+            notified = []
+            app.notify = lambda message, **kwargs: notified.append(message)
+            field = app.query_one("#message", MessageBox)
+            field.value = "/usage all"
+            await pilot.press("enter")
+            await pilot.pause(0.2)
+            self.assertTrue(any("Usage all recorded calls" in message for message in notified), notified)
+            self.assertEqual(field.value, "")
+
     async def test_slash_commands(self):
         project, home = Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp())
         patcher = mock.patch.dict(os.environ, {"HOME": str(home)})
@@ -419,6 +487,118 @@ class DemoFlow(unittest.IsolatedAsyncioTestCase):
                 await command("/provider codex")
                 prompt = workspace.prompt(project, "coordinator", "You", "next", False)
                 self.assertIn("hello there", prompt)
+        finally:
+            workspace.close()
+
+
+    async def test_frontier_commands_approval_rejection_queued_route_change_and_manual_routes(self):
+        project = Path(tempfile.mkdtemp())
+        workspace = Workspace(":memory:", demo=True)
+        app = AgentHandler(workspace, [project])
+        launched = []
+
+        def listed(*ids):
+            future = Future()
+            future.set_result(list(ids))
+            return future
+
+        workspace.models["claude"] = listed("sonnet", "haiku", "opus", "claude-opus-5")
+        workspace.models["codex"] = listed("gpt-6.2-sol", "gpt-6.3-astra")
+        workspace.models["opencode"] = listed("deepseek/deepseek-flash", "google/gemini-2.5-flash-lite")
+        real_submit = workspace.pool.submit
+
+        def submit(fn, *args, **kwargs):
+            if getattr(fn, "__name__", "") == "run":
+                key = args[0]
+                launched.append(key)
+                workspace.active.pop(key, None)
+                future = Future()
+                future.set_result(None)
+                return future
+            return real_submit(fn, *args, **kwargs)
+
+        def delegation(*items):
+            return "```delegate\n" + json.dumps(list(items)) + "\n```"
+
+        try:
+            with mock.patch.object(workspace.pool, "submit", side_effect=submit):
+                async with app.run_test(size=(140, 40)) as pilot:
+                    field = app.query_one("#message", MessageBox)
+
+                    async def command(text):
+                        field.value = text
+                        await pilot.press("enter")
+                        await pilot.pause(0.3)
+
+                    # Help/completion exposes the user-only /frontier command.
+                    self.assertIn("approve|reject ID", commands.COMMANDS["frontier"][0])
+                    self.assertIn("frontier", commands.COMMANDS)
+                    field.value = "/fro"
+                    await pilot.pause(0.1)
+                    self.assertTrue(any(value.startswith("/frontier ") for value, _ in app.completions))
+                    field.value = ""
+                    await pilot.pause(0.1)
+
+                    # Manual selection of a frontier model still works for the user's own turn.
+                    self.assertIn("claude-opus-5",
+                                  commands.run(app, "/provider claude claude-opus-5"))
+                    self.assertEqual(workspace.configured_route(project, "coordinator"),
+                                     ("claude", "claude-opus-5"))
+                    await command("manual coordinator turn")
+                    self.assertEqual(launched, [(project, "coordinator")])
+
+                    # Coordinator request is stored and displayed, never started.
+                    workspace.delegate(project, delegation({
+                        "worker": "astro", "provider": "codex", "model": "gpt-6.3-astra",
+                        "reason": "deep reasoning needed", "task": "hard task"}))
+                    first = workspace.frontier_requests(project)[-1]
+                    shown = workspace.history(project, "coordinator")[-1][1]
+                    for text in (f"#{first['id']}", "gpt-6.3-astra", "hard task",
+                                 "deep reasoning needed", "/frontier approve", "/frontier reject"):
+                        self.assertIn(text, shown)
+                    await command(f"/frontier reject {first['id']}")
+                    self.assertEqual(workspace.frontier_requests(project)[-1]["status"], "rejected")
+                    self.assertNotIn("astro", workspace.agents(project))
+                    with self.assertRaises(ValueError):
+                        commands.run(app, f"/frontier reject {first['id']}")
+
+                    workspace.delegate(project, delegation({
+                        "worker": "astro2", "provider": "codex", "model": "gpt-6.3-astra",
+                        "reason": "deep reasoning needed", "task": "approved task"}))
+                    second = workspace.frontier_requests(project)[-1]
+                    await command(f"/frontier approve {second['id']}")
+                    self.assertEqual(workspace.frontier_requests(project)[-1]["status"], "consumed")
+                    self.assertEqual(workspace.route(project, "astro2"), ("codex", "gpt-6.3-astra"))
+                    self.assertEqual(launched, [(project, "coordinator"), (project, "astro2")])
+                    self.assertIn(("Coordinator", "approved task"), workspace.history(project, "astro2"))
+                    # Replaying approval launches nothing.
+                    with self.assertRaises(ValueError):
+                        commands.run(app, f"/frontier approve {second['id']}")
+                    self.assertEqual(launched, [(project, "coordinator"), (project, "astro2")])
+
+                    # Approval queued behind an active turn is invalidated if the route changes first.
+                    workspace.active[(project, "astro2")] = (str(project), "astro2", "demo", "")
+                    workspace.delegate(project, delegation({
+                        "worker": "astro2", "reason": "again", "task": "queued follow-up"}))
+                    third = workspace.frontier_requests(project)[-1]
+                    await command(f"/frontier approve {third['id']}")
+                    self.assertEqual(workspace.frontier_requests(project)[-1]["status"], "approved")
+                    self.assertEqual(len(launched), 2)
+                    with workspace.db:
+                        workspace.db.execute(
+                            "UPDATE workers SET model='sonnet' WHERE project=? AND name='astro2'",
+                            (str(project),))
+                    workspace.active.pop((project, "astro2"), None)
+                    workspace.start(project, "astro2")
+                    self.assertEqual(workspace.frontier_requests(project)[-1]["status"], "invalidated")
+                    self.assertEqual(len(launched), 2)
+                    self.assertIn("route", workspace.history(project, "astro2")[-1][1])
+
+                    # A manually selected worker route still accepts plain user turns.
+                    workspace.add_workers(project, [("manual", "claude", "opus")])
+                    workspace.submit(project, "manual", "user turn", "You")
+                    self.assertEqual(len(launched), 3)
+                    self.assertEqual(launched[-1], (project, "manual"))
         finally:
             workspace.close()
 

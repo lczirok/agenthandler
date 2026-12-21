@@ -22,3 +22,6 @@
 - 2026-12-20 (coordinator): Only one AgentHandler instance owns the state DB: a newly started instance takes ownership and the older instance closes itself. Multi-instance/multi-connection support is out of scope for now.
 - 2026-12-20 (coordinator): Claude haiku is an accepted coding route alongside DeepSeek flash for well-specified implementation work.
 - 2026-12-20 (coordinator): Release by bumping pyproject.toml, committing, then pushing a `vX.Y.Z` tag (`git tag vX.Y.Z && git push origin vX.Y.Z`). The deb.yml workflow creates the GitHub release with the .deb, SHA256SUMS and generated notes. Never run `gh release create` by hand: it makes the workflow's release step fail and leaves the release without a .deb.
+- 2026-12-21 (coordinator): Agents must not launch frontier models, including any Astra model (such as GPT-6.3 Astra), to avoid exhausting usage limits. DeepSeek worker model-call limit is 100.
+- 2026-12-21 (coordinator): When the coordinator believes a frontier model is necessary, it must ask the user for explicit permission before launching it. Frontier use is permitted only with user authorization.
+- 2026-12-21 (coordinator): Prioritize improving DeepSeek prompt cache reuse and reducing uncached input and output tokens per completed task; use the 2026-12-21 AgentHandler and 2026-11-19 native Claude Code token snapshots as comparison baselines.

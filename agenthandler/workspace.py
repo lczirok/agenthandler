@@ -34,6 +34,8 @@ PROVIDERS = ("codex", "claude", "opencode", "deepseek", "ollama")
 LEGACY_PROVIDERS = {"coordinator": "codex", "architect": "claude", "designer": "codex", "coder": "opencode"}
 CLAUDE_ALIASES = ("haiku", "sonnet", "opus")
 WORKER_NAME = re.compile(r"[a-z][a-z0-9-]{0,31}")
+FRONTIER_APPROVAL_TTL = 600  # seconds a frontier request or approval stays valid
+REPORT_PAGE = 24  # worker reports delivered per turn; the cursor advances to the last one shown
 MODEL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+-]*$")
 DELEGATION = re.compile(r"```delegate\s*\n(.*?)\n```", re.DOTALL)
 APPROVALS = re.compile(r"```approvals\s*\n(.*?)\n```", re.DOTALL)
@@ -160,6 +162,12 @@ class Workspace:
                 project TEXT, name TEXT, value TEXT, PRIMARY KEY(project, name)
             );
             CREATE TABLE IF NOT EXISTS costs (project TEXT, role TEXT, amount REAL);
+            CREATE TABLE IF NOT EXISTS usage (
+                request_id TEXT PRIMARY KEY, project TEXT, role TEXT, provider TEXT, model TEXT,
+                session TEXT, turn TEXT, prompt_tokens INTEGER, prompt_cache_hit_tokens INTEGER,
+                prompt_cache_miss_tokens INTEGER, completion_tokens INTEGER, reasoning_tokens INTEGER,
+                outcome TEXT, complete INTEGER, usage_complete INTEGER, created REAL
+            );
             CREATE TABLE IF NOT EXISTS children (
                 id INTEGER PRIMARY KEY, project TEXT, role TEXT, call_id TEXT, label TEXT, brief TEXT,
                 status TEXT, result TEXT, started REAL, ended REAL
@@ -180,11 +188,36 @@ class Workspace:
                 project TEXT, role TEXT, provider TEXT, started REAL, pid INTEGER, host TEXT,
                 PRIMARY KEY(project, role)
             );
+            CREATE TABLE IF NOT EXISTS frontier_requests (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT, requester TEXT, worker TEXT,
+                provider TEXT, model TEXT, task TEXT, reason TEXT, options TEXT,
+                status TEXT, created REAL, decided REAL, consumed REAL
+            );
             INSERT OR IGNORE INTO parents(project, name, parent)
                 SELECT project, name, 'coordinator' FROM workers WHERE name != 'coordinator';
             UPDATE children SET status='error', result='AgentHandler closed while this ran.', ended=started
                 WHERE status='running';
         """)
+        # Older state DBs already have a usage table from the first metrics release: add new columns.
+        usage_columns = {row[1] for row in self.db.execute("PRAGMA table_info(usage)").fetchall()}
+        missing_usage_columns = [
+            (name, kind) for name, kind in (
+                ("project", "TEXT"), ("role", "TEXT"), ("provider", "TEXT"), ("model", "TEXT"),
+                ("session", "TEXT"), ("turn", "TEXT"), ("prompt_tokens", "INTEGER"),
+                ("prompt_cache_hit_tokens", "INTEGER"), ("prompt_cache_miss_tokens", "INTEGER"),
+                ("completion_tokens", "INTEGER"), ("reasoning_tokens", "INTEGER"),
+                ("outcome", "TEXT"), ("complete", "INTEGER"), ("usage_complete", "INTEGER"),
+                ("created", "REAL"),
+            ) if name not in usage_columns
+        ]
+        if missing_usage_columns:
+            with self.db:
+                for name, kind in missing_usage_columns:
+                    self.db.execute(f"ALTER TABLE usage ADD COLUMN {name} {kind}")
+        with self.db:  # queued frontier approvals and authorizations do not survive a restart
+            self.db.execute(
+                "UPDATE frontier_requests SET status='invalidated', decided=COALESCE(decided, ?) "
+                "WHERE status IN ('pending', 'approved')", (time.time(),))
         if not demo:  # the API subprocesses, models() and connection_status() read these from the env
             for setting, env in (("deepseek_key", "DEEPSEEK_API_KEY"),
                                  ("deepseek_url", "DEEPSEEK_BASE_URL"),
@@ -197,6 +230,7 @@ class Workspace:
         self.incoming = SimpleQueue()
         self.pending = defaultdict(deque)
         self.active = {}
+        self.turn_ids = {}  # (project, role) -> identity of the running turn
         self.started = {}  # when each active turn began, for the elapsed time on screen
         self.last_supervision = {}
         self.supervision_marks = {}  # project -> (last checked state fingerprint, checked at)
@@ -217,7 +251,8 @@ class Workspace:
         self.context = {}  # (project, role) -> latest input-token count the CLI reported
         self.compacting = {}  # (project, role) while a /compact or auto-compact turn is running
         self.seen = {}  # (project, role) -> newest worker-report id shown in the running turn's prompt
-        self.pending_sent = {}  # (project, role) -> {setting: digest} of blocks the built prompt carries, committed on success
+        self.pending_sent = {}  # (project, role) -> {name: (provider, model, digest)} committed on success
+        self.pending_reports = {}  # (project, role) -> (provider, model, newest report id shown) on success
         self.last_recovery = time.monotonic()
         self.recover_inflight()
 
@@ -344,6 +379,288 @@ class Workspace:
         raise ValueError(f"Unknown {provider} model {model!r}. Try: "
                          f"{', '.join(self.preferred_models(project, provider, 5))}")
 
+    def parse_model_override(self, value, label="model override"):
+        """A valid explicit model override string, '' when omitted, or ValueError when malformed."""
+        if not isinstance(value, str):
+            raise ValueError(f"Invalid {label}: expected a string")
+        if value == "":
+            return ""
+        if value != value.strip() or not MODEL_ID.fullmatch(value):
+            raise ValueError(f"Invalid {label} {value!r}")
+        return value
+
+    def agent_model_decision(self, project, provider, model):
+        """(resolved_model, kind, error) for an agent-initiated route.
+
+        kind is 'exempt' (Ollama/demo), 'affordable', 'frontier' or 'blocked'. Frontier routes are
+        returned with kind='frontier' so a coordinator can request user approval; ordinary agent
+        launches call effective_agent_model and reject them.
+        """
+        if provider in providers.CHAT_ONLY_PROVIDERS:
+            model = self.resolve_model(project, provider, model)
+            return model, "exempt", ""
+        if provider == "demo":
+            return model, "exempt", ""
+        if not isinstance(model, str):
+            return "", "blocked", f"Invalid model for {provider}"
+        model = model.strip()
+        known = self.model_list(provider, project=project)
+        if not model:
+            saved = self.default_model(project, provider)
+            if isinstance(saved, str) and saved.strip():
+                saved = saved.strip()
+                kind, error = providers.agent_model_kind(provider, saved)
+                if kind == "blocked":
+                    return "", "blocked", (
+                        f"Saved default model {saved!r} for {provider} is not allowed for agents: {error}")
+                if kind == "frontier":
+                    return saved, "frontier", (
+                        f"Saved default model {saved!r} for {provider} is a frontier model and "
+                        "requires explicit user approval.")
+                error = providers.agent_model_error(provider, saved, known)
+                if error:
+                    return "", "blocked", (
+                        f"Saved default model {saved!r} for {provider} is not allowed for agents: {error}")
+                return saved, "affordable", ""
+            model = providers.affordable_agent_model(provider, known)
+            if not model:
+                return "", "blocked", (
+                    f"No affordable agent model is available for {provider}. "
+                    "Set a supported Sol, Luna, Terra, Sonnet, Haiku, DeepSeek or Gemini model.")
+            return model, "affordable", ""
+        kind, error = providers.agent_model_kind(provider, model)
+        if kind == "blocked":
+            return "", "blocked", error
+        if kind == "frontier":
+            return model, "frontier", ""
+        error = providers.agent_model_error(provider, model, known)
+        if error:
+            return "", "blocked", error
+        return model, "affordable", ""
+
+    def effective_agent_model(self, project, provider, model):
+        """Resolve and validate an agent-initiated cloud route under the centralized model policy.
+
+        An empty MODEL falls back to the saved project default, or an explicit affordable default
+        when no default is saved. Ollama is exempt; manual user turns/selections do not call this.
+        """
+        resolved, kind, error = self.agent_model_decision(project, provider, model)
+        if kind == "frontier":
+            if error:
+                raise ValueError(error)
+            raise ValueError(providers.agent_model_error(provider, resolved))
+        if error:
+            raise ValueError(error)
+        return resolved
+
+    def agent_model_suggestions(self, project, provider, limit):
+        """Policy-filtered model ids shown to agents; the manual picker keeps the full list."""
+        ids = self.preferred_models(project, provider, max(limit * 4, 48))
+        if provider in providers.CHAT_ONLY_PROVIDERS:
+            ids = ids[:limit]
+        else:
+            known = self.model_list(provider, project=project)
+            ids = providers.filter_agent_models(provider, ids, known)[:limit]
+        return ids
+
+    def agent_default_label(self, project, provider):
+        """Policy-safe default shown in agent prompts."""
+        saved = self.default_model(project, provider)
+        if provider in providers.CHAT_ONLY_PROVIDERS:
+            return saved or "no tag selected"
+        known = self.model_list(provider, project=project)
+        model = saved.strip() if isinstance(saved, str) else ""
+        if not model:
+            model = providers.affordable_agent_model(provider, known)
+        if not model or providers.agent_model_error(provider, model, known):
+            return "blocked by model policy"
+        return model
+
+    def agent_route_label(self, project, provider, model):
+        """Policy-safe route label for the roster/approval prompt; raw manual routes still run manually."""
+        if provider in providers.CHAT_ONLY_PROVIDERS:
+            return model or "no tag selected"
+        if not model:
+            return "CLI default"
+        known = self.model_list(provider, project=project)
+        if providers.agent_model_error(provider, model, known):
+            return "blocked by model policy"
+        return model
+
+    def frontier_requests(self, project=None, status=None):
+        """Persisted frontier-model launch requests, oldest first."""
+        sql = ("SELECT id, requester, worker, provider, model, task, reason, status "
+               "FROM frontier_requests WHERE 1=1")
+        args = []
+        if project is not None:
+            sql += " AND project=?"
+            args.append(str(project))
+        if status is not None:
+            sql += " AND status=?"
+            args.append(status)
+        sql += " ORDER BY id"
+        keys = ("id", "requester", "worker", "provider", "model", "task", "reason", "status")
+        return [dict(zip(keys, row)) for row in self.db.execute(sql, args)]
+
+    def _frontier_reason(self, item, provider, model, name):
+        """Require and validate a human-readable reason for a frontier launch request."""
+        reason = item.get("reason")
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError(
+                f"Frontier model {provider}/{model} for {name} requires a human-readable reason")
+        reason = reason.strip()
+        if len(reason) > 500 or any(ord(char) < 32 or ord(char) == 127 for char in reason):
+            raise ValueError(f"Frontier launch reason for {name} must be one readable line of at most 500 chars")
+        return reason
+
+    def _invalidate_frontier_requests(self, project, worker=None, statuses=("pending", "approved")):
+        """Invalidate outstanding frontier requests/authorizations, optionally for one WORKER."""
+        statuses = tuple(statuses)
+        if not statuses:
+            return
+        marks = ", ".join("?" for _ in statuses)
+        sql = (f"UPDATE frontier_requests SET status='invalidated', "
+               f"decided=COALESCE(decided, ?) WHERE project=? AND status IN ({marks})")
+        args = [time.time(), str(project), *statuses]
+        if worker is not None:
+            sql += " AND worker=?"
+            args.append(worker)
+        with self.db:
+            self.db.execute(sql, args)
+
+    def _check_frontier_reuse_options(self, project, name, item):
+        """Reject repo/isolation options an existing worker's approval path cannot honor."""
+        if "isolation" in item:
+            path = self.worktree(project, name)
+            if not path or not Path(path).is_dir():
+                raise ValueError(
+                    f"{name} already exists without a worktree; isolation cannot be changed on reuse")
+        if "repo" in item:
+            requested = item["repo"]
+            if not isinstance(requested, str) or not requested:
+                raise ValueError("repo must be a nonempty relative path")
+            if self.worker_repo(project, name, requested) != self.worker_repo(project, name):
+                raise ValueError(f"Use a new name to change the repo for {name}")
+
+    def _request_frontier(self, project, requester, name, provider, model, task, item, existing):
+        """Store one coordinator frontier launch request and show it to the user; never start it."""
+        if requester != "coordinator":
+            raise ValueError("Only the coordinator may request a frontier model launch")
+        reason = self._frontier_reason(item, provider, model, name)
+        if existing:
+            self._check_frontier_reuse_options(project, name, item)
+        options = {key: item[key] for key in ("isolation", "repo", "requires") if key in item}
+        options["_existing"] = bool(existing)
+        with self.db:
+            cursor = self.db.execute(
+                "INSERT INTO frontier_requests(project, requester, worker, provider, model, task, "
+                "reason, options, status, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
+                (str(project), requester, name, provider, model, task, reason,
+                 json.dumps(options), time.time()))
+        request_id = cursor.lastrowid
+        self.add(project, "coordinator", "System",
+                 f"Frontier model approval requested #{request_id}: {name}\n"
+                 f"Model: {encode_untrusted(provider)} / {encode_untrusted(model)}\n"
+                 f"Task: {encode_untrusted(task)}\n"
+                 f"Reason: {encode_untrusted(reason)}\n"
+                 f"Not started. User: run /frontier approve {request_id} or /frontier reject {request_id}.")
+        return request_id
+
+    def decide_frontier(self, project, request_id, decision):
+        """User-only decision on one pending frontier request; approval authorizes one exact turn."""
+        if type(request_id) is not int or request_id <= 0:
+            raise ValueError("Frontier request id must be a positive integer")
+        if decision not in ("approve", "reject"):
+            raise ValueError('Frontier decision must be "approve" or "reject"')
+        row = self.db.execute(
+            "SELECT id, requester, worker, provider, model, task, reason, options, status, created "
+            "FROM frontier_requests WHERE project=? AND id=?", (str(project), request_id)).fetchone()
+        if not row:
+            raise ValueError(f"No frontier request #{request_id} in this project")
+        _, requester, worker, provider, model, task, reason, options, status, created = row
+        if status == "pending" and created is not None and time.time() - created > FRONTIER_APPROVAL_TTL:
+            with self.db:
+                self.db.execute(
+                    "UPDATE frontier_requests SET status='expired', decided=? "
+                    "WHERE project=? AND id=? AND status='pending'",
+                    (time.time(), str(project), request_id))
+            message = (f"Frontier request #{request_id} for {worker} ({provider}/{model}) expired after "
+                       f"{FRONTIER_APPROVAL_TTL // 60} minutes; request fresh user approval.")
+            self.add(project, "coordinator", "System", message)
+            raise ValueError(message)
+        if status != "pending":
+            raise ValueError(
+                f"Frontier request #{request_id} is already {status}; request fresh user approval for follow-ups.")
+        if decision == "reject":
+            with self.db:
+                changed = self.db.execute(
+                    "UPDATE frontier_requests SET status='rejected', decided=? "
+                    "WHERE project=? AND id=? AND status='pending'",
+                    (time.time(), str(project), request_id))
+            if changed.rowcount != 1:
+                raise ValueError(f"Frontier request #{request_id} was already decided")
+            self.add(project, "coordinator", "System",
+                     f"Frontier request #{request_id} rejected: {worker} ({provider}/{model}).")
+            return f"Frontier request #{request_id} rejected."
+        try:
+            meta = json.loads(options or "{}")
+        except (ValueError, TypeError):
+            meta = {}
+        if not isinstance(meta, dict):
+            meta = {}
+        existing = bool(meta.pop("_existing", False))
+        item = {key: meta[key] for key in ("isolation", "repo", "requires") if key in meta}
+        stale = None
+        try:
+            if requester != "coordinator":
+                raise ValueError("only coordinator frontier requests can be approved here")
+            if providers.agent_model_kind(provider, model)[0] != "frontier":
+                raise ValueError("requested route is no longer a supported frontier model")
+            if not isinstance(worker, str) or not WORKER_NAME.fullmatch(worker) or worker == "coordinator":
+                raise ValueError(f"invalid worker {worker!r}")
+            if existing:
+                if not self._is_live_agent(project, worker):
+                    raise ValueError(f"{worker} is no longer a live agent")
+                if self.parent_of(project, worker) != "coordinator":
+                    raise ValueError(f"{worker} is not a direct child of coordinator")
+                actual_provider, actual_model = self.route(project, worker)
+                if actual_provider != provider:
+                    raise ValueError(f"{worker}'s route changed")
+                if not actual_model and provider not in providers.CHAT_ONLY_PROVIDERS:
+                    actual_model, actual_kind, _ = self.agent_model_decision(project, provider, actual_model)
+                    if actual_kind == "blocked":
+                        actual_model = ""
+                if actual_model != model:
+                    raise ValueError(f"{worker}'s route changed")
+                self._check_frontier_reuse_options(project, worker, item)
+            elif worker in self._known_names(project):
+                raise ValueError(f"worker name {worker} is already in use")
+        except ValueError as error:
+            stale = str(error)
+        if stale:
+            self._invalidate_frontier_requests(project, worker=worker, statuses=("pending",))
+            raise ValueError(f"Frontier request #{request_id} is stale: {stale}")
+        if not existing:
+            try:
+                self._prepare_launch(project, worker, item)
+                self.add_workers(project, [(worker, provider, model)], parent="coordinator")
+                self._set_parent(project, worker, "coordinator")
+            except (ValueError, OSError, subprocess.SubprocessError) as error:
+                self._invalidate_frontier_requests(project, worker=worker, statuses=("pending",))
+                raise ValueError(f"Frontier request #{request_id} could not start {worker}: {error}") from error
+        with self.db:
+            changed = self.db.execute(
+                "UPDATE frontier_requests SET status='approved', decided=? "
+                "WHERE project=? AND id=? AND status='pending'",
+                (time.time(), str(project), request_id))
+        if changed.rowcount != 1:
+            raise ValueError(f"Frontier request #{request_id} was already decided")
+        self.add(project, "coordinator", "Delegated",
+                 f"{worker} ({provider}): task={encode_untrusted(task)} "
+                 f"(user-approved frontier #{request_id})")
+        self.submit(project, worker, task, "Coordinator", frontier_auth=request_id)
+        return f"Frontier request #{request_id} approved for one turn: {worker} ({provider}/{model})."
+
     def setting(self, project, name, default=""):
         row = self.db.execute("SELECT value FROM settings WHERE project=? AND name=?",
                               (str(project), name)).fetchone()
@@ -393,9 +710,15 @@ class Workspace:
         if limit <= 0:
             return
         tokens = self.context_tokens(project, role)
-        if tokens is not None and tokens > limit:
-            self.add(project, role, "System", f"Auto-compacting: context {tokens} tokens passed {limit}.")
-            self.submit(project, role, SUMMARIZE, "System")
+        if tokens is None or tokens <= limit:
+            return
+        if role != "coordinator":
+            provider, model = self.route(project, role)
+            _, kind, _ = self.agent_model_decision(project, provider, model)
+            if kind not in ("affordable", "exempt"):
+                return  # automatic worker turns run only on policy-safe routes
+        self.add(project, role, "System", f"Auto-compacting: context {tokens} tokens passed {limit}.")
+        self.submit(project, role, SUMMARIZE, "System")
 
     def agents(self, project):
         rows = self.db.execute(
@@ -562,6 +885,10 @@ class Workspace:
             raise ValueError(f"{role} is running. Wait for it or interrupt it first.")
         if provider not in PROVIDERS:
             raise ValueError(f"Choose one of: {', '.join(PROVIDERS)}")
+        try:
+            previous = self.configured_route(project, role)
+        except (OSError, ValueError):
+            previous = None
         if role == "coordinator":
             self.save_setting(project, "coordinator", provider)
             self.save_setting(project, f"coordinator_model:{provider}", model)
@@ -569,6 +896,8 @@ class Workspace:
             with self.db:
                 self.db.execute("INSERT OR REPLACE INTO workers VALUES (?, ?, ?, ?)",
                                 (str(project), role, provider, model))
+        if previous is not None and tuple(previous) != (provider, model):
+            self._invalidate_frontier_requests(project, worker=role)
 
     def status(self, project, role):
         if (project, role) in self.active:
@@ -702,6 +1031,139 @@ class Workspace:
         return self.db.execute("SELECT SUM(amount) FROM costs WHERE project=?",
                                (str(project),)).fetchone()[0]
 
+    def record_usage(self, project, role, value):
+        """Persist one API call's token metrics, keyed once by its request id."""
+        if not isinstance(value, dict):
+            return
+        request_id = value.get("request_id")
+        if not isinstance(request_id, str) or not request_id:
+            return
+        payload = value.get("usage") if isinstance(value.get("usage"), dict) else value
+        if not isinstance(payload, dict):
+            return
+        reasoning_tokens = payload.get("reasoning_tokens")
+        details = payload.get("completion_tokens_details")
+        if reasoning_tokens is None and isinstance(details, dict):
+            reasoning_tokens = details.get("reasoning_tokens")
+        metric_keys = ("prompt_tokens", "prompt_cache_hit_tokens", "prompt_cache_miss_tokens",
+                       "completion_tokens", "reasoning_tokens")
+        if not any(key in payload for key in metric_keys) and reasoning_tokens is None:
+            return
+        identity = self.active.get((project, role))
+        provider = (identity[2] if identity else "") or value.get("provider") or ""
+        model = value.get("model") or (identity[3] if identity else "") or ""
+        session = value.get("session_id") or value.get("session") or ""
+        if not session and identity:
+            row = self.db.execute(
+                "SELECT session FROM sessions WHERE project=? AND role=? AND provider=? AND model=?",
+                identity).fetchone()
+            session = row[0] if row else ""
+        turn = self.turn_ids.get((project, role)) or value.get("turn") or value.get("turn_id") or ""
+
+        def number(metric):
+            if isinstance(metric, bool) or not isinstance(metric, (int, float)):
+                return None
+            return metric
+
+        outcome = value.get("outcome")
+        if not isinstance(outcome, str):
+            outcome = None
+        complete_value = value.get("complete")
+        if isinstance(complete_value, bool):
+            complete = int(complete_value)
+        elif isinstance(complete_value, int):
+            complete = complete_value
+        else:
+            complete = None
+        # usage_complete is about reported token fields; complete is about the whole stream.
+        usage_complete_value = value.get("usage_complete")
+        if isinstance(usage_complete_value, bool):
+            usage_complete = int(usage_complete_value)
+        elif isinstance(usage_complete_value, int):
+            usage_complete = usage_complete_value
+        else:
+            expected = ("prompt_tokens", "prompt_cache_hit_tokens",
+                        "prompt_cache_miss_tokens", "completion_tokens")
+            usage_complete = int(all(payload.get(key) is not None for key in expected))
+
+        with self.db:
+            self.db.execute(
+                "INSERT OR IGNORE INTO usage(request_id, project, role, provider, model, session, turn, "
+                "prompt_tokens, prompt_cache_hit_tokens, prompt_cache_miss_tokens, completion_tokens, "
+                "reasoning_tokens, outcome, complete, usage_complete, created) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (request_id, str(project), role, provider, model, session, turn,
+                 number(payload.get("prompt_tokens")), number(payload.get("prompt_cache_hit_tokens")),
+                 number(payload.get("prompt_cache_miss_tokens")), number(payload.get("completion_tokens")),
+                 number(reasoning_tokens), outcome, complete, usage_complete, time.time()))
+
+    def usage_summary(self, project, since=None, until=None):
+        """Project token usage grouped by provider/model, filtering CREATED to [SINCE, UNTIL).
+
+        Unknown (not reported) totals stay None instead of becoming zero. The cache-hit rate is
+        paired: only calls reporting both cache-hit and cache-miss tokens contribute.
+        """
+        where = "project=?"
+        params = [str(project)]
+        if since is not None:
+            where += " AND created>=?"
+            params.append(since)
+        if until is not None:
+            where += " AND created<?"
+            params.append(until)
+        complete = (
+            "COALESCE(usage_complete, CASE WHEN prompt_tokens IS NOT NULL "
+            "AND prompt_cache_hit_tokens IS NOT NULL AND prompt_cache_miss_tokens IS NOT NULL "
+            "AND completion_tokens IS NOT NULL THEN 1 ELSE 0 END)"
+        )
+        paired = ("prompt_cache_hit_tokens IS NOT NULL AND prompt_cache_miss_tokens IS NOT NULL")
+        rows = self.db.execute(
+            "SELECT provider, model, COUNT(*), SUM(prompt_tokens), SUM(prompt_cache_hit_tokens), "
+            "SUM(prompt_cache_miss_tokens), SUM(completion_tokens), "
+            f"SUM(CASE WHEN {paired} THEN prompt_cache_hit_tokens END), "
+            f"SUM(CASE WHEN {paired} THEN prompt_cache_hit_tokens + prompt_cache_miss_tokens END), "
+            f"SUM(CASE WHEN {complete}=0 THEN 1 ELSE 0 END), MIN(created), MAX(created) "
+            f"FROM usage WHERE {where} GROUP BY provider, model ORDER BY provider, model",
+            params).fetchall()
+
+        def rate(hit, total):
+            return hit / total if hit is not None and total is not None and total > 0 else None
+
+        def add(total, value):
+            if value is None:
+                return total
+            return value if total is None else total + value
+
+        groups, summary = [], {
+            "calls": 0, "input_tokens": None, "cache_hit_tokens": None,
+            "cache_miss_tokens": None, "output_tokens": None, "cache_hit_rate": None,
+            "start": None, "end": None, "incomplete": 0,
+        }
+        paired_hits = paired_total = None
+        for (provider, model, calls, prompt, hit, miss, output, phits, ptotal,
+             incomplete, start, end) in rows:
+            groups.append({
+                "provider": provider, "model": model, "calls": calls,
+                "input_tokens": prompt, "cache_hit_tokens": hit,
+                "cache_miss_tokens": miss, "output_tokens": output,
+                "cache_hit_rate": rate(phits, ptotal), "start": start, "end": end,
+                "incomplete": incomplete,
+            })
+            summary["calls"] += calls
+            for key, value in (("input_tokens", prompt), ("cache_hit_tokens", hit),
+                               ("cache_miss_tokens", miss), ("output_tokens", output)):
+                summary[key] = add(summary[key], value)
+            summary["incomplete"] += incomplete
+            summary["start"] = start if summary["start"] is None else (
+                summary["start"] if start is None else min(summary["start"], start))
+            summary["end"] = end if summary["end"] is None else (
+                summary["end"] if end is None else max(summary["end"], end))
+            paired_hits = add(paired_hits, phits)
+            paired_total = add(paired_total, ptotal)
+        summary["cache_hit_rate"] = rate(paired_hits, paired_total)
+        summary["groups"] = groups
+        return summary
+
     def arm_wake(self, project, role, failed):
         """Schedule a batched coordinator wake; pause it for a worker that keeps failing."""
         key = project, role
@@ -732,9 +1194,7 @@ class Workspace:
                 continue  # not due, or behind a running/queued turn: retry on the next tick
             del self.wake_at[project]
             failed = sorted(self.wake_failed.pop(project, ()))
-            seen = int(self.setting(project, "coordinator_seen") or 0)
-            if any(name.startswith("Worker ") and rid > seen
-                   for rid, name, _ in self.history_rows(project, "coordinator", 24)):
+            if self._pending_reports(project, "coordinator", self._coordinator_seen(project), 1):
                 self.last_wake[project] = now
                 prompt = WAKE_FAIL_PROMPT.format(names=", ".join(failed)) if failed else WAKE_PROMPT
                 self.submit(project, "coordinator", prompt, author="System")
@@ -842,22 +1302,91 @@ class Workspace:
                     and self.parent_of(project, role) == "coordinator"):
                 self.submit(project, role, message.strip(), author="Supervisor")
 
-    def submit(self, project, role, message, author="You"):
+    def submit(self, project, role, message, author="You", frontier_auth=None):
         if author == "You":  # the user stepping in resets the failure strikes
             self.fail_count = {k: v for k, v in self.fail_count.items() if k[0] != project}
         self.add(project, role, author, message)
-        self.pending[project, role].append((author, message))
+        entry = (author, message) if frontier_auth is None else (author, message, frontier_auth)
+        self.pending[project, role].append(entry)
         self.start(project, role)
+
+    def _check_frontier_auth(self, project, role, author, message, auth_id, provider, model):
+        """Validate one-use user approval bound to this exact queued turn; returns error or ''."""
+        row = self.db.execute(
+            "SELECT requester, worker, provider, model, task, status, decided FROM frontier_requests "
+            "WHERE project=? AND id=?", (str(project), auth_id)).fetchone()
+        if not row:
+            return f"Frontier approval #{auth_id} no longer exists; request fresh user approval."
+        requester, worker, want_provider, want_model, task, status, decided = row
+        expired = (status == "approved" and decided is not None
+                   and time.time() - decided > FRONTIER_APPROVAL_TTL)
+        problem = ""
+        if expired:
+            problem = (f"Frontier approval #{auth_id} expired after "
+                       f"{FRONTIER_APPROVAL_TTL // 60} minutes")
+        elif status != "approved":
+            problem = f"Frontier approval #{auth_id} is {status}, not approved"
+        elif requester != "coordinator" or author != "Coordinator":
+            problem = f"Frontier approval #{auth_id} is not valid for this turn"
+        elif worker != role:
+            problem = f"Frontier approval #{auth_id} was for {worker}, not {role}"
+        elif task != message:
+            problem = f"Frontier approval #{auth_id} does not match this turn's task"
+        elif (provider, model) != (want_provider, want_model):
+            problem = f"Frontier approval #{auth_id} does not match the current route"
+        if problem:
+            if status == "approved":
+                new_status = "expired" if expired else "invalidated"
+                with self.db:
+                    changed = self.db.execute(
+                        "UPDATE frontier_requests SET status=?, decided=COALESCE(decided, ?) "
+                        "WHERE project=? AND id=? AND status='approved'",
+                        (new_status, time.time(), str(project), auth_id))
+                if expired and changed.rowcount == 1:
+                    self.add(project, "coordinator", "System",
+                             f"Frontier approval #{auth_id} for {worker} expired before dispatch; "
+                             "request fresh user approval.")
+            return problem + "; request fresh user approval."
+        return ""
 
     def start(self, project, role):
         key = project, role
         if key in self.active or not self.pending[key] or not self.owns():
             return
-        author, message = self.pending[key].popleft()
+        entry = self.pending[key].popleft()
+        if len(entry) == 3:
+            author, message, auth_id = entry
+        else:
+            author, message = entry
+            auth_id = None
         # Only the turn that really carries the summary prompt is a compaction, not one queued before it.
         self.compacting[key] = author == "System" and message == SUMMARIZE
         try:
             provider, model = self.route(project, role)
+            if auth_id is not None:
+                if provider not in providers.CHAT_ONLY_PROVIDERS and not model.strip():
+                    resolved, kind, _ = self.agent_model_decision(project, provider, model)
+                    if kind in ("affordable", "frontier") and resolved:
+                        model = resolved
+                problem = self._check_frontier_auth(
+                    project, role, author, message, auth_id, provider, model)
+                if problem:
+                    self.add(project, role, "Error", problem)
+                    return
+                with self.db:  # single-use: consume before any subprocess dispatch
+                    consumed = self.db.execute(
+                        "UPDATE frontier_requests SET status='consumed', consumed=? "
+                        "WHERE project=? AND id=? AND status='approved'",
+                        (time.time(), str(project), auth_id))
+                if consumed.rowcount != 1:
+                    self.add(project, role, "Error",
+                             f"Frontier approval #{auth_id} was already used; request fresh user approval.")
+                    return
+            # Agent-delegated worker turns must use an explicit policy-allowed model. Manual user
+            # turns ("You") and system wakes/notifications ("System", including coordinator wakes)
+            # bypass this so the user can still select and run any model by hand.
+            elif role != "coordinator" and author not in ("You", "System"):
+                model = self.effective_agent_model(project, provider, model)
             if self.demo:
                 provider, model = "demo", ""
             identity = (str(project), role, provider, model)
@@ -884,6 +1413,7 @@ class Workspace:
             self.add(project, role, "Error", str(error))
             return
         self.active[key] = identity
+        self.turn_ids[key] = uuid.uuid4().hex
         self.recover_inflight()  # report a dead instance's row for this key before replacing it
         with self.db:
             self.db.execute("INSERT OR REPLACE INTO inflight VALUES (?, ?, ?, ?, ?, ?)",
@@ -895,18 +1425,94 @@ class Workspace:
         self.problems.pop(key, None)
         self.pool.submit(self.run, key, provider, command, stdin, cwd)
 
+    def _current_session(self, project, role, provider, model):
+        row = self.db.execute(
+            "SELECT session FROM sessions WHERE project=? AND role=? AND provider=? AND model=?",
+            (str(project), role, provider, model)).fetchone()
+        return row[0] if row else ""
+
+    def _cursor_scope(self, role, provider, model, session):
+        return f"{role}:{provider}:{model}:{session}"
+
+    def _cursor_setting(self, role, provider, model, session, name):
+        return f"sent:{self._cursor_scope(role, provider, model, session)}:{name}"
+
+    def _report_setting(self, role, provider, model, session):
+        return f"reports_seen:{self._cursor_scope(role, provider, model, session)}"
+
+    def _sent_cursor(self, project, role, name, provider="", model=""):
+        session = self._current_session(project, role, provider, model)
+        return self.setting(project, self._cursor_setting(role, provider, model, session, name))
+
     def changed(self, project, role, name, text, resumed, provider="", model=""):
         """True if TEXT must be sent: always on a fresh session, else only when it differs from the last delivered send.
 
-        The digest is only pending here; finish() commits it once the turn succeeds.
+        Scoped to role/provider/model/session; the digest is only pending here and finish() commits it on success.
         """
         digest = hashlib.sha1(text.encode()).hexdigest()
-        setting = f"sent:{role}:{provider}:{model}:{name}"  # per session: a model switch A->B->A resends
-        self.pending_sent.setdefault((project, role), {})[setting] = digest
+        session = self._current_session(project, role, provider, model)
+        setting = self._cursor_setting(role, provider, model, session, name)
+        self.pending_sent.setdefault((project, role), {})[name] = (provider, model, digest)
         return not (resumed and self.setting(project, setting) == digest)  # else the session already holds it
+
+    def _coordinator_seen(self, project):
+        try:
+            return int(self.setting(project, "coordinator_seen") or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def _pending_reports(self, project, role, after, limit=None):
+        query = ("SELECT id, author, body FROM messages WHERE project=? AND role=? "
+                 "AND author GLOB 'Worker *' AND id > ? ORDER BY id ASC")
+        params = [str(project), role, after]
+        if limit is not None:
+            query += " LIMIT ?"
+            params.append(limit)
+        return self.db.execute(query, params).fetchall()
+
+    def recent_reports(self, project, role, provider, model, resumed):
+        """One page of worker reports for this scope, in ascending order; finish() commits the cursor."""
+        if not resumed:
+            if role == "coordinator":
+                # A fresh coordinator session still has to pick up every report not acknowledged yet.
+                return self._pending_reports(
+                    project, role, self._coordinator_seen(project), REPORT_PAGE)
+            rows = self.db.execute(
+                "SELECT id, author, body FROM messages WHERE project=? AND role=? "
+                "AND author GLOB 'Worker *' ORDER BY id DESC LIMIT 6",
+                (str(project), role)).fetchall()
+            return list(reversed(rows))
+        session = self._current_session(project, role, provider, model)
+        stored = self.setting(project, self._report_setting(role, provider, model, session))
+        try:
+            seen = int(stored) if stored else 0
+        except ValueError:
+            seen = 0
+        return self._pending_reports(project, role, seen, REPORT_PAGE)
+
+    def arm_report_wake(self, project):
+        """Wake the coordinator for another report page, without bypassing pauses or the wake cooldown."""
+        pending = self._pending_reports(project, "coordinator", self._coordinator_seen(project))
+        if not pending:
+            return
+
+        def paused(author):
+            name = author[len("Worker "):] if author.startswith("Worker ") else ""
+            return self.fail_count.get((project, name), 0) > WAKE_STRIKES
+
+        if all(paused(author) for _, author, _ in pending):
+            return  # every remaining report is from a worker whose auto-wake is paused
+        # wake_coordinators() enforces WAKE_GAP and keeps this due wake pending until it allows it.
+        self.wake_at.setdefault(project, time.monotonic() + WAKE_DELAY)
+
+    def remember_report_cursor(self, project, role, provider, model, reports, baseline=None):
+        newest = max((rid for rid, _, _ in reports), default=baseline)
+        if newest is not None:
+            self.pending_reports[(project, role)] = (provider, model, newest)
 
     def prompt(self, project, role, author, message, resumed, provider="", model=""):
         self.pending_sent.pop((project, role), None)  # an unstarted earlier build delivered nothing
+        self.pending_reports.pop((project, role), None)
         sections = [f"Role: {role.capitalize()}"]
         if role == "coordinator":
             fixed = len(sections)  # everything from here to the roster is static instructions
@@ -953,10 +1559,12 @@ class Workspace:
                     "project memory and worker reports; do not delegate them. After delegating, reply in one "
                     "or two lines. Record lasting user decisions as one line in PROJECT_MEMORY.md.")
             # With a coding route set, the generic claude tier hint would pull coding back to sonnet/haiku.
-            tiers = ("Match the model to the task: coding goes to the coding route below; use stronger models "
-                     "only for design, hard bugs and review." if coder else
+            tiers = ("Match the model to the task: coding goes to the coding route below; use approved "
+                     "affordable models (Sol, Luna, Terra, Sonnet, Haiku or DeepSeek), never frontier models."
+                     if coder else
                      "Match the model to the task, e.g. for claude: haiku for mechanical work, sonnet for "
-                     "normal fixes and features, opus for design or hard bugs.")
+                     "normal fixes and features; never launch frontier models. Use Sol, Luna, Terra, Sonnet, "
+                     "Haiku or DeepSeek.")
             if coder:
                 coding_provider, _, coding_model = coder.partition(" ")
                 route = (
@@ -975,18 +1583,20 @@ class Workspace:
                 sections.append(block)
             roster = ", ".join(
                 f"{name} ({provider}, "
-                f"{model or ('no tag selected' if provider in providers.CHAT_ONLY_PROVIDERS else 'CLI default')}"
+                f"{self.agent_route_label(project, provider, model)}"
                 f"{', chat-only: no tools' if provider in providers.CHAT_ONLY_PROVIDERS else ''}"
                 f"{', worktree ah/' + name if self.worktree(project, name) else ''})"
                 for name in self.agents(project)[1:]
                 for provider, model in [self.configured_route(project, name)]
             )
-            sections.append("Current workers: " + (roster or "none"))
+            roster_line = "Current workers: " + (roster or "none")
+            if self.changed(project, role, "roster", roster_line, resumed, provider, model):
+                sections.append(roster_line)
             refs = len(sections)
             sections.append("Provider defaults: " + ", ".join(
-                f"{provider}={self.default_model(project, provider) or ('no tag selected' if provider in providers.CHAT_ONLY_PROVIDERS else 'CLI default')}"
-                for provider in PROVIDERS
+                f"{provider}={self.agent_default_label(project, provider)}" for provider in PROVIDERS
             ))
+            sections.append("Agent model policy: " + providers.AGENT_POLICY_TEXT)
             chat_only = [provider for provider in PROVIDERS if provider in providers.CHAT_ONLY_PROVIDERS]
             if chat_only:
                 sections.append(
@@ -997,32 +1607,34 @@ class Workspace:
                     'delegation items with "requires":"tools" and chat-only providers are refused.'
                 )
             available = [f"{provider}: {', '.join(ids)}" for provider in PROVIDERS
-                         if (ids := self.preferred_models(project, provider, 12))]
+                         if (ids := self.agent_model_suggestions(project, provider, 12))]
             if available:
-                sections.append("Model ids you may set (never invent one; omit model for the default): "
+                sections.append("Model ids you may set (never invent one; omit model for an affordable default): "
                                 + "; ".join(available))
             if not self.changed(project, role, "refs", "\n".join(sections[refs:]), resumed, provider, model):
                 del sections[refs:]
-            reports = [(rid, name, body) for rid, name, body in self.history_rows(project, role, 24)
-                       if name.startswith("Worker ")]
-            if resumed:
-                # A resumed session already saw the earlier reports; only show the ones since last time.
-                seen = int(self.setting(project, "coordinator_seen") or 0)
-                reports = [(rid, name, body) for rid, name, body in reports if rid > seen]
-            else:
-                reports = reports[-6:]
+            reports = self.recent_reports(project, role, provider, model, resumed)
             if reports:
                 limit = 3000 if resumed else 1500  # a fresh session replays old reports; keep them short
                 sections.append("Recent worker reports:\n" + "\n".join(
                     f"{name}: {body[:limit]}" for _, name, body in reports))
                 # Marked seen only once this turn ends successfully; a failed turn's retry repeats them.
-                self.seen[project, role] = max(rid for rid, _, _ in reports)
+                self.remember_report_cursor(project, role, provider, model, reports)
+                if role == "coordinator":
+                    previous = self._coordinator_seen(project)
+                    self.seen[project, role] = max(previous, max(rid for rid, _, _ in reports))
+            elif not resumed:
+                # A fresh coordinator scope starts after everything already acknowledged globally.
+                baseline = self._coordinator_seen(project)
+                self.remember_report_cursor(project, role, provider, model, (), baseline or None)
             direct = self.db.execute(
                 "SELECT role, body FROM messages WHERE project=? AND role!='coordinator' AND author='You' "
                 "ORDER BY id DESC LIMIT 8", (str(project),)).fetchall()
             if direct:
-                sections.append("Recent messages from the user to workers:\n" + "\n".join(
-                    f"to {name}: {body[:500]}" for name, body in reversed(direct)))
+                direct_lines = "Recent messages from the user to workers:\n" + "\n".join(
+                    f"to {name}: {body[:500]}" for name, body in reversed(direct))
+                if self.changed(project, role, "direct", direct_lines, resumed, provider, model):
+                    sections.append(direct_lines)
         else:
             parent = self.parent_of(project, role)
             owner = self.branch_owner(project, role)
@@ -1062,9 +1674,9 @@ class Workspace:
                 sections.append("Same delegation rules as at the start of this session. Then reply in one or two lines.")
             refs = len(sections)
             sections.append("Provider defaults: " + ", ".join(
-                f"{provider}={self.default_model(project, provider) or ('no tag selected' if provider in providers.CHAT_ONLY_PROVIDERS else 'CLI default')}"
-                for provider in PROVIDERS
+                f"{provider}={self.agent_default_label(project, provider)}" for provider in PROVIDERS
             ))
+            sections.append("Agent model policy: " + providers.AGENT_POLICY_TEXT)
             chat_only = [provider for provider in PROVIDERS if provider in providers.CHAT_ONLY_PROVIDERS]
             if chat_only:
                 sections.append(
@@ -1075,20 +1687,20 @@ class Workspace:
                     'delegation items with "requires":"tools" and chat-only providers are refused.'
                 )
             available = [f"{provider}: {', '.join(ids)}" for provider in PROVIDERS
-                         if (ids := self.preferred_models(project, provider, 12))]
+                         if (ids := self.agent_model_suggestions(project, provider, 12))]
             if available:
-                sections.append("Model ids you may set (never invent one; omit model for the default): "
+                sections.append("Model ids you may set (never invent one; omit model for an affordable default): "
                                 + "; ".join(available))
             if not self.changed(project, role, "refs", "\n".join(sections[refs:]), resumed, provider, model):
                 del sections[refs:]
             own = [name for name in self.agents(project)[1:] if self.parent_of(project, name) == role]
             if own:
                 sections.append("Your subagents: " + ", ".join(own))
-            reports = [(rid, name, body) for rid, name, body in self.history_rows(project, role, 24)
-                       if name.startswith("Worker ")]
+            reports = self.recent_reports(project, role, provider, model, resumed)
             if reports:
                 sections.append("Recent worker reports:\n" + "\n".join(
-                    f"{name}: {body[:3000 if resumed else 1500]}" for _, name, body in reports[-6:]))
+                    f"{name}: {body[:3000 if resumed else 1500]}" for _, name, body in reports))
+                self.remember_report_cursor(project, role, provider, model, reports)
         pending = self.delegation_requests(project, status="pending")
         owned = [request for request in pending if request["owner"] == role]
         if owned:
@@ -1121,6 +1733,10 @@ class Workspace:
             if self.changed(project, role, "tasks", lines, resumed, provider, model):
                 sections.append("Open tasks:\n" + lines
                                 + "\nManage tasks with a ```tasks block (agenthandler-tasks skill).")
+        elif self._sent_cursor(project, role, "tasks", provider, model):
+            # Once delivered, an empty list is announced so stale tasks are not assumed.
+            if self.changed(project, role, "tasks", "(no open tasks)", resumed, provider, model):
+                sections.append("Open tasks: the task list is empty (no open tasks remain).")
         if not resumed:
             sections.append("Use project instructions in AGENTS.md when present.")
             summary = self.setting(project, f"summary:{role}")
@@ -1139,6 +1755,9 @@ class Workspace:
                 text = stream.read(12000)
             if self.changed(project, role, "memory", text, resumed, provider, model):
                 sections.append("Shared project memory:\n" + text)
+        elif self._sent_cursor(project, role, "memory", provider, model):
+            if self.changed(project, role, "memory", "(removed)", resumed, provider, model):
+                sections.append("Shared project memory: removed (PROJECT_MEMORY.md no longer exists).")
         sections.append(f"Message from {author}.\nCurrent message:\n{message}")
         return "\n\n".join(sections)
 
@@ -1222,6 +1841,8 @@ class Workspace:
             elif kind == "cost":
                 with self.db:
                     self.db.execute("INSERT INTO costs VALUES (?, ?, ?)", (str(project), role, value))
+            elif kind == "usage":
+                self.record_usage(project, role, value)
             elif kind == "child":
                 self.child(project, role, value)
             elif kind == "context":
@@ -1328,6 +1949,7 @@ class Workspace:
     def finish(self, project, role):
         key = project, role
         identity = self.active.pop(key)
+        self.turn_ids.pop(key, None)
         self.nudge_turns.discard(key)
         with self.db:
             self.db.execute("DELETE FROM inflight WHERE project=? AND role=?", (str(project), role))
@@ -1338,6 +1960,8 @@ class Workspace:
         output.clear()
         error = self.problems.pop(key, None)
         pending = self.pending_sent.pop(key, {})
+        pending_reports = self.pending_reports.pop(key, None)
+        seen = self.seen.pop(key, None)
         if not error and not reply.strip() and identity[2] == "ollama":
             error = ("No reply from Ollama. Check that Ollama is running and verify /ollama-url, "
                      "then pick an installed tag with /model.")
@@ -1356,10 +1980,6 @@ class Workspace:
                 self.apply_supervision(project, starts, reply)
             self.start(project, role)
             return
-        if role == "coordinator" and not error:
-            seen = self.seen.pop(key, None)
-            if seen is not None:
-                self.save_setting(project, "coordinator_seen", str(seen))
         if self.compacting.pop(key, False):
             # The /compact (or auto-compact) turn's reply is the summary; keep it and start fresh.
             if not error and reply:
@@ -1372,8 +1992,16 @@ class Workspace:
             self.start(project, role)
             return
         if not error and reply.strip():  # a failed turn may not have reached the agent: keep the blocks pending
-            for setting, digest in pending.items():
-                self.save_setting(project, setting, digest)
+            for name, (provider, model, digest) in pending.items():
+                session = self._current_session(project, role, provider, model)
+                self.save_setting(
+                    project, self._cursor_setting(role, provider, model, session, name), digest)
+            if pending_reports is not None:
+                provider, model, newest = pending_reports
+                session = self._current_session(project, role, provider, model)
+                self.save_setting(project, self._report_setting(role, provider, model, session), str(newest))
+            if role == "coordinator" and seen is not None:
+                self.save_setting(project, "coordinator_seen", str(seen))
         if error or not reply:
             self.add(project, role, "Error", error or "No response received. Check CLI login and model configuration.")
         if not error:
@@ -1391,6 +2019,8 @@ class Workspace:
                      (error or report or "No response received.") + self.worktree_report(project, role))
             if parent == "coordinator":
                 self.arm_wake(project, role, bool(error) or not reply.strip())
+        elif not error and reply.strip():
+            self.arm_report_wake(project)  # another page of reports waits for this coordinator
         if not error:
             self.maybe_autocompact(project, role)
         self.start(project, role)
@@ -1433,12 +2063,19 @@ class Workspace:
             raise ValueError(f"Invalid worker name {name!r}")
         if name == requester:
             raise ValueError(f"{requester} cannot delegate to itself")
+        if provider not in providers.CHAT_ONLY_PROVIDERS:
+            self.effective_agent_model(project, provider, model)
         if existing:
             if not self._is_live_agent(project, name):
                 raise ValueError(f"{name} is no longer a live agent")
             if self.parent_of(project, name) != requester:
                 raise ValueError(f"{name} is not a direct child of {requester}")
-            if self.route(project, name) != (provider, model):
+            actual_provider, actual_model = self.route(project, name)
+            if actual_provider != provider:
+                raise ValueError(f"{name}'s route changed; request a fresh approval")
+            if provider not in providers.CHAT_ONLY_PROVIDERS:
+                actual_model = self.effective_agent_model(project, provider, actual_model)
+            if actual_model != model:
                 raise ValueError(f"{name}'s route changed; request a fresh approval")
         elif name in self._known_names(project):
             raise ValueError(f"worker name {name} is already in use; choose a new name")
@@ -1480,26 +2117,63 @@ class Workspace:
                         raise ValueError("Expected a valid worker name and a nonempty task")
                     if name == requester:
                         raise ValueError(f"{requester} cannot delegate to itself")
+                    if "provider" in item and not isinstance(item["provider"], str):
+                        raise ValueError(f"Invalid provider override for {name}")
+                    model_override = (self.parse_model_override(item["model"], f"model override for {name}")
+                                      if "model" in item else "")
                     existing = name in routes
+                    frontier_reason = ""
                     if existing:
                         if self.parent_of(project, name) != requester:
                             raise ValueError(
                                 f"{name} is not a direct child of {requester}; cross-branch delegation is not allowed")
-                        provider, model = routes[name]
-                        model = self.resolve_model(project, provider, model)
-                        if item.get("provider", provider) != provider or item.get("model", model) != model:
+                        provider, raw_model = routes[name]
+                        if "provider" in item and item["provider"] != provider:
                             raise ValueError(f"Use a new name to change the route for {name}")
+                        model, kind, error = self.agent_model_decision(project, provider, raw_model)
+                        if model_override and model_override != model:
+                            raise ValueError(f"Use a new name to change the route for {name}")
+                        if kind == "blocked":
+                            raise ValueError(error)
+                        if kind == "frontier":
+                            if requester != "coordinator":
+                                raise ValueError(error or providers.agent_model_error(provider, model))
+                            try:
+                                frontier_reason = self._frontier_reason(item, provider, model, name)
+                            except ValueError as reason_error:
+                                raise ValueError(f"{error} {reason_error}".strip()) from reason_error
+                        elif provider not in providers.CHAT_ONLY_PROVIDERS:
+                            model = self.checked_model(project, provider, model)
                     else:
                         if name in known:
                             raise ValueError(f"worker name {name} is already in use; choose a new name")
                         provider = item.get("provider")
                         if provider not in PROVIDERS:
                             raise ValueError(f"Choose {', '.join(PROVIDERS)} for {name}")
-                        model = item.get("model", self.default_model(project, provider))
-                        if not isinstance(model, str):
-                            raise ValueError(f"Invalid model for {name}")
-                        model = self.checked_model(project, provider, model)
-                        routes[name] = provider, model
+                        if provider in providers.CHAT_ONLY_PROVIDERS:
+                            if "model" in item:
+                                selected = model_override
+                            else:
+                                selected = self.default_model(project, provider)
+                                if not isinstance(selected, str):
+                                    raise ValueError(f"Invalid model for {name}")
+                            model = self.checked_model(project, provider, selected)
+                            kind = "exempt"
+                        else:
+                            model, kind, error = self.agent_model_decision(project, provider, model_override)
+                            if kind == "blocked":
+                                raise ValueError(error)
+                            if kind == "frontier":
+                                if requester != "coordinator":
+                                    raise ValueError(error or providers.agent_model_error(provider, model))
+                                try:
+                                    frontier_reason = self._frontier_reason(item, provider, model, name)
+                                except ValueError as reason_error:
+                                    raise ValueError(f"{error} {reason_error}".strip()) from reason_error
+                            else:
+                                model = self.checked_model(project, provider, model)
+                        if not frontier_reason:
+                            routes[name] = provider, model
                     if item.get("isolation", "worktree") != "worktree":
                         raise ValueError(f'isolation must be "worktree" for {name}')
                     requires = item.get("requires")
@@ -1517,7 +2191,7 @@ class Workspace:
                         )
                     if not existing and "repo" in item and (not isinstance(item["repo"], str) or not item["repo"]):
                         raise ValueError("repo must be a nonempty relative path")
-                    jobs.append((name, provider, model, task, item, existing))
+                    jobs.append((name, provider, model, task, item, existing, frontier_reason))
             except (ValueError, OSError, AttributeError) as error:
                 self.add(project, requester, "Error", f"Invalid delegation: {error}")
                 continue
@@ -1528,15 +2202,20 @@ class Workspace:
                          f"Invalid delegation: branch owner {owner or 'is'} is not available")
                 continue
             if direct:
-                for name, provider, model, task, item, existing in jobs:
+                for name, provider, model, task, item, existing, frontier_reason in jobs:
                     try:
-                        self._launch_job(project, (name, provider, model, task, item), requester, new=not existing)
+                        if frontier_reason:
+                            self._request_frontier(project, requester, name, provider, model,
+                                                   task, item, existing)
+                        else:
+                            self._launch_job(project, (name, provider, model, task, item), requester,
+                                             new=not existing)
                     except (ValueError, OSError, subprocess.SubprocessError) as error:
                         self.add(project, requester, "Error", f"{name} not started: {error}")
                 continue
             # Every deeper delegated turn (new or existing child) needs a fresh owner approval.
             pending_by_owner = defaultdict(list)
-            for name, provider, model, task, item, existing in jobs:
+            for name, provider, model, task, item, existing, frontier_reason in jobs:
                 try:
                     self._validate_launch_target(project, requester, name, provider, model, existing)
                     options = {key: item[key] for key in ("isolation", "repo", "requires") if key in item}
@@ -1711,11 +2390,14 @@ class Workspace:
     def halt(self, project, role):
         """Drop the queued messages for ROLE and stop its running turn."""
         self.pending[project, role].clear()
+        if role != "coordinator":
+            self._invalidate_frontier_requests(project, worker=role, statuses=("approved",))
         self.interrupt(project, role)
 
     def close_agent(self, project, name):
         """Remove a worker from the sidebar; its chat stays in the messages table."""
         self.halt(project, name)
+        self._invalidate_frontier_requests(project, worker=name, statuses=("pending", "approved"))
         with self.db:
             self.db.execute("DELETE FROM workers WHERE project=? AND name=?", (str(project), name))
             self.db.execute(
@@ -1737,11 +2419,18 @@ class Workspace:
         if (project, old) in self.active or self.pending[project, old]:
             raise ValueError(f"{old} is busy. Wait for it, or interrupt it with F8, then rename.")
         key = str(project)
+        self._invalidate_frontier_requests(project, worker=old, statuses=("pending", "approved"))
         with self.db:
             self.db.execute(
                 "UPDATE approvals SET status='invalidated', decided=? "
                 "WHERE project=? AND status='pending' AND (requester=? OR owner=? OR worker=? OR worker=?)",
                 (time.time(), key, old, old, old, new))
+            self.db.execute(
+                "UPDATE frontier_requests SET worker=? WHERE project=? AND worker=?",
+                (new, key, old))
+            self.db.execute(
+                "UPDATE frontier_requests SET requester=? WHERE project=? AND requester=?",
+                (new, key, old))
             for sql, args in (
                 ("UPDATE messages SET author=? WHERE project=? AND role=? AND author=?",
                  (new.capitalize(), key, old, old.capitalize())),
@@ -1750,6 +2439,7 @@ class Workspace:
                  (f"Worker {new}", key, f"Worker {old}")),
                 ("UPDATE sessions SET role=? WHERE project=? AND role=?", (new, key, old)),
                 ("UPDATE costs SET role=? WHERE project=? AND role=?", (new, key, old)),
+                ("UPDATE usage SET role=? WHERE project=? AND role=?", (new, key, old)),
                 ("UPDATE children SET role=? WHERE project=? AND role=?", (new, key, old)),
                 ("UPDATE tasks SET owner=? WHERE project=? AND owner=?", (new, key, old)),
                 ("UPDATE workers SET name=? WHERE project=? AND name=?", (new, key, old)),

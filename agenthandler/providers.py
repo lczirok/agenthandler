@@ -22,6 +22,159 @@ from .ollama import opener as ollama_opener, sanitized_endpoint
 DEEPSEEK_MODELS = ("deepseek-v4-pro", "deepseek-flash")
 DEEPSEEK_BASE_URL = "https://api.deepseek.com"
 CHAT_ONLY_PROVIDERS = frozenset({"ollama"})
+AGENT_MODEL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+-]*$")
+AGENT_AFFORDABLE_MODELS = {
+    "codex": (
+        "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-terra", "gpt-5.6-luna",
+    ),
+    "claude": (
+        "sonnet", "haiku", "claude-sonnet-5-5", "claude-sonnet-5", "claude-sonnet-4-6",
+        "claude-haiku-4-5", "claude-haiku-4-5-20251001", "claude-haiku-5-5",
+    ),
+    "deepseek": ("deepseek-v4-pro", "deepseek-flash"),
+    "opencode": (
+        "deepseek/deepseek-flash", "deepseek/deepseek-v4-pro", "deepseek/deepseek-v4.1-flash-free",
+        "openai/gpt-5.6-luna", "openai/gpt-5.6-luna-fast",
+        "google/gemini-2.5-flash-lite", "google/gemini-4-hydrogen",
+        "claude-agent/claude-haiku-4-5-20251001",
+    ),
+}
+AGENT_FRONTIER_MODELS = {
+    "codex": ("gpt-6.3-astra", "gpt-6.2-astra", "gpt-6-astra"),
+    "claude": (
+        "opus", "fable", "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8",
+        "claude-opus-4-7", "claude-opus-4-6", "claude-fable-5", "claude-fable-5-2",
+    ),
+    "deepseek": (),
+    "opencode": (
+        "claude-agent/claude-fable-5", "claude-agent/claude-fable-5-1",
+        "openai/gpt-6.3-astra", "openai/gpt-6.2-astra", "openai/gpt-6-astra",
+    ),
+}
+OPENCODE_VENDORS = frozenset(model.partition("/")[0] for model in
+                             AGENT_AFFORDABLE_MODELS["opencode"] + AGENT_FRONTIER_MODELS["opencode"])
+AGENT_DEFAULT_MODELS = {
+    "codex": ("gpt-6.2-sol", "gpt-6-sol", "gpt-6.1-terra", "gpt-6-luna"),
+    "claude": ("sonnet", "haiku"),
+    "deepseek": ("deepseek-v4-pro", "deepseek-flash"),
+    "opencode": ("deepseek/deepseek-flash", "deepseek/deepseek-v4-pro"),
+}
+_AGENT_DEFAULT_PREFERENCE = {
+    "claude": ("sonnet", "haiku"),
+    "codex": ("sol", "luna", "terra"),
+    "deepseek": ("v4-pro", "flash"),
+    "opencode": ("deepseek-flash", "deepseek-v4-pro"),
+}
+AGENT_POLICY_TEXT = (
+    "Agents may launch only affordable non-frontier models: Sol, Luna, Terra, Sonnet, Haiku, "
+    "DeepSeek or supported Gemini routes. Never launch frontier models (Astra, Opus or Fable) "
+    "without user approval; a coordinator may request one with a human-readable reason."
+)
+
+
+def _known_model_kind(provider, model):
+    """'affordable', 'frontier' or '' for MODEL in PROVIDER's explicit supported mapping."""
+    if model in AGENT_AFFORDABLE_MODELS.get(provider, ()):
+        return "affordable"
+    if model in AGENT_FRONTIER_MODELS.get(provider, ()):
+        return "frontier"
+    return ""
+
+
+def agent_model_kind(provider, model):
+    """Classify an agent launch model as (kind, error): exempt, affordable, frontier or blocked."""
+    if provider in CHAT_ONLY_PROVIDERS or provider == "demo":
+        return "exempt", ""
+    if provider not in ("codex", "claude", "deepseek", "opencode"):
+        return "blocked", f"Unknown provider {provider!r} for agent model policy."
+    if not isinstance(model, str) or not model.strip():
+        fallback = AGENT_DEFAULT_MODELS.get(provider, ("",))[0]
+        hint = f" such as {fallback}" if fallback else ""
+        return "blocked", (f"An explicit model is required for agent launches; CLI defaults are not allowed."
+                           f" Set an affordable model{hint}.")
+    if not AGENT_MODEL_ID.fullmatch(model) or model != model.strip():
+        return "blocked", f"Invalid model id {model!r}."
+    kind = _known_model_kind(provider, model)
+    if kind:
+        return kind, ""
+    lower = model.lower()
+    if provider == "opencode":
+        vendor, sep, _ = model.partition("/")
+        if not sep or vendor not in OPENCODE_VENDORS:
+            return "blocked", (f"{model!r} uses an unsupported or spoofed OpenCode vendor; "
+                               "use an explicit supported provider/model mapping.")
+        if any(lower == item.lower() for item in AGENT_FRONTIER_MODELS["opencode"]):
+            return "frontier", ""
+        supported = list(AGENT_AFFORDABLE_MODELS["opencode"])
+        sample = ", ".join(supported[:8]) + (" …" if len(supported) > 8 else "")
+        return "blocked", (f"Unknown or invented OpenCode model {model!r}; spoofed vendor/model "
+                           f"pairs and unknown models are rejected. Supported: {sample}")
+    if any(lower == item.lower() for item in AGENT_FRONTIER_MODELS.get(provider, ())):
+        return "frontier", ""
+    supported = list(AGENT_AFFORDABLE_MODELS[provider])
+    sample = ", ".join(supported[:8]) + (" …" if len(supported) > 8 else "")
+    return "blocked", f"Unknown or invented {provider} model {model!r}. Supported: {sample}"
+
+
+def agent_model_error(provider, model, supported=None):
+    """Why MODEL cannot be launched by an agent for PROVIDER, or '' when the policy allows it.
+
+    Ollama is chat-only/local and exempt; the manual picker does not use this policy.
+    """
+    kind, error = agent_model_kind(provider, model)
+    if kind == "exempt":
+        return ""
+    if kind == "blocked":
+        return error
+    if kind == "frontier":
+        marker = model if isinstance(model, str) else ""
+        return (f"{marker!r} is a frontier model and may not be launched by agents without explicit "
+                "user approval; use Sol, Luna, Terra, Sonnet, Haiku, DeepSeek or supported Gemini routes.")
+    ids = [item for item in (supported or []) if isinstance(item, str) and item]
+    if ids and model not in ids:
+        if provider == "claude" and (
+                model in ("sonnet", "haiku")
+                or model.startswith(("claude-sonnet-", "claude-haiku-"))):
+            return ""
+        sample = ", ".join(ids[:8]) + (" …" if len(ids) > 8 else "")
+        return f"Unknown {provider} model {model!r}. Supported: {sample}"
+    return ""
+
+
+def agent_model_allowed(provider, model, supported=None):
+    """True when the centralized agent-model policy allows PROVIDER/MODEL."""
+    return not agent_model_error(provider, model, supported)
+
+
+def is_frontier_model(provider, model):
+    """True for a supported frontier provider/model mapping that needs user approval."""
+    return agent_model_kind(provider, model)[0] == "frontier"
+
+
+def filter_agent_models(provider, models, supported=None):
+    """Keep only model ids the agent-model policy allows, preserving order."""
+    return [model for model in models if agent_model_allowed(provider, model, supported)]
+
+
+def affordable_agent_model(provider, supported=None):
+    """An explicit, policy-allowed default model for an omitted agent choice."""
+    if provider in CHAT_ONLY_PROVIDERS or provider == "demo":
+        return ""
+    ids = [model for model in (supported or []) if agent_model_allowed(provider, model, supported)]
+    candidates = AGENT_DEFAULT_MODELS.get(provider, ())
+    if ids:
+        for candidate in candidates:
+            if candidate in ids:
+                return candidate
+        for token in _AGENT_DEFAULT_PREFERENCE.get(provider, ()):
+            for model in ids:
+                if token in model.lower():
+                    return model
+        return ids[0]
+    for candidate in candidates:
+        if agent_model_allowed(provider, candidate):
+            return candidate
+    return ""
 
 
 AUTH_COMMANDS = {
@@ -662,6 +815,23 @@ def events(provider, line):
         cost = event.get("part", {}).get("cost")
         if isinstance(cost, (int, float)):
             yield "cost", cost
+    if kind == "usage":
+        usage = event.get("usage")
+        if isinstance(usage, dict) and usage:
+            value = dict(event)
+            value["usage"] = dict(usage)
+            value.setdefault("provider", provider)
+            reasoning = usage.get("reasoning_tokens")
+            details = usage.get("completion_tokens_details")
+            if reasoning is None and isinstance(details, dict):
+                reasoning = details.get("reasoning_tokens")
+            if reasoning is not None:
+                value["usage"]["reasoning_tokens"] = reasoning
+            if not isinstance(value.get("usage_complete"), bool):
+                value["usage_complete"] = all(usage.get(key) is not None for key in (
+                    "prompt_tokens", "prompt_cache_hit_tokens",
+                    "prompt_cache_miss_tokens", "completion_tokens"))
+            yield "usage", value
     tokens = input_tokens(event)
     if tokens is not None:
         yield "context", tokens

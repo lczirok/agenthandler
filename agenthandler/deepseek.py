@@ -20,7 +20,7 @@ import uuid
 from functools import partial
 from pathlib import Path
 
-MAX_CALLS = 50
+MAX_CALLS = 100
 MAX_OUTPUT = 30000
 DEFAULT_MODEL = "deepseek-v4-pro"
 
@@ -587,14 +587,26 @@ def _open_api_request(request):
     return opener.open(request, timeout=300)
 
 
+class InterruptedTurn(Exception):
+    """The DeepSeek stream ended early, was truncated, or lacked a terminal finish indication."""
+
+
+USAGE_FIELDS = ("prompt_tokens", "prompt_cache_hit_tokens", "prompt_cache_miss_tokens",
+                "completion_tokens")
+
+
 def call_api(messages, tools):
+    request_id = uuid.uuid4().hex
     payload = json.dumps({"model": MODEL, "messages": messages, "tools": tools,
                           "stream": True, "stream_options": {"include_usage": True}}).encode("utf-8")
     request = urllib.request.Request(BASE_URL + "/chat/completions", data=payload, method="POST",
                                      headers={"Authorization": "Bearer " + KEY,
                                               "Content-Type": "application/json"})
+    outcome, complete, finish_reason, terminal, interrupted = "error", False, None, False, ""
     with _open_api_request(request) as response:
         text_parts, reasoning_parts, tool_calls, prompt_tokens = [], [], {}, None
+        usage_fields = None
+        usage_emitted = False
         emitted = set()
         pending = []
 
@@ -603,6 +615,29 @@ def call_api(messages, tools):
                 text = "".join(pending)
                 pending.clear()
                 emit({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}})
+
+        def emit_usage_once():
+            nonlocal usage_emitted
+            if usage_emitted or not usage_fields:
+                return
+            usage_emitted = True
+            captured = {key: usage_fields.get(key) for key in USAGE_FIELDS}
+            captured.update({key: value for key, value in usage_fields.items() if key not in captured})
+            reasoning_tokens = usage_fields.get("reasoning_tokens")
+            details = usage_fields.get("completion_tokens_details")
+            if reasoning_tokens is None and isinstance(details, dict):
+                reasoning_tokens = details.get("reasoning_tokens")
+            captured["reasoning_tokens"] = reasoning_tokens
+            # usage_complete says every expected token metric was reported; complete says the stream finished.
+            usage_complete = all(usage_fields.get(key) is not None for key in USAGE_FIELDS)
+            event = {"type": "usage", "request_id": request_id, "model": MODEL,
+                     "outcome": outcome, "complete": complete,
+                     "usage_complete": usage_complete, "usage": captured}
+            if finish_reason is not None:
+                event["finish_reason"] = finish_reason
+            if SESSION:
+                event["session_id"] = SESSION
+            emit(event)
 
         def emit_tool(index):
             slot = tool_calls[index]
@@ -627,18 +662,35 @@ def call_api(messages, tools):
                     continue
                 data = line[5:].strip()
                 if data == "[DONE]":
+                    terminal = True
                     break
                 try:
                     chunk = json.loads(data)
                 except ValueError:
                     continue
                 usage = chunk.get("usage")
-                if isinstance(usage, dict) and usage.get("prompt_tokens") is not None:
-                    prompt_tokens = usage["prompt_tokens"]
+                if isinstance(usage, dict):
+                    if usage_fields is None:
+                        usage_fields = {}
+                    usage_fields.update(usage)
+                    if usage.get("prompt_tokens") is not None:
+                        prompt_tokens = usage["prompt_tokens"]
                 choices = chunk.get("choices") or []
                 if not choices:
                     continue
-                delta = choices[0].get("delta") or {}
+                choice = choices[0]
+                choice_finish = choice.get("finish_reason")
+                if choice_finish is not None:
+                    finish_reason = choice_finish
+                    terminal = True
+                    if choice_finish == "insufficient_system_resource":
+                        interrupted = ("DeepSeek API: the model stopped early (insufficient system resource); "
+                                       "the turn was interrupted. Retry the message.")
+                    elif choice_finish == "length":
+                        interrupted = ("DeepSeek API: the reply was truncated at the output token limit "
+                                       "(finish_reason=length); the turn was interrupted and partial output "
+                                       "was not saved. Retry the message or ask for a smaller result.")
+                delta = choice.get("delta") or {}
                 if delta.get("content"):
                     text = delta["content"]
                     text_parts.append(text)
@@ -657,8 +709,23 @@ def call_api(messages, tools):
                     if function.get("arguments"):
                         slot["arguments"] += function["arguments"]
                     emit_tool(index)
+            if not interrupted and not terminal:
+                interrupted = ("DeepSeek API: the stream ended prematurely without a finish indication; "
+                               "the turn was interrupted. Retry the message.")
+            if interrupted:
+                raise InterruptedTurn(interrupted)
+            outcome, complete = "complete", True
+        except InterruptedTurn:
+            outcome, complete = "interrupted", False
+            raise
+        except BaseException:
+            outcome, complete = "error", False
+            raise
         finally:
-            flush_text()
+            try:
+                flush_text()
+            finally:
+                emit_usage_once()
         if prompt_tokens:
             emit({"type": "assistant", "message": {"content": [], "usage": {"input_tokens": prompt_tokens}}})
     return "".join(text_parts), "".join(reasoning_parts), [tool_calls[i] for i in sorted(tool_calls)], prompt_tokens
@@ -770,10 +837,10 @@ def main():
         fail("Invalid session id; expected 32 hex characters.")
     prompt = sys.stdin.read()
     session_id = SESSION or uuid.uuid4().hex
+    SESSION = session_id
     emit({"type": "system", "subtype": "init", "session_id": session_id})
     messages = load_messages(session_id)
-    for message in messages:  # reasoning_content belongs only to the turn that produced it
-        message.pop("reasoning_content", None)
+    resumed_history = bool(messages)
     if not messages:
         messages.append(system_message())
     messages.append({"role": "user", "content": prompt})
@@ -801,7 +868,11 @@ def main():
                 emit({"type": "user", "message": {"content": [
                     {"type": "tool_result", "tool_use_id": call["id"], "content": output, "is_error": is_error}]}})
             save_messages(session_id, messages)
-        fail("Stopped after 50 model calls")
+        fail(f"Stopped after {MAX_CALLS} model calls")
+    except InterruptedTurn as error:
+        if safe_to_save(messages):
+            save_messages(session_id, messages)
+        fail(str(error))
     except urllib.error.HTTPError as error:
         body = error.read().decode("utf-8", "replace")
         detail = ""
@@ -811,9 +882,17 @@ def main():
         except ValueError:
             pass
         text = f"DeepSeek API: {error.code} {detail or body[:200]}"
+        legacy_recovery = ""
+        if resumed_history and re.search(r"reasoning[_ ]content", f"{detail} {body}", re.IGNORECASE):
+            legacy_recovery = (
+                " This saved session predates reasoning_content preservation: an older AgentHandler "
+                "stripped reasoning_content from its history, so DeepSeek rejected the resumed session. "
+                "Start a fresh session with /clear (or /clear <agent>) and send the message again; "
+                "the saved history and chat are kept.")
+            text += legacy_recovery
         if error.code == 401:
             text += " Check the key (/deepseek-key KEY)."
-        if safe_to_save(messages):
+        if not legacy_recovery and safe_to_save(messages):
             save_messages(session_id, messages)
         fail(text)
     except (urllib.error.URLError, OSError, http.client.HTTPException) as error:
