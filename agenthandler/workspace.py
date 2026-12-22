@@ -39,6 +39,8 @@ REPORT_PAGE = 24  # worker reports delivered per turn; the cursor advances to th
 MODEL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+-]*$")
 CLAUDE_CATALOG_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+-]*(?:\[[A-Za-z0-9._-]{1,16}\])?$")
 MODEL_REFRESH_TTL = 24 * 60 * 60  # seconds before the persisted model catalog is stale
+PRICE_RETRY = 60 * 60  # seconds before a failed price fetch is tried again
+PRICE_RETRY_PROBE = 24 * 60 * 60  # seconds before a failed Claude probe is tried again
 MODEL_RETRY_DELAYS = (5 * 60, 15 * 60, 60 * 60)  # failure backoff: 5, 15, then 60 minutes
 MODEL_CATALOG_MAX_IDS = 10000
 MODEL_CATALOG_MAX_ID_LENGTH = 256
@@ -203,6 +205,11 @@ def git_root(path):
     return not top.returncode and Path(top.stdout.rstrip("\n")).resolve() == path
 
 
+def price_text(prices):
+    """'$2/$0.10/$10' for an (input, cached, output) tuple."""
+    return "/".join("$" + (f"{x:g}" + "0" * (len(f"{x:g}".partition(".")[2]) == 1)) for x in prices)
+
+
 class Workspace:
     def __init__(self, path, demo=False):
         self.demo = demo
@@ -319,6 +326,9 @@ class Workspace:
                 if value:
                     os.environ[env] = value
         self.pool = ThreadPoolExecutor(max_workers=8)
+        self._price_future, self._probe_futures = None, {}  # background price fetch / Claude probes
+        if not demo:
+            self._load_prices()
         self._closed = False
         self.incoming = SimpleQueue()
         self.pending = defaultdict(deque)
@@ -1012,9 +1022,69 @@ class Workspace:
             "refreshing": refreshing,
         }
 
+    def _load_prices(self):
+        """Install the persisted price extract and Claude probe results (offline baseline otherwise)."""
+        try:
+            providers.set_price_catalog(json.loads(self.setting("", "price_catalog") or "{}"))
+        except ValueError:
+            pass
+        providers.set_probed_models(
+            name.partition(":")[2] for (name,) in self.db.execute(
+                "SELECT name FROM settings WHERE project='' AND name LIKE 'price_probe:%' AND value='ok'"))
+
+    def price_tick(self, project, force=False):
+        """Main-thread, never blocking: collect finished price fetch/probes, start due ones, post notices."""
+        if self.demo or self._closed:
+            return
+        now = time.time()
+        future = self._price_future
+        if future is not None and future.done():
+            self._price_future = None
+            try:
+                extract = future.result()
+            except Exception:
+                extract = None  # keep the last good extract
+            if extract:
+                self.save_setting("", "price_catalog", json.dumps(extract, separators=(",", ":")))
+                self.save_setting("", "price_fetched", str(now))
+                providers.set_price_catalog(extract)
+        if self._price_future is None and (force or (
+                now - float(self.setting("", "price_fetched") or 0) >= MODEL_REFRESH_TTL
+                and now - float(self.setting("", "price_attempted") or 0) >= PRICE_RETRY)):
+            self.save_setting("", "price_attempted", str(now))
+            self._price_future = self.pool.submit(providers.fetch_price_catalog)
+        for model, probe in list(self._probe_futures.items()):
+            if probe.done():
+                del self._probe_futures[model]
+                try:
+                    ok = bool(probe.result())
+                except Exception:
+                    ok = False
+                self.save_setting("", f"price_probe:{model}", "ok" if ok else f"fail:{now}")
+                providers.set_probed_models(
+                    {name.partition(":")[2] for (name,) in self.db.execute(
+                        "SELECT name FROM settings WHERE project='' AND name LIKE 'price_probe:%' "
+                        "AND value='ok'")})
+        known = lambda name: (self._future_ids(self.models[name]) if name in self.models else
+                              (self._model_row(self.model_scope(project, name)) or {}).get("ids", []))
+        wanted = providers.default_candidate("claude", known("claude"), probing=True)[0]
+        record = self.setting("", f"price_probe:{wanted}")
+        failed = record.startswith("fail:") and now - float(record[5:] or 0) < PRICE_RETRY_PROBE
+        if wanted and wanted not in known("claude") and not record.startswith("ok") and not failed and wanted not in self._probe_futures:
+            self._probe_futures[wanted] = self.pool.submit(providers.probe_claude_model, wanted)
+        for provider in ("codex", "claude", "deepseek"):
+            dearer, base = providers.default_candidate(provider, known(provider), probing=True)[1:]
+            if dearer and not self.setting("", f"price_notice:{dearer}"):
+                self.save_setting("", f"price_notice:{dearer}", "1")
+                self.add(project, "coordinator", "System",
+                         f"Newer {provider} model {dearer} costs more than {base} (USD per 1M tokens, "
+                         f"input/cached/output: {price_text(providers.price(provider, dearer))} vs "
+                         f"{price_text(providers.price(provider, base))}); keeping the current default.")
+
     def refresh_models(self, project, provider=None, force=False, when_done=None):
         """Schedule (or join) model discovery for PROVIDER, or every provider when None/'all'."""
         self._drain_model_completions()
+        self.price_tick(project, force=force)
         if provider is None or provider == "all" or isinstance(provider, (list, tuple)):
             names = list(PROVIDERS) if provider in (None, "all") else list(provider)
             return [self.refresh_models(project, name, force=force) for name in names]
@@ -1063,6 +1133,11 @@ class Workspace:
         self._drain_model_completions()
         results = []
         now = time.time()
+        for project_text, _ in list(self._model_in_use.values())[:1]:
+            try:
+                self.price_tick(Path(project_text))
+            except (OSError, ValueError):
+                pass
         for scope, (project_text, provider) in list(self._model_in_use.items()):
             project = Path(project_text)
             try:
@@ -1335,8 +1410,22 @@ class Workspace:
             ids = ids[:limit]
         else:
             known = self.model_list(provider, project=project)
-            ids = providers.filter_agent_models(provider, ids, known)[:limit]
+            ids = providers.filter_agent_models(provider, ids, known)
+            ids = list(dict.fromkeys([*providers.catalog_extras(provider, known), *ids]))[:limit]
         return ids
+
+    def model_ids_line(self, project):
+        """The prompt line with the model ids an agent may set, with prices where known."""
+        def label(provider, model):
+            prices = providers.price(provider, model)
+            return f"{model} ({price_text(prices)})" if prices else model
+        available = [f"{provider}: {', '.join(label(provider, m) for m in ids)}" for provider in PROVIDERS
+                     if (ids := self.agent_model_suggestions(project, provider, 12))]
+        if not available:
+            return ""
+        return ("Model ids you may set (never invent one; omit model for an affordable default; the "
+                "($input/$cached/$output per 1M tokens) after an id is its price, not part of the id): "
+                + "; ".join(available))
 
     def agent_default_label(self, project, provider):
         """Policy-safe default shown in agent prompts."""
@@ -2525,11 +2614,8 @@ class Workspace:
                     "commands, use a worktree or access a repo needs a tool-capable provider; mark such "
                     'delegation items with "requires":"tools" and chat-only providers are refused.'
                 )
-            available = [f"{provider}: {', '.join(ids)}" for provider in PROVIDERS
-                         if (ids := self.agent_model_suggestions(project, provider, 12))]
-            if available:
-                sections.append("Model ids you may set (never invent one; omit model for an affordable default): "
-                                + "; ".join(available))
+            if line := self.model_ids_line(project):
+                sections.append(line)
             if not self.changed(project, role, "refs", "\n".join(sections[refs:]), resumed, provider, model):
                 del sections[refs:]
             reports = self.recent_reports(project, role, provider, model, resumed)
@@ -2605,11 +2691,8 @@ class Workspace:
                     "commands, use a worktree or access a repo needs a tool-capable provider; mark such "
                     'delegation items with "requires":"tools" and chat-only providers are refused.'
                 )
-            available = [f"{provider}: {', '.join(ids)}" for provider in PROVIDERS
-                         if (ids := self.agent_model_suggestions(project, provider, 12))]
-            if available:
-                sections.append("Model ids you may set (never invent one; omit model for an affordable default): "
-                                + "; ".join(available))
+            if line := self.model_ids_line(project):
+                sections.append(line)
             if not self.changed(project, role, "refs", "\n".join(sections[refs:]), resumed, provider, model):
                 del sections[refs:]
             own = [name for name in self.agents(project)[1:] if self.parent_of(project, name) == role]

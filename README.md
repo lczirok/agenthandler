@@ -193,6 +193,16 @@ scalars, comments) so AgentHandler keeps Textual as its only runtime dependency.
   Workers may start their own subagents freely; each deeper launch needs approval from
   the first-level worker that owns the branch, which decides pending requests with a
   fenced `approvals` block.
+- **Prices and new models.** At most once a day (and on a manual model refresh) a background thread
+  downloads the public price catalog `https://models.dev/api.json` (20 MB cap, 30s timeout, no user or
+  project data sent) and keeps a small extract of the Sol, Luna, Terra, Sonnet, Haiku and DeepSeek
+  families; on any failure the last good extract (or the built-in lists) stays in use. A plain versioned
+  model of those families (never variants, Astra, Opus or Fable) is allowed for agents when its input,
+  cached and output prices are each no higher than a built-in model of the same family. When an agent
+  omits the model and you saved no default, the newest such model that is discovered (for Claude: proven
+  by a one-time background `claude -p` probe) becomes the default if it costs no more than today's default.
+  A dearer newer model is only announced once in the coordinator chat. Agent prompts list ids with their
+  USD prices per 1M tokens as `($input/$cached/$output)`.
 - **Delegation.** Workers appear when the coordinator submits its delegation. They use the
   default models unless it names one, keep their provider and model, and are reused by
   name. A model the provider's CLI does not list is refused (anything is allowed while the

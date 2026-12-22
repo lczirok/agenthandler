@@ -2,6 +2,7 @@
 
 import http.client
 import json
+import math
 import os
 import queue
 from itertools import product
@@ -12,6 +13,7 @@ import shlex
 import shutil
 import signal
 import subprocess
+import tempfile
 import sys
 import threading
 import time
@@ -76,13 +78,155 @@ AGENT_POLICY_TEXT = (
 )
 
 
+# Price awareness: a small extract of https://models.dev/api.json (USD per 1M tokens), treated as
+# untrusted. It only widens the allowlist with plain versioned models of approved families.
+PRICE_URL = "https://models.dev/api.json"
+PRICE_MAX_BYTES = 20_000_000
+_PRICE_SPECS = {  # provider -> (models.dev vendor, strict id pattern, family prefix)
+    "codex": ("openai", re.compile(r"gpt-\d+(?:\.\d+)*-(sol|luna|terra)"), "gpt-"),
+    "claude": ("anthropic", re.compile(r"claude-(sonnet|haiku)-\d+(?:-\d+)*"), "claude-"),
+    "deepseek": ("deepseek", re.compile(r"deepseek-(flash)|deepseek-v\d+(?:\.\d+)*-(pro)"), "deepseek-"),
+}
+_PRICE_KEYS = ("input", "output", "cache_read")
+_PRICES = {}  # provider -> {id: {"family", "release_date", "cost": {input, output, cache_read}}}
+_PROBED = set()  # Claude ids a background `claude -p` probe has proven usable
+
+
+def _price_family(provider, model):
+    """Family of a plain versioned MODEL of an approved family, '' for variants and frontier ids."""
+    spec = _PRICE_SPECS.get(provider)
+    match = spec and isinstance(model, str) and spec[1].fullmatch(model)
+    if not match or model in AGENT_FRONTIER_MODELS[provider] or \
+            any(word in model.lower() for word in ("astra", "opus", "fable")):
+        return ""
+    return spec[2] + next(group for group in match.groups() if group)
+
+
+def _clean_prices(provider, models):
+    """Keep only valid entries of MODELS (catalog or persisted shape); anything odd is dropped."""
+    out = {}
+    for model, entry in (models.items() if isinstance(models, dict) else ()):
+        if not isinstance(entry, dict):
+            continue
+        family, cost, date = _price_family(provider, model), entry.get("cost"), entry.get("release_date")
+        if not family or entry.get("family") != family or not isinstance(cost, dict) or \
+                not isinstance(date, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
+            continue
+        values = [cost.get(key) for key in _PRICE_KEYS]
+        if all(type(value) in (int, float) and math.isfinite(value) and value >= 0 for value in values):
+            out[model] = {"family": family, "release_date": date, "cost": dict(zip(_PRICE_KEYS, values))}
+    return out
+
+
+def price_extract(data):
+    """The needed part of a models.dev document, {} when it is unusable."""
+    out = {}
+    for provider, (vendor, _, _) in _PRICE_SPECS.items():
+        vendor_data = data.get(vendor) if isinstance(data, dict) else None
+        models = vendor_data.get("models") if isinstance(vendor_data, dict) else None
+        if prices := _clean_prices(provider, models):
+            out[provider] = prices
+    return out
+
+
+def set_price_catalog(extract):
+    """Install a (re-validated) extract; the fixed lists stay the offline baseline."""
+    global _PRICES
+    extract = extract if isinstance(extract, dict) else {}
+    _PRICES = {provider: prices for provider in _PRICE_SPECS
+               if (prices := _clean_prices(provider, extract.get(provider)))}
+
+
+def set_probed_models(ids):
+    global _PROBED
+    _PROBED = set(ids)
+
+
+def price(provider, model):
+    """(input, cached, output) USD per 1M tokens for MODEL, or None when unknown."""
+    entry = _PRICES.get(provider, {}).get(model)
+    return tuple(entry["cost"][key] for key in ("input", "cache_read", "output")) if entry else None
+
+
+def fetch_price_catalog(url=PRICE_URL):
+    """Download and reduce the public price catalog (worker thread only). Raises on any failure."""
+    request = urllib.request.Request(url, headers={"User-Agent": "agenthandler"})
+    with urllib.request.urlopen(request, timeout=30) as response:
+        raw = response.read(PRICE_MAX_BYTES + 1)
+    if len(raw) > PRICE_MAX_BYTES:
+        raise ValueError("price catalog too large")
+    if not (extract := price_extract(json.loads(raw))):
+        raise ValueError("price catalog has no usable models")
+    return extract
+
+
+def probe_claude_model(model):
+    """True when `claude -p` answers with MODEL; no tools, empty temporary folder (worker thread)."""
+    with tempfile.TemporaryDirectory() as folder:
+        try:
+            result = subprocess.run(
+                ["claude", "-p", "--tools", "", "--no-session-persistence", "--model", model,
+                 "Reply with exactly: OK"], cwd=folder, capture_output=True, text=True, timeout=120,
+                stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            return False
+    return result.returncode == 0 and bool(result.stdout.strip())
+
+
+def _not_dearer(new, old):
+    return all(new["cost"][key] <= old["cost"][key] for key in _PRICE_KEYS)
+
+
+def _catalog_affordable(provider, model):
+    """A catalog model no dearer than some priced fixed-allowlist model of its family."""
+    prices = _PRICES.get(provider, {})
+    entry = prices.get(model)
+    return bool(entry) and any(
+        _not_dearer(entry, prices[fixed]) for fixed in AGENT_AFFORDABLE_MODELS[provider]
+        if fixed in prices and prices[fixed]["family"] == entry["family"])
+
+
+def _available(provider, model, supported, probing=False):
+    if provider == "claude":  # the CLI's own list lags behind new models
+        return probing or model in _PROBED or model in (supported or ())
+    return model in (supported or ())
+
+
+def default_candidate(provider, supported=None, probing=False):
+    """(model, dearer, base): the newest available model of the default's family, as MODEL if no
+    dearer than BASE (the first default, or the newest fixed model for an alias), else as DEARER."""
+    prices, first = _PRICES.get(provider, {}), AGENT_DEFAULT_MODELS.get(provider, ("",))[0]
+    if first in ("sonnet", "haiku"):
+        family = "claude-" + first
+        fixed = [m for m in AGENT_AFFORDABLE_MODELS[provider] if m in prices and prices[m]["family"] == family]
+        base = max(fixed, key=lambda m: (prices[m]["release_date"], m), default="")
+    else:
+        base = first
+    if base not in prices:
+        return "", "", ""
+    top = max((m for m, e in prices.items() if e["family"] == prices[base]["family"]
+               and _available(provider, m, supported, probing)),
+              key=lambda m: (prices[m]["release_date"], m), default="")
+    if not top or top == first or prices[top]["release_date"] < prices[base]["release_date"]:
+        return "", "", base
+    return (top, "", base) if _not_dearer(prices[top], prices[base]) else ("", top, base)
+
+
+def catalog_extras(provider, supported=None):
+    """Available catalog-allowed ids outside the fixed lists, newest first."""
+    prices = _PRICES.get(provider, {})
+    return sorted((m for m in prices if m not in AGENT_AFFORDABLE_MODELS[provider]
+                   and _catalog_affordable(provider, m) and _available(provider, m, supported)),
+                  key=lambda m: (prices[m]["release_date"], m), reverse=True)
+
+
 def _known_model_kind(provider, model):
     """'affordable', 'frontier' or '' for MODEL in PROVIDER's explicit supported mapping."""
     if model in AGENT_AFFORDABLE_MODELS.get(provider, ()):
         return "affordable"
     if model in AGENT_FRONTIER_MODELS.get(provider, ()):
         return "frontier"
-    return ""
+    return "affordable" if _catalog_affordable(provider, model) else ""
 
 
 def agent_model_kind(provider, model):
@@ -164,6 +308,9 @@ def affordable_agent_model(provider, supported=None):
     """An explicit, policy-allowed default model for an omitted agent choice."""
     if provider in CHAT_ONLY_PROVIDERS or provider == "demo":
         return ""
+    chosen = default_candidate(provider, supported)[0]
+    if chosen and agent_model_allowed(provider, chosen, supported):
+        return chosen
     ids = [model for model in (supported or []) if agent_model_allowed(provider, model, supported)]
     candidates = AGENT_DEFAULT_MODELS.get(provider, ())
     if ids:

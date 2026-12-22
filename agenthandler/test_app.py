@@ -26,9 +26,15 @@ def setUpModule():
     global _env_patcher
     _env_patcher = mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": tempfile.mkdtemp()})
     _env_patcher.start()
+    _env_patcher.network = [mock.patch("agenthandler.providers.fetch_price_catalog", side_effect=OSError("offline")),
+                            mock.patch("agenthandler.providers.probe_claude_model", return_value=False)]
+    for patcher in _env_patcher.network:
+        patcher.start()
 
 
 def tearDownModule():
+    for patcher in _env_patcher.network:
+        patcher.stop()
     _env_patcher.stop()
 
 

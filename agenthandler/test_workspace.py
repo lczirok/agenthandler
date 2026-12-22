@@ -23,9 +23,15 @@ def setUpModule():
     global _env_patcher
     _env_patcher = mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": tempfile.mkdtemp()})
     _env_patcher.start()
+    _env_patcher.network = [mock.patch("agenthandler.providers.fetch_price_catalog", side_effect=OSError("offline")),
+                            mock.patch("agenthandler.providers.probe_claude_model", return_value=False)]
+    for patcher in _env_patcher.network:
+        patcher.start()
 
 
 def tearDownModule():
+    for patcher in _env_patcher.network:
+        patcher.stop()
     _env_patcher.stop()
 
 
@@ -2468,6 +2474,110 @@ class InflightTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PriceAwareTest(WorkspaceTest):
+    """Price extract rules, automatic defaults and notices, all from a fixture (no network, no claude)."""
+
+    @staticmethod
+    def entry(family, date, input, output, cache=0.1):
+        return {"family": family, "release_date": date,
+                "cost": {"input": input, "output": output, "cache_read": cache}}
+
+    def document(self, **extra):
+        data = {
+            "anthropic": {"models": {
+                "claude-sonnet-5-5": self.entry("claude-sonnet", "2026-09-28", 2, 10),
+                "claude-sonnet-5-6": self.entry("claude-sonnet", "2026-12-21", 2, 10),
+                "claude-opus-5-5": self.entry("claude-sonnet", "2026-12-01", 0.1, 0.1),
+            }},
+            "openai": {"models": {
+                "gpt-6.2-sol": self.entry("gpt-sol", "2026-10-01", 5, 20),
+                "gpt-6.4-sol": self.entry("gpt-sol", "2026-12-20", 5, 20),
+                "gpt-6.4-sol-healthcare": self.entry("gpt-sol", "2026-12-20", 1, 1),
+                "gpt-6.3-astra": self.entry("gpt-sol", "2026-12-20", 1, 1),
+            }},
+            "deepseek": {"models": {"deepseek-v4-pro": self.entry("deepseek-pro", "2026-04-01", 1, 2),
+                                    "deepseek-v5-pro": self.entry("deepseek-pro", "2026-12-01", 3, 6)}},
+        }
+        data.update(extra)
+        return providers.price_extract(data)
+
+    def setUp(self):
+        super().setUp()
+        self.workspace.demo = False  # price_tick is idle in demo mode; fetch and probe are patched out
+        self.addCleanup(providers.set_price_catalog, {})
+        self.addCleanup(providers.set_probed_models, ())
+        self.workspace.models["claude"] = listed("sonnet", "haiku")
+        self.workspace.models["codex"] = listed("gpt-6.2-sol", "gpt-6.4-sol")
+        self.workspace.models["deepseek"] = listed("deepseek-v4-pro", "deepseek-flash", "deepseek-v5-pro")
+
+    def test_extract_rejects_variants_frontier_and_bad_prices(self):
+        extract = self.document()
+        self.assertEqual(set(extract["claude"]), {"claude-sonnet-5-5", "claude-sonnet-5-6"})
+        self.assertEqual(set(extract["codex"]), {"gpt-6.2-sol", "gpt-6.4-sol"})
+        bad = {"openai": {"models": {"gpt-6.4-sol": self.entry("gpt-sol", "2026-12-20", float("nan"), 1),
+                                     "gpt-6.5-sol": self.entry("gpt-sol", "2026-12-20", -1, 1),
+                                     "gpt-6.6-sol": self.entry("gpt-sol", "bad", 1, 1)}}}
+        self.assertEqual(providers.price_extract(bad), {})
+        self.assertEqual(providers.price_extract("junk"), {})
+
+    def test_allowed_only_when_not_dearer(self):
+        providers.set_price_catalog(self.document())
+        self.assertEqual(providers.agent_model_kind("codex", "gpt-6.4-sol")[0], "affordable")
+        self.assertEqual(providers.agent_model_kind("codex", "gpt-6.4-sol-healthcare")[0], "blocked")
+        self.assertEqual(providers.agent_model_kind("codex", "gpt-6.3-astra")[0], "frontier")
+        self.assertEqual(providers.agent_model_kind("claude", "claude-opus-5-5")[0], "frontier")
+        self.assertEqual(providers.agent_model_kind("deepseek", "deepseek-v5-pro")[0], "blocked")
+
+    def test_same_price_newer_model_becomes_default_when_discovered(self):
+        providers.set_price_catalog(self.document())
+        self.assertEqual(self.workspace.effective_agent_model(self.project, "codex", ""), "gpt-6.4-sol")
+        self.workspace.models["codex"] = listed("gpt-6.2-sol")  # not discovered: not selected
+        self.assertEqual(self.workspace.effective_agent_model(self.project, "codex", ""), "gpt-6.2-sol")
+
+    def test_saved_default_and_explicit_model_win(self):
+        providers.set_price_catalog(self.document())
+        self.workspace.save_setting(self.project, "model:codex", "gpt-6.2-sol")
+        self.assertEqual(self.workspace.effective_agent_model(self.project, "codex", ""), "gpt-6.2-sol")
+        self.assertEqual(self.workspace.effective_agent_model(self.project, "codex", "gpt-6.4-sol"), "gpt-6.4-sol")
+
+    def test_claude_needs_probe_and_failed_probe_keeps_default(self):
+        providers.set_price_catalog(self.document())
+        self.assertEqual(self.workspace.effective_agent_model(self.project, "claude", ""), "sonnet")
+        with mock.patch("agenthandler.providers.probe_claude_model", return_value=False) as probe:
+            self.workspace.price_tick(self.project)
+            for future in list(self.workspace._probe_futures.values()):
+                future.result()
+            self.workspace.price_tick(self.project)
+            self.workspace.price_tick(self.project)  # a failure is not retried within a day
+        probe.assert_called_once_with("claude-sonnet-5-6")
+        self.assertEqual(self.workspace.effective_agent_model(self.project, "claude", ""), "sonnet")
+        providers.set_probed_models({"claude-sonnet-5-6"})
+        self.assertEqual(self.workspace.effective_agent_model(self.project, "claude", ""), "claude-sonnet-5-6")
+
+    def test_dearer_model_keeps_default_and_notifies_once(self):
+        providers.set_price_catalog(self.document())
+        self.assertEqual(self.workspace.effective_agent_model(self.project, "deepseek", ""), "deepseek-v4-pro")
+        for _ in range(2):
+            self.workspace.price_tick(self.project)
+        notes = [body for author, body in self.workspace.history(self.project, "coordinator")
+                 if author == "System" and "deepseek-v5-pro" in body]
+        self.assertEqual(len(notes), 1)
+        self.assertIn("$3/$0.10/$6 vs $1/$0.10/$2", notes[0])
+
+    def test_missing_catalog_behaves_as_before(self):
+        for bad in ({}, None, "junk", {"codex": {"gpt-6.4-sol": 5}}):
+            providers.set_price_catalog(bad)
+            self.assertEqual(self.workspace.effective_agent_model(self.project, "codex", ""), "gpt-6.2-sol")
+        self.assertIsNone(providers.price("codex", "gpt-6.2-sol"))
+
+    def test_prompt_line_has_prices_and_is_stable(self):
+        providers.set_price_catalog(self.document())
+        first = self.workspace.model_ids_line(self.project)
+        self.assertIn("gpt-6.4-sol ($5/$0.10/$20)", first)
+        self.assertIn("not part of the id", first)
+        self.assertEqual(first, self.workspace.model_ids_line(self.project))
 
 
 class ModelCatalogCacheTest(unittest.TestCase):
