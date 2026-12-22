@@ -2466,6 +2466,7 @@ class Workspace:
                 "When the user states a lasting decision or preference (providers, models, rules, things to "
                 "avoid), append one line `- YYYY-MM-DD (coordinator): ...` to PROJECT_MEMORY.md in the "
                 "project root, creating it if missing; every agent reads that file."
+                f" If the user says it applies to all projects, append it to {knowledge.global_memory()} instead."
             )
             # Gated by delivery: a resumed session that never received the full rules gets them again.
             if not self.changed(project, role, "rules", "\n\n".join(sections[fixed:]), resumed, provider, model):
@@ -2474,7 +2475,8 @@ class Workspace:
                     "Same coordinator rules as at the start of this session. Answer questions, brainstorming, "
                     "design discussion, opinions and explanations yourself in your reply, from this chat, "
                     "project memory and worker reports; do not delegate them. After delegating, reply in one "
-                    "or two lines. Record lasting user decisions as one line in PROJECT_MEMORY.md.")
+                    "or two lines. Record lasting user decisions as one line in PROJECT_MEMORY.md, "
+                    f"or in {knowledge.global_memory()} if they apply to all projects.")
             # With a coding route set, the generic claude tier hint would pull coding back to sonnet/haiku.
             tiers = ("Match the model to the task: coding goes to the coding route below; use approved "
                      "affordable models (Sol, Luna, Terra, Sonnet, Haiku or DeepSeek), never frontier models."
@@ -2666,6 +2668,16 @@ class Workspace:
                 if earlier:
                     sections.append("Earlier conversation with this agent:\n" + "\n".join(
                         f"{name}: {body[:500]}" for name, body in earlier))
+        if not knowledge.loads_global_memory(provider):
+            rules = knowledge.global_memory()
+            if rules.is_file():
+                with rules.open(errors="replace") as stream:
+                    text = stream.read(12000)
+                if self.changed(project, role, "global_memory", text, resumed, provider, model):
+                    sections.append("Global rules (all projects; project rules win on conflict):\n" + text)
+            elif self._sent_cursor(project, role, "global_memory", provider, model):
+                if self.changed(project, role, "global_memory", "(removed)", resumed, provider, model):
+                    sections.append("Global rules: removed (GLOBAL_MEMORY.md no longer exists).")
         memory = project / "PROJECT_MEMORY.md"
         if memory.is_file():
             with memory.open(errors="replace") as stream:

@@ -32,7 +32,7 @@ AGENT_AFFORDABLE_MODELS = {
         "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-terra", "gpt-5.6-luna",
     ),
     "claude": (
-        "sonnet", "haiku", "claude-sonnet-5-5", "claude-sonnet-5", "claude-sonnet-4-6",
+        "sonnet", "haiku", "claude-sonnet-5-6", "claude-sonnet-5-5", "claude-sonnet-5", "claude-sonnet-4-6",
         "claude-haiku-4-5", "claude-haiku-4-5-20251001", "claude-haiku-5-5",
     ),
     "deepseek": ("deepseek-v4-pro", "deepseek-flash"),

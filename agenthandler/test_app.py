@@ -12,11 +12,24 @@ from unittest import mock
 
 from textual.widgets import Input, Markdown, Tree
 
-from . import commands
+from . import commands, knowledge
 from .__main__ import (AgentHandler, Chat, Confirm, ContextMenu, FolderPicker, MessageBox, ProjectPicker,
                        ProjectScreen, Settings, TasksScreen, child_label, context_label)
 from .providers import events
 from .workspace import Workspace
+
+
+_env_patcher = None
+
+
+def setUpModule():
+    global _env_patcher
+    _env_patcher = mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": tempfile.mkdtemp()})
+    _env_patcher.start()
+
+
+def tearDownModule():
+    _env_patcher.stop()
 
 
 async def settle(app, pilot, done):
@@ -461,6 +474,10 @@ class DemoFlow(unittest.IsolatedAsyncioTestCase):
 
                 await command("/remember API v2 is frozen")
                 self.assertIn("API v2 is frozen", (project / "PROJECT_MEMORY.md").read_text())
+
+                await command("/remember --global Keep it short")
+                self.assertIn("Keep it short", knowledge.global_memory().read_text())
+                self.assertNotIn("Keep it short", (project / "PROJECT_MEMORY.md").read_text())
 
                 await command("/nope")
                 self.assertEqual(field.value, "/nope")  # kept so it can be fixed

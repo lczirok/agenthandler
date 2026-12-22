@@ -16,6 +16,19 @@ from . import knowledge, providers
 from .workspace import SUMMARIZE, WAKE_PROMPT, WORKER_NAME, Workspace
 
 
+_env_patcher = None
+
+
+def setUpModule():
+    global _env_patcher
+    _env_patcher = mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": tempfile.mkdtemp()})
+    _env_patcher.start()
+
+
+def tearDownModule():
+    _env_patcher.stop()
+
+
 def delegation(*items):
     return "```delegate\n" + json.dumps(list(items)) + "\n```"
 
@@ -579,6 +592,55 @@ class PromptSizeTest(WorkspaceTest):
         self.assertIn("PROJECT_MEMORY.md", coordinator)
         self.assertNotIn("Coordinate the project.", coordinator)
         self.assertIn("Coordinate the project.", self.workspace.prompt(self.project, "coordinator", "You", "go", False))
+
+    def test_global_rules_in_a_fresh_prompt(self):
+        rules = knowledge.global_memory()
+        rules.parent.mkdir(parents=True, exist_ok=True)
+        rules.write_text("- GLOBAL-RULE-MARKER one\n")
+        fresh = self.workspace.prompt(self.project, "lead", "You", "go", False, "deepseek", "")
+        self.assertIn("Global rules (all projects; project rules win on conflict):", fresh)
+        self.assertIn("GLOBAL-RULE-MARKER one", fresh)
+
+    def test_global_rules_omitted_when_resumed_and_resent_when_changed(self):
+        rules = knowledge.global_memory()
+        rules.parent.mkdir(parents=True, exist_ok=True)
+        rules.write_text("- GLOBAL-RULE-MARKER one\n")
+        self.workspace.prompt(self.project, "lead", "You", "go", False, "deepseek", "")
+        self.deliver("lead", provider="deepseek")
+        resumed = self.workspace.prompt(self.project, "lead", "You", "go", True, "deepseek", "")
+        self.assertNotIn("GLOBAL-RULE-MARKER one", resumed)
+        rules.write_text("- GLOBAL-RULE-MARKER one\n- GLOBAL-RULE-MARKER two\n")
+        changed = self.workspace.prompt(self.project, "lead", "You", "go", True, "deepseek", "")
+        self.assertIn("GLOBAL-RULE-MARKER two", changed)
+
+    def test_claude_global_rules_skipped_when_symlinked(self):
+        rules = knowledge.global_memory()
+        rules.parent.mkdir(parents=True, exist_ok=True)
+        rules.write_text("- GLOBAL-RULE-MARKER claude\n")
+        home = Path(tempfile.mkdtemp())
+        claude_dir = home / ".claude"
+        claude_dir.mkdir()
+        with mock.patch.dict(os.environ, {"HOME": str(home)}):
+            os.environ.pop("CLAUDE_CONFIG_DIR", None)
+            os.environ.pop("CODEX_HOME", None)
+            self.assertFalse(knowledge.loads_global_memory("claude"))
+            without = self.workspace.prompt(self.project, "lead", "You", "go", False, "claude", "")
+            self.assertIn("GLOBAL-RULE-MARKER claude", without)
+            (claude_dir / "CLAUDE.md").symlink_to(rules)
+            self.assertTrue(knowledge.loads_global_memory("claude"))
+            self.assertTrue(knowledge.loads_global_memory("opencode"))
+            self.assertFalse(knowledge.loads_global_memory("deepseek"))
+            with_link = self.workspace.prompt(self.project, "lead", "You", "go", False, "claude", "")
+            self.assertNotIn("GLOBAL-RULE-MARKER claude", with_link)
+
+    def test_no_global_rules_section_without_a_global_file(self):
+        rules = knowledge.global_memory()
+        try:
+            rules.unlink()
+        except FileNotFoundError:
+            pass
+        prompt = self.workspace.prompt(self.project, "lead", "You", "go", False, "deepseek", "")
+        self.assertNotIn("Global rules", prompt)
 
     def test_changed_blocks_come_back_on_a_resumed_turn(self):
         memory = self.project / "PROJECT_MEMORY.md"

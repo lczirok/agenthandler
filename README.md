@@ -259,7 +259,11 @@ by default; turn one off with `/skill off NAME`. DeepSeek does not get skills sy
 claude.ai, which need Claude's connectors.
 
 The other two tabs show `AGENTS.md` (instructions) and `PROJECT_MEMORY.md` (shared notes);
-`/remember TEXT` appends to the notes.
+`/remember TEXT` appends to the notes. `/remember --global TEXT` appends to the global rules
+file `~/.config/agenthandler/GLOBAL_MEMORY.md` (`$XDG_CONFIG_HOME/agenthandler/GLOBAL_MEMORY.md`),
+which AgentHandler sends to every provider in every project on their next turn or session.
+Claude and Codex users can also symlink `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md` to it
+so those CLIs load the same rules even outside AgentHandler.
 
 ## Context and compacting
 
@@ -314,7 +318,7 @@ Type `/` in the message box for a list of every command: **↑/↓** move, **Ent
 | `/skill new NAME` | Create a skill in the library, open it in `$EDITOR`, load it |
 | `/skill load NAME`, `/skill off NAME` | Load or offload a skill for this project |
 | `/skills`, `/agents`, `/memory` | Open the skills list, `AGENTS.md` or `PROJECT_MEMORY.md` |
-| `/remember TEXT` | Append a dated note to `PROJECT_MEMORY.md` |
+| `/remember [--global] TEXT` | Append a dated note to `PROJECT_MEMORY.md`, or with `--global` to `GLOBAL_MEMORY.md` for all projects |
 | `/project [PATH]` | Project picker, or open/create PATH directly |
 | `/settings`, `/interrupt` | Same as F3 and F8 |
 

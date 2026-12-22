@@ -30,7 +30,7 @@ COMMANDS = {
     "permissions": ("/permissions read|project|full", "what agents may do in this project without asking"),
     "skill": ("/skill load|off|add|new NAME", "manage skills for this project"),
     "skills": ("/skills", "show every skill and whether it is active"),
-    "remember": ("/remember TEXT", "append a note to PROJECT_MEMORY.md for all agents"),
+    "remember": ("/remember [--global] TEXT", "append a note to PROJECT_MEMORY.md, or GLOBAL_MEMORY.md for all projects"),
     "agents": ("/agents", "view or edit AGENTS.md"),
     "memory": ("/memory", "view or edit PROJECT_MEMORY.md"),
     "project": ("/project [PATH]", "switch, browse or create projects (PATH opens or creates it)"),
@@ -482,10 +482,29 @@ def run(app, text):
         app.open_project_screen({"skills": "skills", "agents": "AGENTS-md", "memory": "PROJECT_MEMORY-md"}[head])
         return ""
     if head == "remember":
-        if not rest.strip():
-            raise ValueError("Usage: /remember TEXT")
+        body = rest.strip()
+        words = body.split(None, 1)
+        is_global = words[:1] == ["--global"]
+        if is_global:
+            body = words[1] if len(words) > 1 else ""
+        if not body.strip():
+            raise ValueError("Usage: /remember [--global] TEXT")
+        line = f"- {datetime.date.today()} ({app.role}): {' '.join(body.split())}\n"
+        if is_global:
+            target = knowledge.global_memory()
+            target.parent.mkdir(parents=True, exist_ok=True)
+            needs_newline = False
+            if target.is_file() and target.stat().st_size:
+                with target.open("rb") as existing:
+                    existing.seek(-1, os.SEEK_END)
+                    needs_newline = existing.read(1) != b"\n"
+            with target.open("a") as stream:
+                stream.write(("\n" if needs_newline else "") + line)
+            app.refresh_knowledge()
+            return ("Saved to GLOBAL_MEMORY.md. Every agent in every project reads it from its next "
+                    "turn or session.")
         with (project / "PROJECT_MEMORY.md").open("a") as stream:
-            stream.write(f"- {datetime.date.today()} ({app.role}): {' '.join(rest.split())}\n")
+            stream.write(line)
         app.refresh_knowledge()
         return "Saved to PROJECT_MEMORY.md. Every agent reads it on its next turn."
     if head == "project":

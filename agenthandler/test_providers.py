@@ -1219,7 +1219,7 @@ class AgentModelPolicyTest(unittest.TestCase):
     def test_allowed_families_unknown_cloud_and_cli_defaults(self):
         for provider, model in (
             ("codex", "gpt-6.2-sol"), ("codex", "gpt-6-luna"), ("codex", "gpt-6.1-terra"),
-            ("claude", "sonnet"), ("claude", "haiku"), ("claude", "claude-sonnet-5-5"),
+            ("claude", "sonnet"), ("claude", "haiku"), ("claude", "claude-sonnet-5-5"), ("claude", "claude-sonnet-5-6"),
             ("claude", "claude-haiku-4-5"), ("deepseek", "deepseek-v4-pro"),
             ("deepseek", "deepseek-flash"), ("opencode", "deepseek/deepseek-flash"),
             ("opencode", "openai/gpt-5.6-luna-fast"),

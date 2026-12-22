@@ -21,6 +21,27 @@ FILES = ("AGENTS.md", "PROJECT_MEMORY.md")
 BUILTIN = Path(__file__).resolve().parent / "skills"  # shipped with AgentHandler, on unless turned off
 
 
+def global_memory():
+    """Path to the global rules file shared with every provider. Does not create anything."""
+    base = os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config"
+    return Path(base) / "agenthandler" / "GLOBAL_MEMORY.md"
+
+
+def loads_global_memory(provider):
+    """True if PROVIDER's CLI loads global_memory() itself (its native global file is the same file)."""
+    home = Path.home()
+    native = {
+        "claude": Path(os.environ.get("CLAUDE_CONFIG_DIR") or home / ".claude") / "CLAUDE.md",
+        "codex": Path(os.environ.get("CODEX_HOME") or home / ".codex") / "AGENTS.md",
+    }
+    # Measured: OpenCode reads Claude's file; its own AGENTS.md, when present, is assumed to win.
+    own = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config") / "opencode" / "AGENTS.md"
+    native["opencode"] = own if own.is_file() else home / ".claude" / "CLAUDE.md"
+    if provider not in native:
+        return False
+    return native[provider].resolve() == global_memory().resolve()
+
+
 def describe(folder):
     try:
         with (folder / "SKILL.md").open(errors="replace") as stream:
