@@ -25,3 +25,4 @@
 - 2026-12-21 (coordinator): Agents must not launch frontier models, including any Astra model (such as GPT-6.3 Astra), to avoid exhausting usage limits. DeepSeek worker model-call limit is 100.
 - 2026-12-21 (coordinator): When the coordinator believes a frontier model is necessary, it must ask the user for explicit permission before launching it. Frontier use is permitted only with user authorization.
 - 2026-12-21 (coordinator): Prioritize improving DeepSeek prompt cache reuse and reducing uncached input and output tokens per completed task; use the 2026-12-21 AgentHandler and 2026-11-19 native Claude Code token snapshots as comparison baselines.
+- 2026-12-21 (coordinator): Push from this sandbox works with GIT_SSH_COMMAND='ssh -F /dev/null -o StrictHostKeyChecking=accept-new -i ~/.ssh/id_rsa' (system ssh_config.d has bad ownership). Release 0.1.28 shipped via tag v0.1.28.

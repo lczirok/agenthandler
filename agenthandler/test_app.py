@@ -1662,3 +1662,146 @@ class ChildWorkspaceTest(unittest.TestCase):
 
 if __name__ == "__main__":
     asyncio.run(unittest.main())
+
+
+class ModelRefreshCommandTest(unittest.TestCase):
+    class FakeApp:
+        def __init__(self, workspace, project):
+            self.workspace = workspace
+            self.project = project
+            self.role = "coordinator"
+            self.notified = []
+
+        def notify(self, message, **kwargs):
+            self.notified.append(message)
+
+    @staticmethod
+    def done_result(ids, status="success", source="provider-protocol", error=""):
+        future = Future()
+        future.set_result({"ids": list(ids), "metadata": {}, "source": source, "status": status,
+                           "error": error, "upstream_freshness": "unknown"})
+        return future
+
+    def test_command_listing_completion_validation_and_immediate_all_refresh(self):
+        project = Path(tempfile.mkdtemp())
+        workspace = Workspace(":memory:", demo=False)
+        self.addCleanup(workspace.close)
+        workspace.save_setting(project, "coordinator", "claude")
+        workspace.save_setting(project, "model:deepseek", "deepseek-flash")
+        app = self.FakeApp(workspace, project)
+
+        self.assertIn("refresh-models", commands.COMMANDS)
+        self.assertIn("PROVIDER|all", commands.COMMANDS["refresh-models"][0])
+        self.assertEqual([text for text, _ in commands.candidates(app, "/refresh-models ")],
+                         [f"/refresh-models {name} " for name in
+                          ("codex", "claude", "opencode", "deepseek", "ollama", "all")])
+        for text in ("/refresh-models", "/refresh-models claude", "/refresh-models all"):
+            self.assertTrue(commands.ready(text), text)
+        for text in ("/refresh-models nope", "/refresh-models claude extra"):
+            self.assertFalse(commands.ready(text), text)
+            with self.assertRaisesRegex(ValueError, "Usage: /refresh-models"):
+                commands.run(app, text)
+
+        fetch = mock.Mock(side_effect=lambda proj, provider: self.done_result(
+            [f"{provider}-model"]))
+        with mock.patch.object(workspace, "fetch_models", fetch):
+            message = commands.run(app, "/refresh-models")
+            self.assertIn("Refreshing claude", message)
+            self.assertEqual(fetch.call_count, 1)
+            self.assertTrue(any("claude:" in text and "discovery completed" in text and "1 model" in text
+                                for text in app.notified), app.notified)
+            # Manual force refresh starts again once the previous request finished.
+            app.notified.clear()
+            self.assertIn("Refreshing claude", commands.run(app, "/refresh-models claude"))
+            self.assertEqual(fetch.call_count, 2)
+
+            # "all" refreshes configured providers only and reports skipped ones.
+            app.notified.clear()
+            message = commands.run(app, "/refresh-models all")
+            self.assertIn("refreshing claude, deepseek", message)
+            self.assertIn("skipping unconfigured codex, opencode, ollama", message)
+            self.assertEqual(fetch.call_count, 4)
+            report = [text for text in app.notified if "Model refresh results:" in text]
+            self.assertEqual(len(report), 1, app.notified)
+            for line in ("claude: discovery completed", "deepseek: discovery completed",
+                         "codex: skipped (not configured)", "opencode: skipped (not configured)",
+                         "ollama: skipped (not configured)"):
+                self.assertIn(line, report[0])
+
+    def test_stale_and_fallback_status_report_age_and_single_provider_states(self):
+        project = Path(tempfile.mkdtemp())
+        workspace = Workspace(":memory:", demo=False)
+        self.addCleanup(workspace.close)
+        app = self.FakeApp(workspace, project)
+        with mock.patch.object(workspace, "fetch_models",
+                               side_effect=lambda proj, provider: self.done_result(
+                                   ["opencode-model"], status="fallback", source="bundled",
+                                   error="CLI unavailable")):
+            app.notified.clear()
+            message = commands.run(app, "/refresh-models opencode")
+            self.assertIn("Refreshing opencode", message)
+        self.assertTrue(any("cached/bundled fallback" in text and "opencode" in text
+                            for text in app.notified), app.notified)
+        status = workspace.model_catalog_status(project, "opencode")
+        self.assertEqual(status["status"], "fallback")
+        self.assertIsNone(status["refreshed_at"])
+
+        # A stale last-good entry displays its last-success age.
+        workspace.save_setting(project, "coordinator", "claude")
+        with mock.patch.object(workspace, "fetch_models",
+                               side_effect=lambda proj, provider: self.done_result(["claude-model"])):
+            commands.run(app, "/refresh-models claude")
+        scope = workspace.model_scope(project, "claude")
+        old = time.time() - 2 * 3600
+        with workspace.db:
+            workspace.db.execute("UPDATE model_catalogs SET refreshed_at=? WHERE scope=?", (old, scope))
+        fresh_summary = commands.model_catalog_summary(workspace, project, "claude")
+        self.assertIn("discovery completed", fresh_summary)
+        self.assertIn("2h ago", fresh_summary)
+        old = time.time() - 25 * 3600
+        with workspace.db:
+            workspace.db.execute("UPDATE model_catalogs SET refreshed_at=? WHERE scope=?", (old, scope))
+        summary = commands.model_catalog_summary(workspace, project, "claude")
+        self.assertIn("stale last-good retained", summary)
+        self.assertIn("1d ago", summary)
+        self.assertIn("1 model", summary)
+
+    def test_demo_refresh_is_skipped_without_provider_discovery(self):
+        project = Path(tempfile.mkdtemp())
+        workspace = Workspace(":memory:", demo=True)
+        self.addCleanup(workspace.close)
+        app = self.FakeApp(workspace, project)
+        with mock.patch.object(workspace, "fetch_models",
+                               side_effect=AssertionError("demo mode must not discover")) as fetch:
+            self.assertEqual(commands.run(app, "/refresh-models"), "Model refresh skipped in demo mode.")
+            self.assertEqual(commands.run(app, "/refresh-models all"), "Model refresh skipped in demo mode.")
+            self.assertEqual(workspace.model_list("claude", project=project), [])
+            self.assertEqual(fetch.call_count, 0)
+
+
+class ClosedWorkerNameCommandTest(unittest.TestCase):
+    class FakeApp:
+        def __init__(self, workspace, project):
+            self.workspace = workspace
+            self.project = project
+            self.role = "coordinator"
+            self.selected = []
+
+        def select(self, project, role):
+            self.selected.append((project, role))
+
+    def test_new_reuses_a_closed_name_by_assigning_selecting_and_reporting_the_suffix(self):
+        project = Path(tempfile.mkdtemp())
+        workspace = Workspace(":memory:", demo=True)
+        self.addCleanup(workspace.close)
+        workspace.add_workers(project, [("helper", "claude", "sonnet")])
+        workspace.close_agent(project, "helper")
+        app = self.FakeApp(workspace, project)
+        message = commands.run(app, "/new helper claude sonnet")
+        self.assertIn("helper was closed", message)
+        self.assertIn("helper-2", message)
+        self.assertEqual(workspace.route(project, "helper-2"), ("claude", "sonnet"))
+        self.assertEqual(app.selected, [(project, "helper-2")])
+        self.assertNotIn("helper", workspace.agents(project))
+        with self.assertRaisesRegex(ValueError, "already exists"):
+            commands.run(app, "/new helper-2 claude sonnet")

@@ -13,7 +13,7 @@ import unittest
 from unittest import mock
 
 from . import knowledge, providers
-from .workspace import SUMMARIZE, WAKE_PROMPT, Workspace
+from .workspace import SUMMARIZE, WAKE_PROMPT, WORKER_NAME, Workspace
 
 
 def delegation(*items):
@@ -1799,6 +1799,19 @@ class FrontierApprovalTest(WorkspaceTest):
         self.assertEqual(self.launches("astro"), 2)
         self.assertIn(("Coordinator", "follow up"), self.workspace.history(self.project, "astro"))
 
+    def test_frontier_batch_reuses_fresh_name_as_existing_not_a_duplicate_fresh_launch(self):
+        self.workspace.delegate(self.project, delegation(
+            {"worker": "astro", "provider": "codex", "model": "gpt-6.3-astra",
+             "reason": "first hard bug", "task": "first"},
+            {"worker": "astro", "provider": "codex", "model": "gpt-6.3-astra",
+             "reason": "second hard bug", "task": "second"},
+        ), requester="coordinator")
+        requests = self.workspace.frontier_requests(self.project)
+        self.assertEqual([request["worker"] for request in requests], ["astro", "astro"])
+        options = [json.loads(row[0]) for row in self.workspace.db.execute(
+            "SELECT options FROM frontier_requests WHERE project=? ORDER BY id", (str(self.project),))]
+        self.assertEqual([item.get("_existing") for item in options], [False, True])
+
     def test_frontier_request_for_existing_worker_and_route_change_invalidation(self):
         self.workspace.add_workers(self.project, [("manual-opus", "claude", "opus")])
         follow = self.request(worker="manual-opus", provider="claude", model="opus",
@@ -2393,3 +2406,738 @@ class InflightTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ModelCatalogCacheTest(unittest.TestCase):
+    def setUp(self):
+        self.project = Path(tempfile.mkdtemp())
+        self.env = mock.patch.dict(os.environ, {
+            "DEEPSEEK_API_KEY": "", "DEEPSEEK_BASE_URL": "",
+            "OLLAMA_BASE_URL": "", "OLLAMA_HOST": "",
+        }, clear=False)
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def make_workspace(self, path=":memory:"):
+        workspace = Workspace(path, demo=False)
+        self.addCleanup(workspace.close)
+        return workspace
+
+    @staticmethod
+    def result_future(value):
+        future = Future()
+        if isinstance(value, BaseException):
+            future.set_exception(value)
+        else:
+            future.set_result(value)
+        return future
+
+    @staticmethod
+    def discovery(ids, status="success", source="provider-protocol", error="", metadata=None):
+        return {"ids": list(ids), "metadata": metadata or {}, "source": source, "status": status,
+                "error": error, "upstream_freshness": "unknown"}
+
+    def test_discover_models_interface_caches_ids_metadata_and_survives_restart(self):
+        database = Path(tempfile.mkdtemp()) / "models.db"
+        calls = []
+
+        def discover(provider, endpoint=None, project=None):
+            calls.append((provider, endpoint, project))
+            return self.discovery(["claude-sonnet-5-5", "claude-sonnet-5-5[1m]"],
+                                  metadata={"claude-sonnet-5-5": {"vision": True}})
+
+        workspace = self.make_workspace(database)
+        with mock.patch.object(providers, "discover_models", side_effect=discover, create=True):
+            refresh = workspace.refresh_models(self.project, "claude", force=True)
+            self.assertTrue(refresh["started"])
+            refresh.result(timeout=5)
+            self.assertEqual(workspace.model_list("claude", project=self.project),
+                             ["claude-sonnet-5-5", "claude-sonnet-5-5[1m]"])
+            self.assertEqual(workspace.model_list("claude", project=self.project),
+                             ["claude-sonnet-5-5", "claude-sonnet-5-5[1m]"])
+        self.assertEqual(len(calls), 1)
+        status = workspace.model_catalog_status(self.project, "claude")
+        self.assertEqual(status["status"], "fresh")
+        self.assertEqual(status["metadata"]["claude-sonnet-5-5"], {"vision": True})
+        self.assertEqual(status["source"], "provider-protocol")
+        self.assertIsNotNone(status["refreshed_at"])
+        workspace.close()
+
+        second = self.make_workspace(database)
+        with mock.patch.object(providers, "discover_models",
+                               side_effect=AssertionError("restart should use the persisted catalog"),
+                               create=True):
+            self.assertEqual(second.model_list("claude", project=self.project),
+                             ["claude-sonnet-5-5", "claude-sonnet-5-5[1m]"])
+        status = second.model_catalog_status(self.project, "claude")
+        self.assertEqual(status["metadata"]["claude-sonnet-5-5"], {"vision": True})
+        self.assertEqual(status["source"], "provider-protocol")
+
+    def test_24_hour_ttl_clock_backward_guard_and_single_refresh_at_expiry(self):
+        workspace = self.make_workspace()
+        clock = [1_000_000.0]
+        count = [0]
+
+        def fetch(project, provider):
+            count[0] += 1
+            return self.result_future([f"model-{count[0]}"])
+
+        with mock.patch("agenthandler.workspace.time.time", side_effect=lambda: clock[0]), \
+                mock.patch.object(workspace, "fetch_models", side_effect=fetch):
+            self.assertEqual(workspace.model_list("claude", project=self.project), ["model-1"])
+            self.assertEqual(count[0], 1)
+            status = workspace.model_catalog_status(self.project, "claude")
+            self.assertEqual(status["refreshed_at"], clock[0])
+
+            clock[0] += 24 * 3600 - 1
+            self.assertEqual(workspace.refresh_due_models(), [])
+            self.assertEqual(workspace.refresh_models(self.project, "claude")["status"], "cached")
+            self.assertEqual(count[0], 1)
+
+            clock[0] += 1
+            due = workspace.refresh_due_models()
+            self.assertEqual(len(due), 1)
+            self.assertEqual(count[0], 2)
+            self.assertEqual(workspace.model_list("claude", project=self.project), ["model-2"])
+            self.assertEqual(workspace.refresh_due_models(), [])
+            self.assertEqual(count[0], 2)
+
+            # A backward wall-clock jump must not make the fresh catalog look expired.
+            clock[0] -= 24 * 3600 * 2
+            self.assertEqual(workspace.refresh_due_models(), [])
+            self.assertFalse(workspace.model_catalog_status(self.project, "claude")["stale"])
+            self.assertEqual(count[0], 2)
+
+            # A fast-forward past expiry is due again, exactly once.
+            clock[0] += 24 * 3600 * 3
+            self.assertEqual(len(workspace.refresh_due_models()), 1)
+            self.assertEqual(workspace.model_list("claude", project=self.project), ["model-3"])
+            self.assertEqual(workspace.refresh_due_models(), [])
+            self.assertEqual(count[0], 3)
+
+    def test_failure_retries_back_off_5_15_60_minutes_and_force_bypasses(self):
+        workspace = self.make_workspace()
+        clock = [2_000_000.0]
+        count = [0]
+
+        def fetch(project, provider):
+            count[0] += 1
+            return self.result_future(self.discovery(
+                [], status="error", source="", error="401 Unauthorized Bearer supersecret"))
+
+        with mock.patch("agenthandler.workspace.time.time", side_effect=lambda: clock[0]), \
+                mock.patch.object(workspace, "fetch_models", side_effect=fetch):
+            self.assertEqual(workspace.model_list("claude", project=self.project), [])
+            self.assertEqual(count[0], 1)
+            status = workspace.model_catalog_status(self.project, "claude")
+            self.assertEqual(status["status"], "unavailable")
+            self.assertEqual(status["failures"], 1)
+            self.assertEqual(status["retry_after"], clock[0] + 300)
+            self.assertNotIn("supersecret", status["last_error"])
+            self.assertIn("[redacted]", status["last_error"])
+
+            clock[0] += 299
+            self.assertEqual(workspace.refresh_due_models(), [])
+            self.assertEqual(count[0], 1)
+            clock[0] += 1
+            self.assertEqual(len(workspace.refresh_due_models()), 1)
+            self.assertEqual(count[0], 2)
+            self.assertEqual(workspace.model_catalog_status(self.project, "claude")["retry_after"],
+                             clock[0] + 900)
+
+            clock[0] += 899
+            self.assertEqual(workspace.refresh_due_models(), [])
+            clock[0] += 1
+            self.assertEqual(len(workspace.refresh_due_models()), 1)
+            self.assertEqual(count[0], 3)
+            self.assertEqual(workspace.model_catalog_status(self.project, "claude")["retry_after"],
+                             clock[0] + 3600)
+
+            clock[0] += 3599
+            self.assertEqual(workspace.refresh_due_models(), [])
+            clock[0] += 1
+            self.assertEqual(len(workspace.refresh_due_models()), 1)
+            self.assertEqual(count[0], 4)
+            status = workspace.model_catalog_status(self.project, "claude")
+            self.assertEqual(status["retry_after"], clock[0] + 3600)
+
+            # Manual force bypasses retry backoff even while the failure timer is pending.
+            clock[0] += 1
+            forced = workspace.refresh_models(self.project, "claude", force=True)
+            self.assertTrue(forced["started"])
+            self.assertEqual(count[0], 5)
+            self.assertEqual(workspace.model_catalog_status(self.project, "claude")["retry_after"],
+                             clock[0] + 3600)
+
+    def test_failed_malformed_and_fallback_keep_last_good_while_empty_success_clears(self):
+        workspace = self.make_workspace()
+        clock = [3_000_000.0]
+        answers = [
+            self.discovery(["a", "b"], metadata={"a": {"context": 100}}),
+            self.discovery([], status="error", source="", error="HTTP 503"),
+            self.discovery(["a", "c"], status="fallback", source="bundled", error="No key"),
+            self.discovery(["a", "a"]),  # malformed duplicate must not replace the last-good catalog
+            self.discovery([]),  # successful empty catalog clears obsolete entries
+        ]
+
+        def fetch(project, provider):
+            return self.result_future(answers.pop(0))
+
+        with mock.patch("agenthandler.workspace.time.time", side_effect=lambda: clock[0]), \
+                mock.patch.object(workspace, "fetch_models", side_effect=fetch):
+            self.assertEqual(workspace.model_list("claude", project=self.project), ["a", "b"])
+            first = workspace.model_catalog_status(self.project, "claude")
+            self.assertEqual(first["refreshed_at"], 3_000_000.0)
+
+            clock[0] += 60
+            workspace.refresh_models(self.project, "claude", force=True)
+            failed = workspace.model_catalog_status(self.project, "claude")
+            self.assertEqual(failed["ids"], ["a", "b"])
+            self.assertEqual(failed["refreshed_at"], 3_000_000.0)
+            self.assertEqual(failed["source"], "provider-protocol")
+            self.assertEqual(failed["last_status"], "error")
+            self.assertIn("503", failed["last_error"])
+
+            clock[0] += 60
+            workspace.refresh_models(self.project, "claude", force=True)
+            fallback = workspace.model_catalog_status(self.project, "claude")
+            self.assertEqual(fallback["ids"], ["a", "b"])
+            self.assertEqual(fallback["refreshed_at"], 3_000_000.0)
+            self.assertEqual(fallback["source"], "provider-protocol")
+            self.assertEqual(fallback["last_status"], "fallback")
+            self.assertIn("No key", fallback["last_error"])
+
+            clock[0] += 60
+            workspace.refresh_models(self.project, "claude", force=True)
+            malformed = workspace.model_catalog_status(self.project, "claude")
+            self.assertEqual(malformed["ids"], ["a", "b"])
+            self.assertEqual(malformed["refreshed_at"], 3_000_000.0)
+            self.assertEqual(malformed["last_status"], "error")
+
+            clock[0] += 60
+            workspace.refresh_models(self.project, "claude", force=True)
+            cleared = workspace.model_catalog_status(self.project, "claude")
+            self.assertEqual(workspace.model_list("claude", project=self.project), [])
+            self.assertEqual(cleared["ids"], [])
+            self.assertEqual(cleared["status"], "fresh")
+            self.assertEqual(cleared["refreshed_at"], clock[0])
+            self.assertEqual(cleared["failures"], 0)
+            self.assertEqual(cleared["last_error"], "")
+
+    def test_first_run_fallback_is_labeled_without_a_success_timestamp(self):
+        workspace = self.make_workspace()
+        fetch = mock.Mock(return_value=self.result_future(
+            self.discovery(["deepseek-flash"], status="fallback", source="bundled",
+                           error="No DeepSeek API key")))
+        with mock.patch.object(workspace, "fetch_models", fetch):
+            self.assertEqual(workspace.model_list("deepseek", project=self.project), ["deepseek-flash"])
+        status = workspace.model_catalog_status(self.project, "deepseek")
+        self.assertEqual(status["status"], "fallback")
+        self.assertEqual(status["source"], "bundled")
+        self.assertIsNone(status["refreshed_at"])
+        self.assertFalse(status["last_good"])
+        self.assertIn("No DeepSeek API key", status["last_error"])
+
+    def test_scopes_separate_providers_projects_configs_endpoints_accounts_and_cli_homes(self):
+        workspace = self.make_workspace()
+        other = Path(tempfile.mkdtemp())
+        (self.project / ".agenthandler.yaml").write_text("coordinator:\n  provider: claude\n")
+        with mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": "key-one",
+                                          "DEEPSEEK_BASE_URL": "https://api.deepseek.com/proxy/"},
+                             clear=False):
+            deepseek_one = workspace.model_scope(self.project, "deepseek")
+            self.assertNotIn("key-one", deepseek_one)
+            self.assertNotEqual(deepseek_one, workspace.model_scope(other, "deepseek"))
+            with mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": "key-two"}, clear=False):
+                self.assertNotEqual(deepseek_one, workspace.model_scope(self.project, "deepseek"))
+            with mock.patch.dict(os.environ, {"DEEPSEEK_BASE_URL": "https://example.test/v1"},
+                                 clear=False):
+                self.assertNotEqual(deepseek_one, workspace.model_scope(self.project, "deepseek"))
+        self.assertNotEqual(workspace.model_scope(self.project, "claude"),
+                            workspace.model_scope(self.project, "codex"))
+        before = workspace.model_scope(self.project, "claude")
+        (self.project / ".agenthandler.yaml").write_text("coordinator:\n  provider: codex\n")
+        self.assertNotEqual(before, workspace.model_scope(self.project, "claude"))
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(Path(tempfile.mkdtemp()))},
+                             clear=False):
+            self.assertNotEqual(workspace.model_scope(self.project, "claude"),
+                                workspace.model_scope(other, "claude"))
+        with mock.patch.dict(os.environ, {"CODEX_HOME": str(Path(tempfile.mkdtemp()))},
+                             clear=False):
+            self.assertNotEqual(workspace.model_scope(self.project, "codex"),
+                                workspace.model_scope(other, "codex"))
+        (self.project / ".agenthandler.yaml").write_text(
+            "ollama:\n  endpoint: http://127.0.0.1:11441\n  model: a:latest\n")
+        (other / ".agenthandler.yaml").write_text(
+            "ollama:\n  endpoint: HTTP://127.0.0.1:11441/v1/\n  model: a:latest\n")
+        self.assertEqual(workspace.model_scope(self.project, "ollama"),
+                         workspace.model_scope(other, "ollama"))
+        third = Path(tempfile.mkdtemp())
+        (third / ".agenthandler.yaml").write_text(
+            "ollama:\n  endpoint: http://127.0.0.1:11442\n  model: a:latest\n")
+        self.assertNotEqual(workspace.model_scope(self.project, "ollama"),
+                            workspace.model_scope(third, "ollama"))
+
+    def test_manual_and_automatic_refresh_coalesce_and_watchers_run_once_on_failure(self):
+        workspace = self.make_workspace()
+        pending = Future()
+        fetch = mock.Mock(return_value=pending)
+        seen_first, seen_second, seen_again = mock.Mock(), mock.Mock(), mock.Mock()
+        with mock.patch.object(workspace, "fetch_models", fetch):
+            self.assertEqual(workspace.model_list("claude", seen_first, self.project), [])
+            joined = workspace.refresh_models(self.project, "claude", force=True, when_done=seen_second)
+            self.assertFalse(joined["started"])
+            self.assertTrue(joined["joined"])
+            self.assertEqual(joined["status"], "already-running")
+            self.assertEqual(workspace.model_list("claude", seen_first, self.project), [])
+            automatic = workspace.refresh_models(self.project, "claude", when_done=seen_again)
+            self.assertTrue(automatic["joined"])
+            self.assertEqual(fetch.call_count, 1)
+            pending.set_exception(RuntimeError("network down"))
+        self.assertEqual(seen_first.call_count, 1)
+        self.assertEqual(seen_second.call_count, 1)
+        self.assertEqual(seen_again.call_count, 1)
+        status = workspace.model_catalog_status(self.project, "claude")
+        self.assertEqual(status["status"], "unavailable")
+        self.assertIn("network down", status["last_error"])
+
+    def test_ollama_invalidation_uses_per_scope_generations_and_keeps_claude_result(self):
+        workspace = self.make_workspace()
+        first, second = Future(), Future()
+        claude_futures = [first, second]
+
+        def fetch(project, provider):
+            self.assertEqual(provider, "claude")
+            return claude_futures.pop(0)
+
+        with mock.patch.object(workspace, "fetch_models", side_effect=fetch):
+            workspace.refresh_models(self.project, "claude", force=True)
+            workspace.invalidate_models(self.project, "ollama")
+            first.set_result(self.discovery(["claude-sonnet-5-5"]))
+            self.assertEqual(workspace.model_catalog_status(self.project, "claude")["ids"],
+                             ["claude-sonnet-5-5"])
+
+            workspace.refresh_models(self.project, "claude", force=True)
+            workspace.models.pop("ollama", None)
+            second.set_result(self.discovery(["claude-haiku-4-5"]))
+            self.assertEqual(workspace.model_catalog_status(self.project, "claude")["ids"],
+                             ["claude-haiku-4-5"])
+            self.assertEqual(claude_futures, [])
+
+    def test_active_scope_change_schedules_refresh_for_replacement(self):
+        workspace = self.make_workspace()
+        (self.project / ".agenthandler.yaml").write_text(
+            "ollama:\n  endpoint: http://127.0.0.1:11441\n  model: a:latest\n")
+        futures = [Future(), Future()]
+        calls = []
+
+        def fetch(project, provider):
+            calls.append((project, provider))
+            return futures[len(calls) - 1]
+
+        env = {"OLLAMA_BASE_URL": "", "OLLAMA_HOST": ""}
+        with mock.patch.dict(os.environ, env, clear=False), \
+                mock.patch.object(workspace, "fetch_models", side_effect=fetch):
+            os.environ.pop("OLLAMA_BASE_URL", None)
+            os.environ.pop("OLLAMA_HOST", None)
+            old_scope = workspace.model_scope(self.project, "ollama")
+            self.assertEqual(workspace.model_list("ollama", project=self.project), [])
+            self.assertEqual(len(calls), 1)
+            self.assertIn(old_scope, workspace._model_in_use)
+
+            (self.project / ".agenthandler.yaml").write_text(
+                "ollama:\n  endpoint: http://127.0.0.1:11442\n  model: a:latest\n")
+            new_scope = workspace.model_scope(self.project, "ollama")
+            self.assertNotEqual(old_scope, new_scope)
+            workspace.invalidate_models(self.project, "ollama")
+            self.assertEqual(len(calls), 2)
+            self.assertNotIn(old_scope, workspace._model_in_use)
+            self.assertIn(new_scope, workspace._model_in_use)
+
+            futures[0].set_result(self.discovery(["old:latest"]))
+            futures[1].set_result(self.discovery(["new:latest"]))
+            self.assertEqual(workspace.model_list("ollama", project=self.project), ["new:latest"])
+            self.assertEqual(workspace.model_catalog_status(self.project, "ollama")["scope"], new_scope)
+
+    def test_refresh_due_models_skips_scope_errors(self):
+        workspace = self.make_workspace()
+        workspace._model_in_use["scope"] = (str(self.project), "claude")
+        with mock.patch.object(workspace, "model_scope", side_effect=OSError("unreadable")):
+            self.assertEqual(workspace.refresh_due_models(), [])
+
+    def test_refresh_due_models_migrates_external_scope_change_once_and_rejects_late_old_results(self):
+        workspace = self.make_workspace()
+        futures = [Future(), Future()]
+        calls = []
+
+        def fetch(project, provider):
+            calls.append((project, provider))
+            return futures[len(calls) - 1]
+
+        old_watcher = mock.Mock()
+        with mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": "old-key",
+                                          "DEEPSEEK_BASE_URL": ""}, clear=False), \
+                mock.patch.object(workspace, "fetch_models", side_effect=fetch):
+            old_scope = workspace.model_scope(self.project, "deepseek")
+            self.assertEqual(workspace.model_list("deepseek", old_watcher, project=self.project), [])
+            self.assertEqual(len(calls), 1)
+            self.assertIn(old_scope, workspace._model_in_use)
+
+            # Change the account outside invalidate_models(); refresh_due_models must migrate it.
+            os.environ["DEEPSEEK_API_KEY"] = "new-key"
+            new_scope = workspace.model_scope(self.project, "deepseek")
+            self.assertNotEqual(old_scope, new_scope)
+            due = workspace.refresh_due_models()
+            self.assertEqual(len(due), 1)
+            self.assertTrue(due[0]["started"])
+            self.assertEqual(len(calls), 2)
+            self.assertNotIn(old_scope, workspace._model_in_use)
+            self.assertIn(new_scope, workspace._model_in_use)
+
+            # Deduplication: repeated checks/model reads join the replacement instead of fetching again.
+            self.assertEqual(workspace.refresh_due_models(), [])
+            self.assertEqual(workspace.model_list("deepseek", project=self.project), [])
+            self.assertEqual(len(calls), 2)
+
+            # A late old result still wakes its watcher but cannot be written under either scope.
+            futures[0].set_result(self.discovery(["old-account-model"]))
+            self.assertEqual(old_watcher.call_count, 1)
+            self.assertIsNone(workspace._model_row(old_scope))
+            self.assertEqual(workspace.model_catalog_status(self.project, "deepseek")["ids"], [])
+
+            futures[1].set_result(self.discovery(["new-account-model"]))
+            status = workspace.model_catalog_status(self.project, "deepseek")
+            self.assertEqual(status["scope"], new_scope)
+            self.assertEqual(status["ids"], ["new-account-model"])
+            self.assertEqual(workspace.model_list("deepseek", project=self.project),
+                             ["new-account-model"])
+            self.assertEqual(len(calls), 2)
+
+    def test_scope_fingerprint_tracks_native_cli_config_and_account_without_storing_secrets(self):
+        workspace = self.make_workspace()
+        home = Path(tempfile.mkdtemp())
+        claude_dir = Path(tempfile.mkdtemp())
+        codex_home = Path(tempfile.mkdtemp())
+        xdg_config = Path(tempfile.mkdtemp())
+        xdg_data = Path(tempfile.mkdtemp())
+        env = {
+            "HOME": str(home), "CLAUDE_CONFIG_DIR": str(claude_dir),
+            "CODEX_HOME": str(codex_home), "XDG_CONFIG_HOME": str(xdg_config),
+            "XDG_DATA_HOME": str(xdg_data), "OPENCODE_CONFIG": "",
+            "OPENCODE_CONFIG_DIR": "", "OPENCODE_CONFIG_CONTENT": "",
+        }
+        observed = []
+        with mock.patch.dict(os.environ, env, clear=False):
+            # Claude user settings, project settings and account (.claude.json + credentials).
+            (claude_dir / "settings.json").write_text(json.dumps({"model": "sonnet"}))
+            (claude_dir / ".claude.json").write_text(json.dumps({
+                "oauthAccount": {"accountUuid": "claude-account-a"},
+                "projects": {"/tmp/one": {"history": ["volatile"]}},
+            }))
+            claude = workspace.model_scope(self.project, "claude")
+            (claude_dir / "settings.json").write_text(json.dumps({"model": "haiku"}))
+            self.assertNotEqual(claude, workspace.model_scope(self.project, "claude"))
+            (claude_dir / "settings.json").write_text(json.dumps({"model": "sonnet"}))
+            self.assertEqual(claude, workspace.model_scope(self.project, "claude"))
+
+            (self.project / ".claude").mkdir()
+            (self.project / ".claude" / "settings.json").write_text(
+                json.dumps({"availableModels": ["claude-sonnet-5-5"]}))
+            project_claude = workspace.model_scope(self.project, "claude")
+            self.assertNotEqual(claude, project_claude)
+
+            (claude_dir / ".claude.json").write_text(json.dumps({
+                "oauthAccount": {"accountUuid": "claude-account-b"},
+                "projects": {"/tmp/two": {"history": ["different volatile state"]}},
+            }))
+            claude_b = workspace.model_scope(self.project, "claude")
+            self.assertNotEqual(project_claude, claude_b)
+            # Volatile project history alone must not churn the scope.
+            (claude_dir / ".claude.json").write_text(json.dumps({
+                "oauthAccount": {"accountUuid": "claude-account-b"},
+                "projects": {"/tmp/three": {"history": ["new session"]}},
+            }))
+            self.assertEqual(claude_b, workspace.model_scope(self.project, "claude"))
+
+            (claude_dir / ".credentials.json").write_text(
+                json.dumps({"claudeAiOauth": {"accessToken": "claude-secret-one"}}))
+            claude_cred_one = workspace.model_scope(self.project, "claude")
+            (claude_dir / ".credentials.json").write_text(
+                json.dumps({"claudeAiOauth": {"accessToken": "claude-secret-two"}}))
+            self.assertNotEqual(claude_cred_one, workspace.model_scope(self.project, "claude"))
+
+            # Codex config.toml and auth account identity each affect the scope.
+            (codex_home / "config.toml").write_text('model = "gpt-6.2-sol"\n')
+            (codex_home / "auth.json").write_text(json.dumps({
+                "tokens": {"account_id": "codex-account-a", "access_token": "codex-secret-a"}}))
+            codex = workspace.model_scope(self.project, "codex")
+            (codex_home / "config.toml").write_text('model = "gpt-6.1-terra"\n')
+            self.assertNotEqual(codex, workspace.model_scope(self.project, "codex"))
+            (codex_home / "config.toml").write_text('model = "gpt-6.2-sol"\n')
+            self.assertEqual(codex, workspace.model_scope(self.project, "codex"))
+            (codex_home / "auth.json").write_text(json.dumps({
+                "tokens": {"account_id": "codex-account-b", "access_token": "codex-secret-b"}}))
+            codex_b = workspace.model_scope(self.project, "codex")
+            self.assertNotEqual(codex, codex_b)
+
+            # OpenCode config file, credential file and inline config content affect the scope.
+            (xdg_config / "opencode").mkdir()
+            (xdg_config / "opencode" / "opencode.json").write_text(
+                json.dumps({"model": "deepseek/deepseek-flash"}))
+            (xdg_data / "opencode").mkdir()
+            (xdg_data / "opencode" / "auth.json").write_text(json.dumps({
+                "deepseek": {"type": "api", "key": "opencode-secret-one"}}))
+            opencode = workspace.model_scope(self.project, "opencode")
+            (xdg_config / "opencode" / "opencode.json").write_text(
+                json.dumps({"model": "openai/gpt-5.6-luna"}))
+            self.assertNotEqual(opencode, workspace.model_scope(self.project, "opencode"))
+            (xdg_config / "opencode" / "opencode.json").write_text(
+                json.dumps({"model": "deepseek/deepseek-flash"}))
+            self.assertEqual(opencode, workspace.model_scope(self.project, "opencode"))
+            (xdg_data / "opencode" / "auth.json").write_text(json.dumps({
+                "deepseek": {"type": "api", "key": "opencode-secret-two"}}))
+            opencode_two = workspace.model_scope(self.project, "opencode")
+            self.assertNotEqual(opencode, opencode_two)
+            with mock.patch.dict(os.environ, {"OPENCODE_CONFIG_CONTENT": '{"model":"other"}'}):
+                self.assertNotEqual(opencode_two, workspace.model_scope(self.project, "opencode"))
+
+            for provider in ("claude", "codex", "opencode"):
+                observed.append(workspace.model_scope(self.project, provider))
+                observed.append(repr(workspace._model_native_cli_fingerprint(self.project, provider)))
+            future = self.result_future(self.discovery(["gpt-6.2-sol"]))
+            with mock.patch.object(workspace, "fetch_models", return_value=future):
+                workspace.refresh_models(self.project, "codex", force=True)
+            observed.append(repr(workspace.db.execute("SELECT * FROM model_catalogs").fetchall()))
+            for secret in ("claude-secret-one", "claude-secret-two", "claude-account-b",
+                           "codex-secret-a", "codex-secret-b", "opencode-secret-one",
+                           "opencode-secret-two"):
+                for text in observed:
+                    self.assertNotIn(secret, text)
+
+    def test_superseded_generation_result_is_ignored_after_invalidation(self):
+        workspace = self.make_workspace()
+        old_future, new_future = Future(), Future()
+        responses = [old_future, new_future]
+        fetch = mock.Mock(side_effect=lambda project, provider: responses.pop(0))
+        with mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": "old-key"}, clear=False), \
+                mock.patch.object(workspace, "fetch_models", fetch):
+            workspace.model_list("deepseek", project=self.project)
+            self.assertEqual(fetch.call_count, 1)
+            old_watcher = mock.Mock()
+            workspace._model_add_watcher(workspace._model_inflight[
+                workspace.model_scope(self.project, "deepseek")], old_watcher)
+            os.environ["DEEPSEEK_API_KEY"] = "new-key"
+            workspace.invalidate_models(self.project, "deepseek", auth=True)
+            workspace.refresh_models(self.project, "deepseek", force=True)
+            self.assertEqual(fetch.call_count, 2)
+            # The old account's result arrives later; it must not write into the new scope.
+            old_future.set_result(self.discovery(["old-account-model"]))
+            self.assertEqual(old_watcher.call_count, 1)
+            new_scope = workspace.model_scope(self.project, "deepseek")
+            self.assertEqual(workspace.model_catalog_status(self.project, "deepseek")["ids"], [])
+            new_future.set_result(self.discovery(["new-account-model"]))
+            status = workspace.model_catalog_status(self.project, "deepseek")
+            self.assertEqual(status["scope"], new_scope)
+            self.assertEqual(status["ids"], ["new-account-model"])
+            self.assertEqual(workspace.model_list("deepseek", project=self.project), ["new-account-model"])
+
+
+class ClosedWorkerNameTest(WorkspaceTest):
+    def close(self, name, provider="claude", model="sonnet"):
+        self.workspace.add_workers(self.project, [(name, provider, model)])
+        self.workspace.close_agent(self.project, name)
+
+    def test_add_workers_allocates_first_unused_suffix_and_keeps_live_reuse(self):
+        self.close("gone")
+        self.assertEqual(self.workspace.add_workers(self.project, [("gone", "claude", "sonnet")]),
+                         ["gone-2"])
+        self.assertEqual(self.workspace.route(self.project, "gone-2"), ("claude", "sonnet"))
+        self.assertEqual(self.workspace.parent_of(self.project, "gone-2"), "coordinator")
+        self.assertEqual(self.workspace.setting(self.project, "closed:gone"), "1")
+        self.assertNotIn("gone", self.workspace.agents(self.project))
+
+        # A live worker name is still reused unchanged.
+        self.assertEqual(self.workspace.add_workers(self.project, [("gone-2", "codex", "gpt-6.2-sol")]),
+                         ["gone-2"])
+        self.assertEqual(self.workspace.route(self.project, "gone-2"), ("claude", "sonnet"))
+
+        # Closed suffixes are skipped: gone and gone-2 are closed, so the next name is gone-3.
+        self.workspace.close_agent(self.project, "gone-2")
+        self.assertEqual(self.workspace.add_workers(self.project, [("gone", "claude", "haiku")]),
+                         ["gone-3"])
+        self.assertEqual(self.workspace.route(self.project, "gone-3"), ("claude", "haiku"))
+
+        # An existing live suffix is also skipped.
+        self.close("slot")
+        self.workspace.add_workers(self.project, [("slot-2", "claude", "sonnet")])
+        self.assertEqual(self.workspace.add_workers(self.project, [("slot", "claude", "sonnet")]),
+                         ["slot-3"])
+
+        # Mixed direct creation in one batch handles repeated closed-name collisions distinctly.
+        self.close("batch")
+        self.assertEqual(self.workspace.add_workers(self.project, [
+            ("valid", "claude", "sonnet"),
+            ("batch", "claude", "sonnet"),
+            ("batch", "claude", "haiku"),
+        ]), ["valid", "batch-2", "batch-3"])
+        self.assertEqual(self.workspace.route(self.project, "batch-2"), ("claude", "sonnet"))
+        self.assertEqual(self.workspace.route(self.project, "batch-3"), ("claude", "haiku"))
+
+        # A 32-character closed name is truncated to make room for the suffix.
+        long_name = "a" * 32
+        self.close(long_name)
+        assigned = self.workspace.add_workers(self.project, [(long_name, "claude", "sonnet")])
+        self.assertEqual(assigned, ["a" * 30 + "-2"])
+        self.assertLessEqual(len(assigned[0]), 32)
+        self.assertIsNotNone(WORKER_NAME.fullmatch(assigned[0]))
+
+    def test_mixed_delegation_batch_allocates_closed_collisions_and_reports_assigned_names(self):
+        self.workspace.add_workers(self.project, [
+            ("helper", "claude", "sonnet"), ("slot-2", "claude", "sonnet")])
+        self.close("closed")
+        self.close("slot")
+        delegate(
+            self.workspace, self.project,
+            {"worker": "fresh", "provider": "claude", "model": "sonnet", "task": "fresh work"},
+            {"worker": "closed", "provider": "claude", "model": "sonnet", "task": "first reopen"},
+            {"worker": "closed", "provider": "claude", "model": "haiku", "task": "second reopen"},
+            {"worker": "slot", "provider": "claude", "model": "sonnet", "task": "slot reopen"},
+            {"worker": "helper", "task": "helper follow-up"},
+        )
+        agents = self.workspace.agents(self.project)
+        for name in ("fresh", "closed-2", "closed-3", "slot-3", "helper"):
+            self.assertIn(name, agents)
+        for name in ("closed", "slot"):
+            self.assertNotIn(name, agents)
+        self.assertEqual(self.launches("fresh"), 1)
+        self.assertEqual(self.launches("closed-2"), 1)
+        self.assertEqual(self.launches("closed-3"), 1)
+        self.assertEqual(self.launches("slot-3"), 1)
+        self.assertEqual(self.launches("helper"), 1)
+        self.assertEqual(self.workspace.route(self.project, "closed-2"), ("claude", "sonnet"))
+        self.assertEqual(self.workspace.route(self.project, "closed-3"), ("claude", "haiku"))
+        self.assertEqual(self.workspace.route(self.project, "helper"), ("claude", "sonnet"))
+        self.assertIn(("Coordinator", "helper follow-up"),
+                      self.workspace.history(self.project, "helper"))
+        self.assertIn(("Coordinator", "first reopen"),
+                      self.workspace.history(self.project, "closed-2"))
+        self.assertIn(("Coordinator", "second reopen"),
+                      self.workspace.history(self.project, "closed-3"))
+        self.assertFalse(any(author == "Error"
+                             for author, _ in self.workspace.history(self.project, "coordinator")))
+        delegated = [body for author, body in self.workspace.history(self.project, "coordinator")
+                     if author == "Delegated"]
+        self.assertTrue(any("closed-2" in body and "assigned" in body for body in delegated), delegated)
+        self.assertTrue(any("closed-3" in body for body in delegated), delegated)
+        self.assertTrue(any("slot-3" in body for body in delegated), delegated)
+
+    def test_batch_reserves_fresh_planned_names_before_suffix_allocation_in_both_orderings(self):
+        cases = (("fresh-first", "old-a", "old-a-2", ["old-a-2", "old-a-3"]),
+                 ("closed-first", "old-b", "old-b-2", ["old-b-3", "old-b-2"]))
+        for label, closed_name, fresh_name, expected in cases:
+            with self.subTest(ordering=label):
+                self.close(closed_name)
+                fresh = (fresh_name, "claude", "sonnet")
+                reopen = (closed_name, "claude", "haiku")
+                batch = [fresh, reopen] if label == "fresh-first" else [reopen, fresh]
+                assigned = self.workspace.add_workers(self.project, batch)
+                self.assertEqual(assigned, expected)
+                self.assertEqual(self.workspace.route(self.project, fresh_name),
+                                 ("claude", "sonnet"))
+                self.assertEqual(self.workspace.route(self.project, expected[-1]
+                                 if label == "fresh-first" else expected[0]),
+                                 ("claude", "haiku"))
+
+        # The same two orderings through delegate().
+        self.close("old-c")
+        delegate(self.workspace, self.project,
+                 {"worker": "old-c-2", "provider": "claude", "model": "sonnet", "task": "fresh c"},
+                 {"worker": "old-c", "provider": "claude", "model": "haiku", "task": "reopen c"})
+        self.assertEqual(self.launches("old-c-2"), 1)
+        self.assertEqual(self.launches("old-c-3"), 1)
+        self.assertNotIn("old-c", self.workspace.agents(self.project))
+
+        self.close("old-d")
+        delegate(self.workspace, self.project,
+                 {"worker": "old-d", "provider": "claude", "model": "haiku", "task": "reopen d"},
+                 {"worker": "old-d-2", "provider": "claude", "model": "sonnet", "task": "fresh d"})
+        self.assertEqual(self.launches("old-d-2"), 1)
+        self.assertEqual(self.launches("old-d-3"), 1)
+        self.assertEqual(self.workspace.route(self.project, "old-d-2"), ("claude", "sonnet"))
+        self.assertEqual(self.workspace.route(self.project, "old-d-3"), ("claude", "haiku"))
+
+    def test_pending_approval_names_are_reserved_for_distinct_worker_launches(self):
+        self.workspace.add_workers(self.project, [("lead", "claude", "sonnet")])
+        self.workspace.add_workers(self.project, [("sub", "claude", "sonnet")], parent="lead")
+        self.close("old")
+        delegate(self.workspace, self.project,
+                 {"worker": "old", "provider": "claude", "model": "sonnet", "task": "first pending"},
+                 requester="sub")
+        first = self.workspace.delegation_requests(self.project, "pending")[-1]
+        self.assertEqual(first["worker"], "old-2")
+        self.assertTrue(self.workspace._worker_name_taken(self.project, "old-2"))
+        self.assertEqual(
+            self.workspace._allocate_worker_name(self.project, "old"),
+            "old-3",
+        )
+        delegate(self.workspace, self.project,
+                 {"worker": "old", "provider": "claude", "model": "haiku", "task": "second pending"},
+                 requester="sub")
+        pending = self.workspace.delegation_requests(self.project, "pending")
+        self.assertEqual([item["worker"] for item in pending], ["old-2", "old-3"])
+        self.assertEqual(self.launches("old-2"), 0)
+        self.assertEqual(self.launches("old-3"), 0)
+        reply(self.workspace, self.project, "lead",
+              approvals({"id": pending[0]["id"], "decision": "approve"},
+                        {"id": pending[1]["id"], "decision": "approve"}))
+        self.assertEqual(self.launches("old-2"), 1)
+        self.assertEqual(self.launches("old-3"), 1)
+        self.assertEqual(self.workspace.route(self.project, "old-2"), ("claude", "sonnet"))
+        self.assertEqual(self.workspace.route(self.project, "old-3"), ("claude", "haiku"))
+        self.assertIn("old-2", self.workspace.agents(self.project))
+        self.assertIn("old-3", self.workspace.agents(self.project))
+
+    def test_name_only_closed_request_explains_fresh_provider_route_required(self):
+        self.close("gone")
+        delegate(self.workspace, self.project, {"worker": "gone", "task": "continue"})
+        errors = [body for author, body in self.workspace.history(self.project, "coordinator")
+                  if author == "Error"]
+        self.assertTrue(errors)
+        self.assertIn("was closed", errors[-1])
+        self.assertIn("fresh provider route is required", errors[-1])
+        self.assertNotIn("gone-2", self.workspace.agents(self.project))
+        self.assertEqual(self.launches("gone-2"), 0)
+
+    def test_closed_name_provider_model_validation_runs_before_allocating_a_suffix(self):
+        self.close("closed")
+        delegate(self.workspace, self.project,
+                 {"worker": "closed", "provider": "bogus", "task": "bad provider"})
+        delegate(self.workspace, self.project,
+                 {"worker": "closed", "provider": "claude", "model": "not-a-real-model",
+                  "task": "bad model"})
+        errors = [body for author, body in self.workspace.history(self.project, "coordinator")
+                  if author == "Error"]
+        self.assertGreaterEqual(len(errors), 2)
+        self.assertTrue(any("Choose" in body for body in errors))
+        self.assertTrue(any("not-a-real-model" in body or "Unknown" in body for body in errors))
+        self.assertNotIn("closed-2", self.workspace.agents(self.project))
+
+    def test_closed_name_recreation_keeps_deeper_approval_hierarchy(self):
+        self.workspace.add_workers(self.project, [("lead", "claude", "sonnet")])
+        self.workspace.add_workers(self.project, [("sub", "claude", "sonnet")], parent="lead")
+        self.close("oldchild")
+        delegate(self.workspace, self.project,
+                 {"worker": "oldchild", "provider": "claude", "model": "sonnet", "task": "deep work"},
+                 requester="sub")
+        requests = self.workspace.delegation_requests(self.project)
+        self.assertEqual(len(requests), 1)
+        request = requests[0]
+        self.assertEqual((request["requester"], request["owner"], request["worker"], request["status"]),
+                         ("sub", "lead", "oldchild-2", "pending"))
+        self.assertNotIn("oldchild-2", self.workspace.agents(self.project))
+        self.assertEqual(self.launches("oldchild-2"), 0)
+        reply(self.workspace, self.project, "lead",
+              approvals({"id": request["id"], "decision": "approve"}))
+        self.assertEqual(self.workspace.parent_of(self.project, "oldchild-2"), "sub")
+        self.assertEqual(self.workspace.branch_owner(self.project, "oldchild-2"), "lead")
+        self.assertEqual(self.launches("oldchild-2"), 1)

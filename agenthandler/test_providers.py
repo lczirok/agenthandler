@@ -3,17 +3,20 @@
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import time
 import unittest
+import urllib.error
 from concurrent.futures import Future
 from unittest import mock
 
+from . import providers
 from .__main__ import project_label
 from .providers import (affordable_agent_model, agent_model_allowed, agent_model_error, cli_children,
-                        cli_launches, codex_context, command, events, filter_agent_models, input_tokens,
-                        models, shell_command, strip_heredocs, tool_line)
+                        cli_launches, codex_context, command, discover_models, events,
+                        filter_agent_models, input_tokens, models, shell_command, strip_heredocs, tool_line)
 from .workspace import Workspace
 
 
@@ -42,6 +45,421 @@ class ModelListTest(unittest.TestCase):
         (self.home / ".codex/models_cache.json").write_text(json.dumps({"models": [
             {"slug": "gpt-a", "visibility": "list"}, {"slug": "gpt-hidden", "visibility": "hide"}]}))
         self.assertEqual(models("codex"), ["gpt-a"])
+
+
+class FakeHttpResponse:
+    def __init__(self, body):
+        self.body = body if isinstance(body, bytes) else json.dumps(body).encode()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self, amount=-1):
+        return self.body if amount is None or amount < 0 else self.body[:amount]
+
+
+class DiscoveryTest(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(tempfile.mkdtemp())
+        patcher = mock.patch.dict(os.environ, {"HOME": str(self.home)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for name in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL",
+                     "OLLAMA_BASE_URL", "OLLAMA_HOST"):
+            os.environ.pop(name, None)
+        providers._OPENCODE_CAPABILITY_CACHE.clear()
+
+    def run_codex(self, responses, project=None):
+        script = self.home / "codex_fake.py"
+        log = self.home / "codex_requests.jsonl"
+        pidfile = self.home / "codex.pid"
+        child_pidfile = self.home / "codex.child.pid"
+        script.write_text(
+            "import json, os, subprocess, sys, time\n"
+            f"log = open({str(log)!r}, 'a', encoding='utf-8')\n"
+            f"open({str(pidfile)!r}, 'w').write(str(os.getpid()))\n"
+            f"responses = {responses!r}\n"
+            "index = 0\n"
+            "for line in sys.stdin:\n"
+            "    message = json.loads(line)\n"
+            "    log.write(json.dumps(message) + '\\n'); log.flush()\n"
+            "    if 'id' not in message:\n"
+            "        continue\n"
+            "    if index >= len(responses):\n"
+            "        break\n"
+            "    response = responses[index]; index += 1\n"
+            "    if response == 'MALFORMED':\n"
+            "        print('not json', flush=True)\n"
+            "    elif response == 'HANG':\n"
+            "        time.sleep(60)\n"
+            "    elif response == 'HANG_DESCENDANT':\n"
+            "        child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            f"        open({str(child_pidfile)!r}, 'w').write(str(child.pid))\n"
+            "        time.sleep(60)\n"
+            "    elif response == 'OVERFLOW':\n"
+            "        sys.stdout.write('x' * 4096); sys.stdout.flush()\n"
+            "        time.sleep(60)\n"
+            "    else:\n"
+            "        print(json.dumps({'jsonrpc': '2.0', 'id': message['id'], **response}), flush=True)\n"
+        )
+        real_popen = subprocess.Popen
+        calls = []
+
+        def spawn(argv, **kwargs):
+            calls.append((list(argv), dict(kwargs)))
+            return real_popen([sys.executable, str(script)], **kwargs)
+
+        with mock.patch.object(providers.subprocess, "Popen", side_effect=spawn):
+            result = discover_models("codex", project=project)
+        messages = ([json.loads(line) for line in log.read_text().splitlines()]
+                    if log.exists() else [])
+        pid = int(pidfile.read_text()) if pidfile.exists() else None
+        return result, calls, messages, pid
+
+    def test_claude_and_codex_cache_fallbacks_are_labeled_and_models_stays_compatible(self):
+        (self.home / ".claude.json").write_text(json.dumps({
+            "additionalModelCostsCache": {"claude-opus-5": {}},
+            "additionalModelOptionsCache": [{"value": "claude-fable-5-2[1m]"}],
+        }))
+        claude = discover_models("claude")
+        self.assertEqual(claude["source"], "cli-cache")
+        self.assertEqual(claude["status"], "fallback")
+        self.assertEqual(claude["upstream_freshness"], "unknown")
+        self.assertEqual(claude["ids"], ["fable", "opus", "sonnet", "haiku",
+                                         "claude-fable-5-2[1m]", "claude-opus-5"])
+        self.assertEqual(set(claude["metadata"]), set(claude["ids"]))
+        self.assertEqual(models("claude"), claude["ids"])
+
+        (self.home / ".codex").mkdir()
+        (self.home / ".codex/models_cache.json").write_text(json.dumps({"models": [
+            {"slug": "gpt-a", "visibility": "list"}, {"slug": "gpt-hidden", "visibility": "hide"}]}))
+        with mock.patch.object(providers.subprocess, "Popen", side_effect=OSError("no codex CLI")):
+            codex = discover_models("codex")
+        self.assertEqual(codex["source"], "cli-cache")
+        self.assertEqual(codex["status"], "fallback")
+        self.assertEqual(codex["ids"], ["gpt-a"])
+        self.assertIn("codex", codex["error"])
+        self.assertEqual(models("codex"), ["gpt-a"])
+
+    def test_codex_protocol_initializes_paginates_and_extracts_metadata(self):
+        project = Path(tempfile.mkdtemp())
+        result, calls, messages, _ = self.run_codex([
+            {"result": {"userAgent": "fake"}},
+            {"result": {"data": [
+                {"id": "gpt-a", "model": "gpt-a", "displayName": "GPT A", "hidden": False},
+                {"id": "gpt-hidden", "model": "gpt-hidden", "hidden": True},
+            ], "nextCursor": "page-2"}},
+            {"result": {"data": [
+                {"id": "gpt-b", "model": "gpt-b", "displayName": "GPT B", "hidden": False},
+            ], "nextCursor": None}},
+        ], project=project)
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(result["source"], "provider-protocol")
+        self.assertEqual(result["error"], "")
+        self.assertEqual(result["upstream_freshness"], "unknown")
+        self.assertEqual(result["ids"], ["gpt-a", "gpt-b"])
+        self.assertEqual(result["metadata"]["gpt-a"]["displayName"], "GPT A")
+        self.assertNotIn("gpt-hidden", result["metadata"])
+        self.assertEqual(calls[0][0], ["codex", "app-server", "--stdio"])
+        self.assertEqual(calls[0][1]["cwd"], str(project))
+        self.assertEqual([m.get("method") for m in messages],
+                         ["initialize", "initialized", "model/list", "model/list"])
+        self.assertEqual(messages[0]["id"], 1)
+        self.assertEqual(messages[1], {"jsonrpc": "2.0", "method": "initialized"})
+        self.assertEqual(messages[2]["params"], {"limit": 100, "includeHidden": False})
+        self.assertEqual(messages[3]["params"],
+                         {"limit": 100, "includeHidden": False, "cursor": "page-2"})
+
+    def test_codex_successful_empty_does_not_use_cache_and_protocol_errors_fall_back(self):
+        (self.home / ".codex").mkdir()
+        (self.home / ".codex/models_cache.json").write_text(json.dumps({"models": [
+            {"slug": "cached", "visibility": "list"}]}))
+        empty, _, _, _ = self.run_codex([
+            {"result": {}}, {"result": {"data": [], "nextCursor": None}}])
+        self.assertEqual((empty["status"], empty["ids"], empty["error"]),
+                         ("success", [], ""))
+
+        repeated, _, _, _ = self.run_codex([
+            {"result": {}},
+            {"result": {"data": [{"model": "a"}], "nextCursor": "same"}},
+            {"result": {"data": [{"model": "b"}], "nextCursor": "same"}},
+        ])
+        self.assertEqual((repeated["status"], repeated["source"], repeated["ids"]),
+                         ("fallback", "cli-cache", ["cached"]))
+        self.assertIn("repeated", repeated["error"])
+        malformed, _, _, _ = self.run_codex(["MALFORMED"])
+        self.assertEqual(malformed["status"], "fallback")
+        self.assertIn("malformed", malformed["error"])
+        rpc_error, _, _, _ = self.run_codex([
+            {"result": {}}, {"error": {"code": -32601, "message": "method not found"}}])
+        self.assertEqual(rpc_error["status"], "fallback")
+        self.assertIn("method not found", rpc_error["error"])
+
+    def test_codex_timeout_terminates_and_reaps_the_child(self):
+        with mock.patch.object(providers, "CODEX_DISCOVERY_TIMEOUT", 0.4):
+            result, _, _, pid = self.run_codex(["HANG"])
+        self.assertEqual(result["status"], "fallback")
+        self.assertIn("timed out", result["error"])
+        self.assertIsNotNone(pid)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+
+    def assert_pid_gone(self, pid):
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.02)
+        os.kill(pid, 0)  # fail the test if it is still alive
+
+    def test_codex_timeout_kills_descendants_holding_inherited_stdout_pipe(self):
+        with mock.patch.object(providers, "CODEX_DISCOVERY_TIMEOUT", 0.5):
+            started = time.monotonic()
+            result, calls, _, pid = self.run_codex(["HANG_DESCENDANT"])
+            elapsed = time.monotonic() - started
+        child_pid = int((self.home / "codex.child.pid").read_text())
+        self.assertTrue(calls[0][1].get("start_new_session"))
+        self.assertEqual(result["status"], "fallback")
+        self.assertIn("timed out", result["error"])
+        self.assertLess(elapsed, 3.0)
+        self.assert_pid_gone(pid)
+        self.assert_pid_gone(child_pid)
+
+    def test_codex_output_limit_is_enforced_while_reading(self):
+        with mock.patch.object(providers, "MAX_DISCOVERY_BYTES", 128):
+            with mock.patch.object(providers, "CODEX_DISCOVERY_TIMEOUT", 5.0):
+                started = time.monotonic()
+                result, _, _, pid = self.run_codex(["OVERFLOW"])
+                elapsed = time.monotonic() - started
+        self.assertEqual(result["status"], "fallback")
+        self.assertIn("size limit", result["error"])
+        self.assertLess(elapsed, 2.0)
+        self.assert_pid_gone(pid)
+
+    def test_deepseek_authenticated_listing_success_empty_and_failures(self):
+        bundled = list(providers.DEEPSEEK_MODELS)
+        missing = discover_models("deepseek")
+        self.assertEqual((missing["status"], missing["source"], missing["ids"]),
+                         ("fallback", "bundled", bundled))
+        self.assertIn("DEEPSEEK_API_KEY", missing["error"])
+
+        with mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": "sk-secret",
+                                          "DEEPSEEK_BASE_URL": "http://api.test/proxy/"}):
+            with mock.patch.object(providers.urllib.request, "urlopen",
+                                   return_value=FakeHttpResponse({"data": [
+                                       {"id": "deepseek-v4-pro", "owned_by": "deepseek"},
+                                       {"id": "deepseek-flash"},
+                                       {"id": "deepseek-v4-pro"},
+                                   ]})) as urlopen:
+                found = discover_models("deepseek")
+            request = urlopen.call_args[0][0]
+            self.assertEqual(request.full_url, "http://api.test/proxy/models")
+            self.assertEqual(request.get_header("Authorization"), "Bearer sk-secret")
+            self.assertEqual(urlopen.call_args[1]["timeout"], providers.DEEPSEEK_TIMEOUT)
+        self.assertEqual(found["status"], "success")
+        self.assertEqual(found["source"], "provider-protocol")
+        self.assertEqual(found["upstream_freshness"], "fresh")
+        self.assertEqual(found["ids"], ["deepseek-v4-pro", "deepseek-flash"])
+        self.assertEqual(found["metadata"]["deepseek-v4-pro"]["owned_by"], "deepseek")
+
+        with mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": "sk-secret"}):
+            with mock.patch.object(providers.urllib.request, "urlopen",
+                                   return_value=FakeHttpResponse({"data": []})):
+                empty = discover_models("deepseek")
+        self.assertEqual((empty["status"], empty["ids"], empty["error"]), ("success", [], ""))
+
+        error = urllib.error.HTTPError("http://api.test/models", 401, "Unauthorized", {}, None)
+        with mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": "sk-secret"}):
+            with mock.patch.object(providers.urllib.request, "urlopen", side_effect=error):
+                denied = discover_models("deepseek")
+            with mock.patch.object(providers.urllib.request, "urlopen",
+                                   return_value=FakeHttpResponse({"data": "bad"})):
+                malformed = discover_models("deepseek")
+        self.assertEqual((denied["status"], denied["source"], denied["ids"]),
+                         ("error", "provider-protocol", []))
+        self.assertEqual(denied["error"], "HTTP 401")
+        self.assertNotIn("sk-secret", denied["error"])
+        self.assertEqual(malformed["status"], "error")
+        self.assertEqual(malformed["ids"], [])
+        self.assertIn("malformed", malformed["error"])
+        error.close()
+        self.assertEqual(models("deepseek"), bundled)  # compatibility fallback still holds
+
+    def test_opencode_refresh_detection_output_validation_and_failures(self):
+        seen = []
+
+        def runner(argv, **kwargs):
+            seen.append((list(argv), kwargs))
+            if "--help" in argv:
+                if self.refresh_supported:
+                    return 0, b"Usage: opencode models [--refresh]", b""
+                return 0, b"Usage: opencode models", b""
+            if self.models_result is not None:
+                return self.models_result(argv)
+            return 0, self.stdout.encode(), b""
+
+        with mock.patch.object(providers.shutil, "which", return_value="/nonexistent/opencode"):
+            with mock.patch.object(providers, "_run_discovery_process", side_effect=runner):
+                self.refresh_supported = True
+                self.stdout = ("\x1b[32mdeepseek/deepseek-flash\x1b[0m\n"
+                               "INFO provider/debug line\n"
+                               "opencode models with spaces\n"
+                               "qwen/qwen4:latest\n"
+                               "deepseek/deepseek-flash\n")
+                self.models_result = None
+                refreshed = discover_models("opencode", project=self.home)
+                self.refresh_supported = False
+                cached = discover_models("opencode", project=self.home)
+                self.models_result = lambda argv: (0, b"", b"")
+                empty = discover_models("opencode")
+                self.models_result = lambda argv: (0, b"deepseek/\n", b"")
+                malformed = discover_models("opencode")
+                self.models_result = lambda argv: (2, b"", b"boom")
+                failed = discover_models("opencode")
+                self.models_result = lambda argv: (_ for _ in ()).throw(
+                    providers._DiscoveryTimeout("opencode models timed out"))
+                timed_out = discover_models("opencode")
+
+        self.assertEqual(refreshed["status"], "success")
+        self.assertEqual(refreshed["source"], "provider-protocol")
+        self.assertEqual(refreshed["upstream_freshness"], "fresh")
+        self.assertEqual(refreshed["ids"], ["deepseek/deepseek-flash", "qwen/qwen4:latest"])
+        self.assertEqual(cached["upstream_freshness"], "unknown")
+        self.assertEqual(cached["ids"], refreshed["ids"])
+        self.assertEqual(seen[1][1]["cwd"], str(self.home))
+        self.assertIn("--standalone", seen[1][0])
+        self.assertIn("--refresh", seen[1][0])
+        self.assertNotIn("--refresh", seen[3][0])
+        self.assertTrue(all(item[1]["timeout"] for item in seen))
+        self.assertEqual((empty["status"], empty["ids"], empty["error"]), ("success", [], ""))
+        self.assertEqual(malformed["status"], "error")
+        self.assertIn("malformed", malformed["error"])
+        self.assertEqual(failed["status"], "error")
+        self.assertIn("status 2", failed["error"])
+        self.assertEqual(timed_out["status"], "error")
+        self.assertIn("timed out", timed_out["error"])
+        with mock.patch.object(providers.shutil, "which", return_value=None):
+            missing = discover_models("opencode")
+        self.assertEqual((missing["status"], missing["ids"]), ("error", []))
+
+    def run_fake_opencode(self, script_body):
+        script = self.home / "opencode_fake.py"
+        script.write_text(script_body)
+        real_popen = subprocess.Popen
+        calls = []
+
+        def spawn(argv, **kwargs):
+            calls.append((list(argv), dict(kwargs)))
+            return real_popen([sys.executable, str(script), *argv[1:]], **kwargs)
+
+        providers._OPENCODE_CAPABILITY_CACHE.clear()
+        with mock.patch.object(providers.shutil, "which", return_value=str(script)):
+            with mock.patch.object(providers.subprocess, "Popen", side_effect=spawn):
+                result = discover_models("opencode", project=self.home)
+        return result, calls
+
+    def test_opencode_timeout_kills_descendants_and_ignores_inherited_pipes(self):
+        child_pidfile = self.home / "opencode.child.pid"
+        script = (
+            "import subprocess, sys, time\n"
+            "if '--help' in sys.argv:\n"
+            "    print('Usage: opencode models'); sys.exit(0)\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(5)'])\n"
+            f"open({str(child_pidfile)!r}, 'w').write(str(child.pid))\n"
+            "time.sleep(5)\n"
+        )
+        with mock.patch.object(providers, "OPENCODE_MODELS_TIMEOUT", 0.5):
+            started = time.monotonic()
+            result, calls = self.run_fake_opencode(script)
+            elapsed = time.monotonic() - started
+        child_pid = int(child_pidfile.read_text())
+        models_call = calls[-1]
+        self.assertTrue(models_call[1].get("start_new_session"))
+        self.assertEqual(result["status"], "error")
+        self.assertIn("timed out", result["error"])
+        self.assertLess(elapsed, 3.0)
+        self.assert_pid_gone(child_pid)
+
+    def test_opencode_output_limit_is_enforced_while_reading(self):
+        pidfile = self.home / "opencode.pid"
+        script = (
+            "import os, sys, time\n"
+            "if '--help' in sys.argv:\n"
+            "    print('Usage: opencode models'); sys.exit(0)\n"
+            f"open({str(pidfile)!r}, 'w').write(str(os.getpid()))\n"
+            "sys.stdout.write('deepseek/' + 'x' * 4096); sys.stdout.flush()\n"
+            "time.sleep(5)\n"
+        )
+        with mock.patch.object(providers, "MAX_DISCOVERY_BYTES", 128):
+            started = time.monotonic()
+            result, _ = self.run_fake_opencode(script)
+            elapsed = time.monotonic() - started
+        self.assertEqual(result["status"], "error")
+        self.assertIn("size limit", result["error"])
+        self.assertLess(elapsed, 2.0)
+        if pidfile.exists():
+            self.assert_pid_gone(int(pidfile.read_text()))
+
+    def test_ollama_discovery_preserves_validated_endpoint_and_empty_success(self):
+        with mock.patch.object(providers, "_ollama_tags", return_value=([], None)) as tags:
+            empty = discover_models("ollama", endpoint="http://127.0.0.1:11434/v1")
+        tags.assert_called_once_with("http://127.0.0.1:11434")
+        self.assertEqual((empty["status"], empty["source"], empty["ids"], empty["error"]),
+                         ("success", "provider-protocol", [], ""))
+        self.assertEqual(empty["upstream_freshness"], "fresh")
+
+        with mock.patch.object(providers, "_ollama_tags", return_value=(["qwen4:latest"], None)):
+            found = discover_models("ollama", endpoint="http://127.0.0.1:11434")
+        self.assertEqual((found["status"], found["ids"]), ("success", ["qwen4:latest"]))
+
+        with mock.patch.object(providers, "_ollama_tags",
+                               return_value=([], urllib.error.URLError("connection refused"))):
+            failed = discover_models("ollama", endpoint="http://127.0.0.1:11434")
+        self.assertEqual(failed["status"], "error")
+        self.assertIn("connection refused", failed["error"])
+
+        with mock.patch.object(providers, "_ollama_tags") as tags:
+            invalid = discover_models("ollama", endpoint="http://user:hunter2@127.0.0.1:11434")
+        tags.assert_not_called()
+        self.assertEqual(invalid["status"], "error")
+        self.assertIn("Invalid Ollama endpoint", invalid["error"])
+        self.assertNotIn("hunter2", invalid["error"])
+
+    def test_ollama_malformed_response_is_rejected_but_empty_models_list_succeeds(self):
+        class Opener:
+            def __init__(self, body):
+                self.body = body
+
+            def open(self, url, timeout=None):
+                return FakeHttpResponse(self.body)
+
+        with mock.patch.object(providers, "ollama_opener",
+                               return_value=Opener({"models": []})):
+            empty = discover_models("ollama", endpoint="http://127.0.0.1:11434")
+        self.assertEqual((empty["status"], empty["ids"], empty["error"]), ("success", [], ""))
+
+        with mock.patch.object(providers, "ollama_opener",
+                               return_value=Opener({"models": [{"name": "qwen4:latest"}]})):
+            found = discover_models("ollama", endpoint="http://127.0.0.1:11434")
+        self.assertEqual((found["status"], found["ids"]), ("success", ["qwen4:latest"]))
+
+        for body in ({}, {"models": "bad"}, [], {"models": [None]}, {"models": [{}]}):
+            with self.subTest(body=body):
+                with mock.patch.object(providers, "ollama_opener", return_value=Opener(body)):
+                    malformed = discover_models("ollama", endpoint="http://127.0.0.1:11434")
+                self.assertEqual((malformed["status"], malformed["ids"]), ("error", []))
+                self.assertIn("malformed", malformed["error"])
+
+    def test_unsupported_provider_is_not_a_successful_empty_catalog(self):
+        result = discover_models("demo")
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["ids"], [])
+        self.assertTrue(result["error"])
 
 
 class AccessTest(unittest.TestCase):

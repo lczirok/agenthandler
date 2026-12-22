@@ -87,8 +87,10 @@ Press **F3**, select a provider, then:
 - **L** opens a masked API key field for DeepSeek, an endpoint field for Ollama, or signs in with the other providers.
 - **R** refreshes the sign-in status (account, plan, stored keys).
 - **T** sends one tiny real prompt. This is the check that access actually works.
-- **M** picks the default model: Claude aliases, any model your OpenCode lists, or a typed
-  Codex model ID. "CLI default" lets the provider choose.
+- **M** picks the default model from the shared cached catalog: Claude aliases, any model your
+  OpenCode lists, or a typed Codex model ID. "CLI default" lets the provider choose. The Models
+  column shows whether the catalog is fresh, stale with last-good data retained, or a labeled
+  cached/bundled fallback.
 - **C** makes the provider the project coordinator.
 - **P** opens a project folder and remembers it for later launches.
 
@@ -306,6 +308,7 @@ Type `/` in the message box for a list of every command: **↑/↓** move, **Ent
 | `/autocompact TOKENS\|off` | Auto-compact when an agent's context passes TOKENS (default 150000) |
 | `/login PROVIDER [TARGET]` | Sign in, then run a test call. DeepSeek uses `/deepseek-key` and Ollama needs no login |
 | `/test [PROVIDER] [MODEL]` | Send one tiny real prompt to check access (default: the selected agent's model) |
+| `/refresh-models [PROVIDER\|all]` | Refresh the model catalog now (default: selected agent's provider; `all` = configured providers); cached last-good entries survive failures |
 | `/permissions read\|project\|full` | What agents may do in this project without asking |
 | `/skill add PATH-OR-GIT-URL` | Copy every skill found there into the library and load it here |
 | `/skill new NAME` | Create a skill in the library, open it in `$EDITOR`, load it |
@@ -339,8 +342,13 @@ Type `/` in the message box for a list of every command: **↑/↓** move, **Ent
 
 ## Data and limits
 
-Transcripts, session IDs and settings are in SQLite under `$XDG_STATE_HOME/agenthandler/`
-(default `~/.local/state/agenthandler/`). Per-project `.agenthandler.yaml` (or the older
+Transcripts, session IDs, settings and last-good model catalogs are in SQLite under
+`$XDG_STATE_HOME/agenthandler/` (default `~/.local/state/agenthandler/`). Model catalogs are
+cached per provider/endpoint/project/account scope: startup prefetch and a 60-second due check
+refresh stale entries after 24 hours, failed attempts back off at 5/15/60 minutes, and
+`/refresh-models` forces a refresh while joining any in-flight discovery. A listed model is only
+a catalog entry, not proof of subscription entitlement or that a paid inference call will succeed;
+`/test` remains the explicit paid-inference check. Per-project `.agenthandler.yaml` (or the older
 `.agenthandler.json` fallback) supplies declarative route and local Ollama client/server
 defaults; explicit SQLite settings keep precedence. The spend report currently works only with OpenCode;
 per-integration spend reporting (Claude, Codex, DeepSeek, Ollama) is planned. Billing reconciliation and subscription quota meters are not done yet.

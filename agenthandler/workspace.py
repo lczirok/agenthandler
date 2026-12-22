@@ -1,7 +1,7 @@
 """Project conversations, subprocess lifecycle, and worker handoffs."""
 
 from collections import defaultdict, deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from itertools import chain, zip_longest
 import hashlib
 import json
@@ -37,6 +37,24 @@ WORKER_NAME = re.compile(r"[a-z][a-z0-9-]{0,31}")
 FRONTIER_APPROVAL_TTL = 600  # seconds a frontier request or approval stays valid
 REPORT_PAGE = 24  # worker reports delivered per turn; the cursor advances to the last one shown
 MODEL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+-]*$")
+CLAUDE_CATALOG_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+-]*(?:\[[A-Za-z0-9._-]{1,16}\])?$")
+MODEL_REFRESH_TTL = 24 * 60 * 60  # seconds before the persisted model catalog is stale
+MODEL_RETRY_DELAYS = (5 * 60, 15 * 60, 60 * 60)  # failure backoff: 5, 15, then 60 minutes
+MODEL_CATALOG_MAX_IDS = 10000
+MODEL_CATALOG_MAX_ID_LENGTH = 256
+MODEL_CATALOG_MAX_METADATA = 1000000
+MODEL_FINGERPRINT_MAX_BYTES = 2 * 1024 * 1024
+CLAUDE_JSON_VOLATILE_KEYS = frozenset({
+    "projects", "tipsHistory", "numStartups", "startups", "lastReleaseNotesSeen",
+    "lastOnboardingVersion", "installMethod", "additionalModelCostsCache",
+    "additionalModelOptionsCache", "cachedChangelog", "changelogLastFetched",
+    "firstStartTime", "hasSeenTasksHint", "hasCompletedOnboarding", "lastPlanModeUse",
+    "history", "passesList",
+})
+ACCOUNT_IDENTITY_KEYS = frozenset({
+    "accountid", "account_id", "email", "userid", "user_id", "organizationid",
+    "organization_id", "sub", "subject",
+})
 DELEGATION = re.compile(r"```delegate\s*\n(.*?)\n```", re.DOTALL)
 APPROVALS = re.compile(r"```approvals\s*\n(.*?)\n```", re.DOTALL)
 TASKS = re.compile(r"```tasks\s*\n(.*?)\n```", re.DOTALL)
@@ -99,26 +117,78 @@ def standalone_approval_blocks(reply):
 
 
 class ModelCache(dict):
-    """Provider model futures; Ollama futures are keyed by normalized endpoint too."""
+    """Provider model futures used by tests; Ollama futures are keyed by normalized endpoint too."""
+
+    def __init__(self, on_invalidate=None, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._on_invalidate = on_invalidate
 
     def _invalidate_ollama(self):
         for key in [key for key in self if isinstance(key, tuple) and key and key[0] == "ollama"]:
             dict.__delitem__(self, key)
 
+    def _notify(self, key):
+        if self._on_invalidate and isinstance(key, str):
+            self._on_invalidate(key)
+
     def __setitem__(self, key, value):
         if key == "ollama":
             self._invalidate_ollama()
+            self._notify("ollama")
         super().__setitem__(key, value)
 
     def __delitem__(self, key):
         if key == "ollama":
             self._invalidate_ollama()
+        self._notify(key)
         super().__delitem__(key)
 
     def pop(self, key, *default):
         if key == "ollama":
             self._invalidate_ollama()
+        self._notify(key)
         return super().pop(key, *default)
+
+
+class ModelRefresh(dict):
+    """Descriptor returned by refresh_models(); also exposes the in-flight future for tests/callers."""
+
+    def result(self, timeout=None):
+        future = self.get("future")
+        return future.result(timeout=timeout) if future is not None else None
+
+    def add_done_callback(self, callback):
+        future = self.get("future")
+        if future is not None:
+            future.add_done_callback(callback)
+        else:
+            callback(self)
+
+    def done(self):
+        future = self.get("future")
+        return True if future is None else future.done()
+
+
+def sanitize_model_error(value):
+    """One-line, bounded diagnostic without raw credentials or control characters."""
+    text = str(value or "")
+    for secret in (os.environ.get("DEEPSEEK_API_KEY"),):
+        if secret and len(secret) >= 4:
+            text = text.replace(secret, "[redacted]")
+    text = re.sub(r"(?i)bearer\s+[A-Za-z0-9._~+/=-]+", "Bearer [redacted]", text)
+    text = re.sub(r"(?i)\b(api[_-]?key|authorization|token|secret|password)\b\s*[:=]\s*\S+",
+                  r"\1=[redacted]", text)
+    text = "".join(char if 32 <= ord(char) < 127 else " " for char in text)
+    text = " ".join(text.split())
+    return text[:400] or "Discovery failed"
+
+
+def _catalog_label(value, default):
+    if not isinstance(value, str):
+        return default
+    text = "".join(char for char in value if 32 <= ord(char) < 127 and char not in "`")
+    text = " ".join(text.split())
+    return text[:64] or default
 
 
 def git(cwd, *args):
@@ -193,6 +263,19 @@ class Workspace:
                 provider TEXT, model TEXT, task TEXT, reason TEXT, options TEXT,
                 status TEXT, created REAL, decided REAL, consumed REAL
             );
+            CREATE TABLE IF NOT EXISTS model_catalogs (
+                scope TEXT PRIMARY KEY,
+                ids_json TEXT,
+                metadata_json TEXT,
+                source TEXT,
+                refreshed_at REAL,
+                attempted_at REAL,
+                retry_after REAL,
+                last_error TEXT,
+                failures INTEGER DEFAULT 0,
+                upstream_freshness TEXT,
+                last_status TEXT
+            );
             INSERT OR IGNORE INTO parents(project, name, parent)
                 SELECT project, name, 'coordinator' FROM workers WHERE name != 'coordinator';
             UPDATE children SET status='error', result='AgentHandler closed while this ran.', ended=started
@@ -214,6 +297,16 @@ class Workspace:
             with self.db:
                 for name, kind in missing_usage_columns:
                     self.db.execute(f"ALTER TABLE usage ADD COLUMN {name} {kind}")
+        catalog_columns = {row[1] for row in self.db.execute("PRAGMA table_info(model_catalogs)").fetchall()}
+        missing_catalog_columns = [
+            (name, kind) for name, kind in (
+                ("failures", "INTEGER DEFAULT 0"), ("upstream_freshness", "TEXT"),
+                ("last_status", "TEXT")) if name not in catalog_columns
+        ]
+        if missing_catalog_columns:
+            with self.db:
+                for name, kind in missing_catalog_columns:
+                    self.db.execute(f"ALTER TABLE model_catalogs ADD COLUMN {name} {kind}")
         with self.db:  # queued frontier approvals and authorizations do not survive a restart
             self.db.execute(
                 "UPDATE frontier_requests SET status='invalidated', decided=COALESCE(decided, ?) "
@@ -247,7 +340,17 @@ class Workspace:
         self.stop = threading.Event()
         self.lock = threading.Lock()
         self.processes = {}
-        self._models = ModelCache()  # provider -> future with its model ids, shared with /model hints
+        self._model_lock = threading.RLock()
+        self._model_inflight = {}  # scope -> in-flight model discovery request
+        self._model_superseded = {}  # token -> invalidated request still allowed to notify watchers
+        self._model_provider_generation = {}  # provider -> bump on provider-wide invalidation
+        self._model_scope_generation = {}  # scope -> bump on scope-specific invalidation
+        self._model_in_use = {}  # scope -> (project string, provider) for the periodic due check
+        self._model_incoming = SimpleQueue()  # worker completion -> owning-thread SQLite/UI processing
+        self._model_owner = threading.current_thread()
+        self._model_salt = None
+        # Provider -> future override used by tests and legacy callers; production state lives in SQLite.
+        self._models = ModelCache(self._on_models_override_changed)
         self.context = {}  # (project, role) -> latest input-token count the CLI reported
         self.compacting = {}  # (project, role) while a /compact or auto-compact turn is running
         self.seen = {}  # (project, role) -> newest worker-report id shown in the running turn's prompt
@@ -294,13 +397,65 @@ class Workspace:
 
     @models.setter
     def models(self, value):
-        cache = ModelCache()
+        cache = ModelCache(self._on_models_override_changed)
         dict.update(cache, value)
         self._models = cache
 
+    def _supersede_model_request(self, scope):
+        request = self._model_inflight.pop(scope, None)
+        if request is not None:
+            self._model_superseded[request["token"]] = request
+
+    def _model_generation_token(self, scope, provider):
+        """Generations are tracked per provider and per scope so one provider cannot discard another's result."""
+        return (self._model_provider_generation.get(provider, 0),
+                self._model_scope_generation.get(scope, 0))
+
+    def _bump_model_generation(self, provider=None, scopes=()):
+        if provider is not None:
+            self._model_provider_generation[provider] = \
+                self._model_provider_generation.get(provider, 0) + 1
+        for scope in scopes:
+            self._model_scope_generation[scope] = self._model_scope_generation.get(scope, 0) + 1
+
+    def _on_models_override_changed(self, provider):
+        """Legacy models.pop/del override still invalidates the shared persistent catalog."""
+        if provider not in PROVIDERS:
+            return
+        self._bump_model_generation(provider=provider)
+        with self._model_lock:
+            for scope, request in list(self._model_inflight.items()):
+                if request["provider"] == provider:
+                    self._supersede_model_request(scope)
+        with self.db:
+            self.db.execute("DELETE FROM model_catalogs WHERE scope LIKE ?", (provider + ":%",))
+
     def fetch_models(self, project, provider):
-        """Submit model discovery for PROJECT; project YAML supplies the Ollama endpoint."""
-        return self.pool.submit(providers.models, provider, None, project)
+        """Submit model discovery for PROJECT; project YAML supplies the Ollama endpoint.
+
+        This is the asynchronous provider submission seam: tests patch it with a Future, and
+        production workers call providers.discover_models without touching SQLite.
+        """
+        return self.pool.submit(self._discover_models_sync, project, provider)
+
+    def _discover_models_sync(self, project, provider):
+        """Worker-thread discovery only: call the provider interface and return its raw result."""
+        discover = getattr(providers, "discover_models", None)
+        if callable(discover):
+            return discover(provider, None, project)
+        # Compatibility while providers.py has not adopted discover_models yet.
+        ids = providers.models(provider, None, project)
+        ids = list(ids) if isinstance(ids, (list, tuple)) else []
+        if provider == "deepseek" and not os.environ.get("DEEPSEEK_API_KEY"):
+            return {"ids": ids, "metadata": {}, "source": "bundled", "status": "fallback",
+                    "error": "No DeepSeek API key; showing bundled models",
+                    "upstream_freshness": "unknown"}
+        if provider in ("claude", "codex"):
+            return {"ids": ids, "metadata": {}, "source": "cli-cache", "status": "fallback",
+                    "error": f"Using the {provider} CLI model cache",
+                    "upstream_freshness": "unknown"}
+        return {"ids": ids, "metadata": {}, "source": "provider-protocol", "status": "success",
+                "error": "", "upstream_freshness": "unknown"}
 
     def _ollama_model_key(self, project):
         endpoint, error = self.ollama_endpoint(project)
@@ -323,27 +478,747 @@ class Workspace:
         watched.append(when_done)
         future.add_done_callback(when_done)
 
-    def model_list(self, provider, when_done=None, project=None):
-        """Known model ids, or [] while unknown. The first call fetches it in the background."""
+    def _model_scope_salt(self):
+        if self._model_salt is None:
+            self._model_salt = self.setting("", "model_scope_salt")
+            if not self._model_salt:
+                self._model_salt = os.urandom(16).hex()
+                self.save_setting("", "model_scope_salt", self._model_salt)
+        return self._model_salt
+
+    def _model_endpoint(self, project, provider):
         if provider == "ollama":
-            future = self.models.get("ollama")  # explicit test/app override
-            if future is None:
-                key = self._ollama_model_key(project)
-                future = self.models.get(key)
-                if future is None:
-                    if self.demo:
-                        return []
-                    future = self.models[key] = self.fetch_models(project, provider)
-            self._watch_model(future, when_done)
-            return future.result() if future.done() and not future.exception() else []
-        future = self.models.get(provider)
-        if future is None:
-            if self.demo:
-                return []
-            future = self.models[provider] = self.fetch_models(project, provider)
-            if when_done:
-                future.add_done_callback(when_done)
-        return future.result() if future.done() and not future.exception() else []
+            url, error = self.ollama_endpoint(project)
+            return url if not error else f"error:{error}"
+        if provider == "deepseek":
+            url = (os.environ.get("DEEPSEEK_BASE_URL") or self.setting("", "deepseek_url")
+                   or providers.DEEPSEEK_BASE_URL)
+            return url.rstrip("/")
+        return ""
+
+    def _model_salted_digest(self, *parts):
+        digest = hashlib.sha256()
+        digest.update(self._model_scope_salt().encode())
+        for part in parts:
+            digest.update(b"\0")
+            if isinstance(part, str):
+                part = part.encode()
+            digest.update(part)
+        return digest.hexdigest()[:32]
+
+    @staticmethod
+    def _model_bounded_read(path):
+        try:
+            with open(Path(path), "rb") as handle:
+                return handle.read(MODEL_FINGERPRINT_MAX_BYTES + 1)
+        except OSError:
+            return None
+
+    def _model_file_fingerprint(self, path):
+        raw = self._model_bounded_read(path)
+        if raw is None:
+            return None
+        if len(raw) > MODEL_FINGERPRINT_MAX_BYTES:
+            try:
+                stat = Path(path).stat()
+                return self._model_salted_digest("oversize", str(stat.st_size), str(stat.st_mtime_ns))
+            except OSError:
+                return self._model_salted_digest("oversize", str(len(raw)))
+        return self._model_salted_digest("file", raw)
+
+    def _model_claude_json_fingerprint(self, path):
+        """Salted digest of nonvolatile .claude.json config/account fields, without storing contents."""
+        raw = self._model_bounded_read(path)
+        if raw is None:
+            return None
+        if len(raw) > MODEL_FINGERPRINT_MAX_BYTES:
+            return self._model_file_fingerprint(path)
+        try:
+            data = json.loads(raw)
+        except (ValueError, UnicodeDecodeError):
+            return self._model_salted_digest("claude-json-raw", raw)
+        if isinstance(data, dict):
+            stable = {key: value for key, value in data.items()
+                      if key not in CLAUDE_JSON_VOLATILE_KEYS}
+            try:
+                raw = json.dumps(stable, sort_keys=True, ensure_ascii=True,
+                                 separators=(",", ":")).encode()
+            except (TypeError, ValueError):
+                pass
+        return self._model_salted_digest("claude-json", raw)
+
+    def _model_account_json_fingerprint(self, path, identity_keys):
+        """Prefer stable nonsecret account IDs; otherwise a salted credential-generation digest."""
+        raw = self._model_bounded_read(path)
+        if raw is None:
+            return None
+        if len(raw) > MODEL_FINGERPRINT_MAX_BYTES:
+            return self._model_file_fingerprint(path)
+        try:
+            data = json.loads(raw)
+        except (ValueError, UnicodeDecodeError):
+            data = None
+        picked = {}
+
+        def walk(node, prefix, depth):
+            if not isinstance(node, dict) or depth > 2:
+                return
+            for key, value in node.items():
+                lower = str(key).lower().replace("-", "_")
+                name = prefix + str(key)
+                if lower in identity_keys and isinstance(value, (str, int, float, bool)):
+                    if len(str(value)) <= 256:
+                        picked[name] = value
+                elif isinstance(value, dict):
+                    walk(value, name + ".", depth + 1)
+
+        walk(data, "", 0)
+        if picked:
+            encoded = json.dumps(picked, sort_keys=True, ensure_ascii=True,
+                                 separators=(",", ":")).encode()
+            return self._model_salted_digest("account", encoded)
+        return self._model_salted_digest("credential", raw)
+
+    def _model_native_cli_fingerprint(self, project, provider):
+        """Effective native CLI config and account identity as salted hashes (never raw secrets)."""
+        if provider not in ("claude", "codex", "opencode"):
+            return {}
+        root = Path(project) if project else None
+        home = Path.home()
+        result = {"paths": [], "files": {}}
+
+        def add_files(entries):
+            for label, path, kind in entries:
+                path = Path(path)
+                result["paths"].append(f"{label}={path}")
+                if kind == "claude-json":
+                    digest = self._model_claude_json_fingerprint(path)
+                elif kind == "account":
+                    digest = self._model_account_json_fingerprint(path, ACCOUNT_IDENTITY_KEYS)
+                else:
+                    digest = self._model_file_fingerprint(path)
+                if digest is not None:
+                    result["files"][label] = digest
+
+        if provider == "claude":
+            configured = os.environ.get("CLAUDE_CONFIG_DIR")
+            base = Path(configured).expanduser() if configured else home
+            entries = [
+                ("claude.json", base / ".claude.json", "claude-json"),
+                ("settings", base / "settings.json", "file"),
+                ("settings.local", base / "settings.local.json", "file"),
+                ("claude.settings", base / ".claude" / "settings.json", "file"),
+                ("claude.settings.local", base / ".claude" / "settings.local.json", "file"),
+                ("credentials", base / ".credentials.json", "file"),
+                ("claude.credentials", base / ".claude" / ".credentials.json", "file"),
+            ]
+            if root:
+                entries += [
+                    ("project.settings", root / ".claude" / "settings.json", "file"),
+                    ("project.settings.local", root / ".claude" / "settings.local.json", "file"),
+                ]
+            add_files(entries)
+            result["config_home"] = str(base)
+        elif provider == "codex":
+            configured = os.environ.get("CODEX_HOME")
+            base = Path(configured).expanduser() if configured else home / ".codex"
+            entries = [
+                ("config.toml", base / "config.toml", "file"),
+                ("config.json", base / "config.json", "file"),
+                ("auth.json", base / "auth.json", "account"),
+                ("credentials.json", base / "credentials.json", "file"),
+            ]
+            if root:
+                entries.append(("project.config.toml", root / ".codex" / "config.toml", "file"))
+            add_files(entries)
+            result["config_home"] = str(base)
+        else:  # opencode
+            config_base = Path(os.environ.get("XDG_CONFIG_HOME") or (home / ".config")).expanduser()
+            data_base = Path(os.environ.get("XDG_DATA_HOME") or (home / ".local" / "share")).expanduser()
+            entries = []
+            explicit = os.environ.get("OPENCODE_CONFIG")
+            if explicit:
+                entries.append(("env.config", Path(explicit).expanduser(), "file"))
+            config_dir_env = os.environ.get("OPENCODE_CONFIG_DIR")
+            if config_dir_env:
+                config_dir = Path(config_dir_env).expanduser()
+                entries += [
+                    ("env.config.json", config_dir / "opencode.json", "file"),
+                    ("env.config.jsonc", config_dir / "opencode.jsonc", "file"),
+                ]
+            config_dir = config_base / "opencode"
+            entries += [
+                ("config.json", config_dir / "opencode.json", "file"),
+                ("config.jsonc", config_dir / "opencode.jsonc", "file"),
+                ("config.legacy.json", config_dir / "config.json", "file"),
+                ("auth.json", data_base / "opencode" / "auth.json", "account"),
+            ]
+            if root:
+                entries += [
+                    ("project.config.json", root / "opencode.json", "file"),
+                    ("project.config.jsonc", root / "opencode.jsonc", "file"),
+                    ("project.opencode.config.json", root / ".opencode" / "opencode.json", "file"),
+                ]
+            add_files(entries)
+            content = os.environ.get("OPENCODE_CONFIG_CONTENT")
+            if content:
+                result["files"]["env.content"] = self._model_salted_digest("env-content", content)
+            result["config_home"] = str(config_base)
+            result["data_home"] = str(data_base)
+        return result
+
+    def _model_account_marker(self, provider):
+        generation = self.setting("", f"model_auth_generation:{provider}") or "0"
+        if provider == "deepseek":
+            key = os.environ.get("DEEPSEEK_API_KEY") or self.setting("", "deepseek_key")
+            if key:
+                marker = hashlib.sha256((self._model_scope_salt() + ":" + key).encode()).hexdigest()
+            else:
+                marker = "no-key"
+            return f"key:{marker}:gen:{generation}"
+        if provider == "claude":
+            home = os.environ.get("CLAUDE_CONFIG_DIR") or str(Path.home())
+            return f"home:{home}:gen:{generation}"
+        if provider == "codex":
+            home = os.environ.get("CODEX_HOME") or str(Path.home() / ".codex")
+            return f"home:{home}:gen:{generation}"
+        if provider == "opencode":
+            config_home = (os.environ.get("OPENCODE_CONFIG") or os.environ.get("XDG_CONFIG_HOME")
+                           or str(Path.home() / ".config"))
+            data_home = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local/share")
+            return f"config:{config_home}:data:{data_home}:gen:{generation}"
+        return f"gen:{generation}"
+
+    def _model_config_digest(self, project):
+        path = config.project_config_path(project) if project else None
+        if path is None:
+            return "none"
+        try:
+            return hashlib.sha256(path.read_bytes()).hexdigest()[:24]
+        except OSError:
+            return "unreadable"
+
+    def model_scope(self, project, provider):
+        """Stable cache scope: provider, effective endpoint, project config and account marker."""
+        endpoint = self._model_endpoint(project, provider)
+        if provider == "ollama":
+            # Ollama catalogs are endpoint-scoped: projects sharing a normalized endpoint share
+            # the in-flight request/cache, while a different server or project default separates them.
+            try:
+                model = config.project_model(project, provider) if project else ""
+            except (OSError, ValueError):
+                model = ""
+            project_path = ""
+            config_digest = f"endpoint={endpoint}|model={model}"
+        else:
+            project_path = str(Path(project).resolve()) if project else ""
+            config_digest = self._model_config_digest(project)
+        payload = {
+            "provider": provider,
+            "project": project_path,
+            "endpoint": endpoint,
+            "config": config_digest,
+            "account": self._model_account_marker(provider),
+            "native": self._model_native_cli_fingerprint(project, provider),
+        }
+        digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"))
+                                .encode()).hexdigest()
+        return f"{provider}:{digest[:32]}"
+
+    def _model_normalize(self, provider, raw):
+        """Validate a discovery result (or a legacy list override) into the typed contract."""
+        if isinstance(raw, (list, tuple)):
+            raw = {"ids": list(raw), "metadata": {}, "source": "provider-protocol",
+                   "status": "success", "error": "", "upstream_freshness": "unknown"}
+        if not isinstance(raw, dict):
+            raise ValueError("Malformed model discovery result")
+        ids_raw = raw.get("ids", [])
+        metadata = raw.get("metadata", {})
+        status = raw.get("status", "success")
+        source = _catalog_label(raw.get("source", "provider-protocol"), "provider-protocol")
+        error = raw.get("error", "")
+        freshness = _catalog_label(raw.get("upstream_freshness", "unknown"), "unknown")
+        if not isinstance(ids_raw, list):
+            raise ValueError("Malformed model catalog: ids must be a list")
+        if not isinstance(metadata, dict):
+            raise ValueError("Malformed model catalog metadata")
+        if status not in ("success", "error", "fallback"):
+            raise ValueError(f"Unsupported discovery status {status!r}")
+        if status == "error":
+            return {"ids": [], "metadata": {}, "source": source, "status": "error",
+                    "error": sanitize_model_error(error), "upstream_freshness": freshness}
+        if status == "success" and source in ("cli-cache", "bundled"):
+            status = "fallback"
+            error = error or f"Using {source} fallback catalog"
+        if len(ids_raw) > MODEL_CATALOG_MAX_IDS:
+            raise ValueError("Model catalog has too many ids")
+        pattern = CLAUDE_CATALOG_ID if provider == "claude" else MODEL_ID
+        ids, seen = [], set()
+        for item in ids_raw:
+            if (not isinstance(item, str) or not item or len(item) > MODEL_CATALOG_MAX_ID_LENGTH
+                    or not pattern.fullmatch(item)):
+                raise ValueError("Malformed model id in catalog")
+            if item in seen:
+                raise ValueError("Duplicate model id in catalog")
+            seen.add(item)
+            ids.append(item)
+        try:
+            encoded = json.dumps(metadata, ensure_ascii=True, separators=(",", ":"))
+        except (TypeError, ValueError) as problem:
+            raise ValueError("Malformed model metadata") from problem
+        if len(encoded) > MODEL_CATALOG_MAX_METADATA:
+            raise ValueError("Model metadata is too large")
+        return {"ids": ids, "metadata": metadata, "source": source, "status": status,
+                "error": sanitize_model_error(error) if error else "",
+                "upstream_freshness": freshness}
+
+    @staticmethod
+    def _model_json(value, default):
+        try:
+            decoded = json.loads(value) if value else default
+        except (TypeError, ValueError):
+            return default
+        return decoded if isinstance(decoded, type(default)) else default
+
+    def _model_row(self, scope):
+        row = self.db.execute(
+            "SELECT scope, ids_json, metadata_json, source, refreshed_at, attempted_at, retry_after, "
+            "last_error, failures, upstream_freshness, last_status FROM model_catalogs WHERE scope=?",
+            (scope,)).fetchone()
+        if not row:
+            return None
+        keys = ("scope", "ids_json", "metadata_json", "source", "refreshed_at", "attempted_at",
+                "retry_after", "last_error", "failures", "upstream_freshness", "last_status")
+        data = dict(zip(keys, row))
+        ids = self._model_json(data["ids_json"], [])
+        metadata = self._model_json(data["metadata_json"], {})
+        data["ids"] = [item for item in ids if isinstance(item, str)]
+        data["metadata"] = metadata
+        try:
+            data["failures"] = int(data["failures"] or 0)
+        except (TypeError, ValueError):
+            data["failures"] = 0
+        return data
+
+    def _write_model_row(self, scope, data):
+        with self.db:
+            self.db.execute(
+                "INSERT OR REPLACE INTO model_catalogs(scope, ids_json, metadata_json, source, refreshed_at, "
+                "attempted_at, retry_after, last_error, failures, upstream_freshness, last_status) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (scope, data.get("ids_json"), data.get("metadata_json"), data.get("source", ""),
+                 data.get("refreshed_at"), data.get("attempted_at"), data.get("retry_after"),
+                 data.get("last_error", ""), int(data.get("failures") or 0),
+                 data.get("upstream_freshness", "unknown"), data.get("last_status", "")))
+
+    @staticmethod
+    def _model_retry_delay(failures):
+        index = min(max(int(failures or 1), 1) - 1, len(MODEL_RETRY_DELAYS) - 1)
+        return MODEL_RETRY_DELAYS[index]
+
+    def _model_age(self, row, now):
+        refreshed = row.get("refreshed_at") if row else None
+        if refreshed is None:
+            return None
+        age = now - refreshed
+        return 0.0 if age < 0 else age  # clock moved backward: do not treat the catalog as stale
+
+    def _model_due(self, row, now):
+        if row is None:
+            return True
+        refreshed = row.get("refreshed_at")
+        retry_after = row.get("retry_after")
+        last_status = row.get("last_status")
+        if refreshed is None:
+            return not (retry_after is not None and now < retry_after)
+        if last_status in ("error", "fallback") and retry_after is not None:
+            return now >= retry_after
+        age = self._model_age(row, now)
+        return age >= MODEL_REFRESH_TTL
+
+    def _model_add_watcher(self, request, when_done):
+        if when_done is None:
+            return
+        for existing in request["watchers"]:
+            if existing is when_done or existing == when_done:
+                return
+        request["watchers"].append(when_done)
+
+    def _model_future_done(self, scope, token, future):
+        """Provider callbacks enqueue for main-thread SQLite/UI work; a main-thread completion drains now."""
+        try:
+            outcome = ("ok", future.result())
+        except Exception as error:
+            outcome = ("error", sanitize_model_error(f"{type(error).__name__}: {error}"))
+        self._model_incoming.put((scope, token, outcome))
+        if threading.current_thread() is self._model_owner:
+            self._drain_model_completions()
+
+    def _complete_model_request(self, scope, token, outcome):
+        with self._model_lock:
+            request = self._model_inflight.get(scope)
+            if request is None or request["token"] != token:
+                request = self._model_superseded.pop(token, None)
+                if request is None:
+                    return False
+            else:
+                del self._model_inflight[scope]
+        if request["generation"] == self._model_generation_token(scope, request["provider"]):
+            self._apply_model_result(request, outcome)
+        for callback in list(request["watchers"]):
+            try:
+                callback(request["future"])
+            except TypeError:
+                try:
+                    callback()
+                except Exception:
+                    pass
+            except Exception:
+                pass
+        return True
+
+    def _drain_model_completions(self):
+        """Process completed discovery futures on the owning thread (SQLite + watcher callbacks)."""
+        processed = False
+        while True:
+            try:
+                scope, token, outcome = self._model_incoming.get_nowait()
+            except Empty:
+                break
+            if self._complete_model_request(scope, token, outcome):
+                processed = True
+        with self._model_lock:
+            pending = [(scope, request) for scope, request in self._model_inflight.items()
+                       if request["future"].done()]
+            pending += [(request["scope"], request) for request in self._model_superseded.values()
+                        if request["future"].done()]
+        for scope, request in pending:
+            token = request["token"]
+            if request is not self._model_inflight.get(scope) and \
+                    request is not self._model_superseded.get(token):
+                continue
+            try:
+                outcome = ("ok", request["future"].result())
+            except Exception as error:
+                outcome = ("error", sanitize_model_error(f"{type(error).__name__}: {error}"))
+            if self._complete_model_request(scope, token, outcome):
+                processed = True
+        return processed
+
+    def _apply_model_result(self, request, outcome):
+        scope, provider = request["scope"], request["provider"]
+        old = self._model_row(scope) or {}
+        now = time.time()
+        if outcome[0] == "error":
+            normalized = {"ids": [], "metadata": {}, "source": old.get("source", ""),
+                          "status": "error", "error": sanitize_model_error(outcome[1]),
+                          "upstream_freshness": old.get("upstream_freshness") or "unknown"}
+        else:
+            try:
+                normalized = self._model_normalize(provider, outcome[1])
+            except ValueError as error:
+                normalized = {"ids": [], "metadata": {}, "source": old.get("source", ""),
+                              "status": "error", "error": sanitize_model_error(str(error)),
+                              "upstream_freshness": old.get("upstream_freshness") or "unknown"}
+        if normalized["status"] == "success":
+            data = {
+                "ids_json": json.dumps(normalized["ids"], ensure_ascii=True, separators=(",", ":")),
+                "metadata_json": json.dumps(normalized["metadata"], ensure_ascii=True, separators=(",", ":")),
+                "source": normalized["source"],
+                "refreshed_at": now,
+                "attempted_at": now,
+                "retry_after": None,
+                "last_error": "",
+                "failures": 0,
+                "upstream_freshness": normalized["upstream_freshness"],
+                "last_status": "success",
+            }
+        else:
+            failures = int(old.get("failures") or 0) + 1
+            is_fallback = normalized["status"] == "fallback"
+            has_last_good = old.get("refreshed_at") is not None
+            if has_last_good:
+                ids_json = old.get("ids_json")
+                metadata_json = old.get("metadata_json") or "{}"
+                source = old.get("source") or ""
+                refreshed_at = old.get("refreshed_at")
+                upstream = old.get("upstream_freshness") or "unknown"
+            elif is_fallback:
+                ids_json = json.dumps(normalized["ids"], ensure_ascii=True, separators=(",", ":"))
+                metadata_json = json.dumps(normalized["metadata"], ensure_ascii=True, separators=(",", ":"))
+                source = normalized["source"]
+                refreshed_at = None
+                upstream = normalized["upstream_freshness"] or "unknown"
+            else:
+                ids_json = old.get("ids_json")
+                metadata_json = old.get("metadata_json") or "{}"
+                source = old.get("source") or ""
+                refreshed_at = old.get("refreshed_at")
+                upstream = old.get("upstream_freshness") or normalized["upstream_freshness"] or "unknown"
+            data = {
+                "ids_json": ids_json,
+                "metadata_json": metadata_json,
+                "source": source,
+                "refreshed_at": refreshed_at,
+                "attempted_at": now,
+                "retry_after": now + self._model_retry_delay(failures),
+                "last_error": normalized["error"] or ("Fallback catalog used" if is_fallback
+                                                      else "Discovery failed"),
+                "failures": failures,
+                "upstream_freshness": upstream,
+                "last_status": normalized["status"],
+            }
+        self._write_model_row(scope, data)
+
+    def model_catalog_status(self, project, provider):
+        """Cached catalog plus refresh/fallback/error state for one project/provider scope."""
+        self._drain_model_completions()
+        scope = self.model_scope(project, provider)
+        row = self._model_row(scope)
+        with self._model_lock:
+            refreshing = scope in self._model_inflight
+        now = time.time()
+        age = self._model_age(row, now)
+        refreshed = row.get("refreshed_at") if row else None
+        ids = list(row["ids"]) if row else []
+        metadata = row["metadata"] if row else {}
+        source = row.get("source") or "" if row else ""
+        if row is None:
+            status = "refreshing" if refreshing else "unavailable"
+        elif refreshed is None:
+            status = "fallback" if (ids or source) else "unavailable"
+        elif age >= MODEL_REFRESH_TTL:
+            status = "stale"
+        else:
+            status = "fresh"
+        return {
+            "provider": provider,
+            "scope": scope,
+            "ids": ids,
+            "metadata": metadata,
+            "source": source,
+            "status": status,
+            "refreshed_at": refreshed,
+            "attempted_at": row.get("attempted_at") if row else None,
+            "retry_after": row.get("retry_after") if row else None,
+            "last_error": row.get("last_error") or "" if row else "",
+            "last_status": row.get("last_status") or "" if row else "",
+            "failures": row.get("failures", 0) if row else 0,
+            "upstream_freshness": (row.get("upstream_freshness") or "unknown") if row else "unknown",
+            "age": age,
+            "stale": refreshed is not None and age >= MODEL_REFRESH_TTL,
+            "last_good": refreshed is not None,
+            "available": refreshed is not None or bool(ids),
+            "refreshing": refreshing,
+        }
+
+    def refresh_models(self, project, provider=None, force=False, when_done=None):
+        """Schedule (or join) model discovery for PROVIDER, or every provider when None/'all'."""
+        self._drain_model_completions()
+        if provider is None or provider == "all" or isinstance(provider, (list, tuple)):
+            names = list(PROVIDERS) if provider in (None, "all") else list(provider)
+            return [self.refresh_models(project, name, force=force) for name in names]
+        if provider not in PROVIDERS:
+            raise ValueError(f"Unknown provider {provider!r}")
+        scope = self.model_scope(project, provider)
+        self._model_in_use[scope] = (str(project), provider)
+        with self._model_lock:
+            existing = self._model_inflight.get(scope)
+            if existing is not None:
+                self._model_add_watcher(existing, when_done)
+                return ModelRefresh(provider=provider, scope=scope, started=False, joined=True,
+                                    status="already-running", future=existing["future"])
+        row = self._model_row(scope)
+        if not force and not self._model_due(row, time.time()):
+            return ModelRefresh(provider=provider, scope=scope, started=False, joined=False,
+                                status="cached", future=None)
+        if self.demo:
+            return ModelRefresh(provider=provider, scope=scope, started=False, joined=False,
+                                status="skipped", reason="demo mode", future=None)
+        token = uuid.uuid4().hex
+        try:
+            future = self.fetch_models(project, provider)
+        except Exception as error:
+            future = Future()
+            future.set_exception(error)
+        request = {"scope": scope, "token": token, "provider": provider, "project": project,
+                   "generation": self._model_generation_token(scope, provider),
+                   "future": future, "watchers": []}
+        self._model_add_watcher(request, when_done)
+        with self._model_lock:
+            existing = self._model_inflight.get(scope)
+            if existing is not None:
+                self._model_add_watcher(existing, when_done)
+                return ModelRefresh(provider=provider, scope=scope, started=False, joined=True,
+                                    status="already-running", future=existing["future"])
+            self._model_inflight[scope] = request
+        future.add_done_callback(lambda done, s=scope, t=token: self._model_future_done(s, t, done))
+        return ModelRefresh(provider=provider, scope=scope, started=True, joined=False,
+                            status="started", future=future)
+
+    def refresh_due_models(self):
+        """Refresh only in-use scopes whose 24-hour TTL or failure backoff is due."""
+        if self._closed:
+            return []
+        self._drain_model_completions()
+        results = []
+        now = time.time()
+        for scope, (project_text, provider) in list(self._model_in_use.items()):
+            project = Path(project_text)
+            try:
+                current_scope = self.model_scope(project, provider)
+            except (OSError, ValueError):
+                continue
+            if current_scope != scope:
+                # Account or config changed outside invalidate_models(): move the active scope,
+                # reject any late result from the old scope, and discover the replacement below.
+                with self._model_lock:
+                    if self._model_in_use.get(scope) == (project_text, provider):
+                        self._model_in_use.pop(scope, None)
+                    self._model_in_use[current_scope] = (project_text, provider)
+                    self._bump_model_generation(scopes=(scope,))
+                    self._supersede_model_request(scope)
+                with self.db:
+                    self.db.execute("DELETE FROM model_catalogs WHERE scope=?", (scope,))
+                scope = current_scope
+            with self._model_lock:
+                if scope in self._model_inflight:
+                    continue
+            row = self._model_row(scope)
+            if not self._model_due(row, now):
+                continue
+            result = self.refresh_models(project, provider, force=False)
+            if result.get("started"):
+                results.append(result)
+        return results
+
+    def configured_providers(self, project):
+        """Providers configured for this project, in a stable order, for /refresh-models all."""
+        found = []
+        def add(provider):
+            if provider in PROVIDERS and provider not in found:
+                found.append(provider)
+        for role in self.agents(project):
+            try:
+                add(self.configured_route(project, role)[0])
+            except (OSError, ValueError):
+                pass
+        for provider in PROVIDERS:
+            if self.setting(project, f"model:{provider}"):
+                add(provider)
+        coder = self.setting("", "coder").split()
+        if coder:
+            add(coder[0])
+        for provider in PROVIDERS:
+            try:
+                if config.project_model(project, provider):
+                    add(provider)
+            except (OSError, ValueError):
+                pass
+        return found or [self.configured_route(project, "coordinator")[0]]
+
+    def invalidate_models(self, project=None, provider=None, auth=False):
+        """Drop affected persistent catalogs and supersede in-flight results before re-discovery."""
+        names = [provider] if provider in PROVIDERS else list(PROVIDERS)
+        old_scopes = {name: self.model_scope(project, name) for name in names} if project is not None else {}
+        with self._model_lock:
+            active = [(scope, info[0], info[1]) for scope, info in self._model_in_use.items()
+                      if info[1] in names]
+        if auth:
+            for name in names:
+                try:
+                    generation = int(self.setting("", f"model_auth_generation:{name}") or "0")
+                except (TypeError, ValueError):
+                    generation = 0
+                self.save_setting("", f"model_auth_generation:{name}", str(generation + 1))
+        new_scopes = {name: self.model_scope(project, name) for name in names} if project is not None else {}
+        old_set, new_set = set(old_scopes.values()), set(new_scopes.values())
+        replacements = []
+        for scope, project_text, active_provider in active:
+            try:
+                replacement = self.model_scope(Path(project_text), active_provider)
+            except (OSError, ValueError):
+                replacement = scope
+            if replacement != scope:
+                replacements.append((scope, project_text, active_provider, replacement))
+        affected = old_set | new_set | {item[0] for item in replacements}
+        if project is None:
+            for name in names:
+                self._bump_model_generation(provider=name)
+        else:
+            self._bump_model_generation(scopes=affected)
+        with self._model_lock:
+            for scope, request in list(self._model_inflight.items()):
+                if request["provider"] not in names:
+                    continue
+                if project is None or scope in affected:
+                    # Superseded requests may still notify their watchers when they finish, but
+                    # their generation is ignored on write so they cannot overwrite the new scope.
+                    self._supersede_model_request(scope)
+            for scope, project_text, active_provider, replacement in replacements:
+                self._model_in_use.pop(scope, None)
+                self._model_in_use[replacement] = (project_text, active_provider)
+        with self.db:
+            if project is not None:
+                for scope in affected:
+                    self.db.execute("DELETE FROM model_catalogs WHERE scope=?", (scope,))
+            else:
+                for name in names:
+                    self.db.execute("DELETE FROM model_catalogs WHERE scope LIKE ?", (name + ":%",))
+        if not self.demo:
+            for scope, project_text, active_provider, replacement in replacements:
+                # The active provider now points at a new scope; start its discovery instead of
+                # leaving the replacement unscoped until the next periodic check.
+                try:
+                    self.refresh_models(Path(project_text), active_provider, force=False)
+                except (OSError, ValueError):
+                    pass
+
+    def _future_ids(self, future):
+        if not future.done():
+            return []
+        try:
+            value = future.result()
+        except Exception:
+            return []
+        if isinstance(value, dict):
+            ids = value.get("ids", [])
+        elif isinstance(value, (list, tuple)):
+            ids = value
+        else:
+            ids = []
+        return [item for item in ids if isinstance(item, str)] if isinstance(ids, (list, tuple)) else []
+
+    def model_list(self, provider, when_done=None, project=None):
+        """Known model ids, or [] while unknown. Cached results return immediately; refresh is async."""
+        self._drain_model_completions()
+        if provider == "ollama":
+            override = self.models.get("ollama")  # explicit test/app override
+            if override is None:
+                override = self.models.get(self._ollama_model_key(project))
+            if override is not None:
+                self._watch_model(override, when_done)
+                return self._future_ids(override)
+        else:
+            override = self.models.get(provider)
+            if override is not None:
+                self._watch_model(override, when_done)
+                return self._future_ids(override)
+        if self.demo:
+            return []
+        scope = self.model_scope(project, provider)
+        self._model_in_use[scope] = (str(project), provider)
+        row = self._model_row(scope)
+        if row is None or self._model_due(row, time.time()):
+            self.refresh_models(project, provider, force=False, when_done=when_done)
+        elif when_done is not None:
+            with self._model_lock:
+                existing = self._model_inflight.get(scope)
+            if existing is not None:
+                self._model_add_watcher(existing, when_done)
+        self._drain_model_completions()
+        row = self._model_row(scope)
+        return list(row["ids"]) if row else []
 
     def preferred_models(self, project, provider, limit):
         """Up to LIMIT known ids: ones this project uses, Claude's aliases, then a mix of every vendor/ prefix."""
@@ -634,6 +1509,9 @@ class Workspace:
                     raise ValueError(f"{worker}'s route changed")
                 self._check_frontier_reuse_options(project, worker, item)
             elif worker in self._known_names(project):
+                if self.setting(project, f"closed:{worker}") or not self._is_live_agent(project, worker):
+                    raise ValueError(
+                        f"worker {worker} was closed; a fresh provider route is required to create it again")
                 raise ValueError(f"worker name {worker} is already in use")
         except ValueError as error:
             stale = str(error)
@@ -643,7 +1521,9 @@ class Workspace:
         if not existing:
             try:
                 self._prepare_launch(project, worker, item)
-                self.add_workers(project, [(worker, provider, model)], parent="coordinator")
+                assigned = self.add_workers(project, [(worker, provider, model)], parent="coordinator")
+                if assigned:
+                    worker = assigned[0]
                 self._set_parent(project, worker, "coordinator")
             except (ValueError, OSError, subprocess.SubprocessError) as error:
                 self._invalidate_frontier_requests(project, worker=worker, statuses=("pending",))
@@ -798,6 +1678,43 @@ class Workspace:
         names.update(row[0][len("closed:"):] for row in self.db.execute(
             "SELECT name FROM settings WHERE project=? AND name LIKE 'closed:%'", (str(project),)))
         return names
+
+    def _pending_worker_names(self, project):
+        """Worker names still waiting in project-scoped pending approval requests."""
+        return {row[0] for row in self.db.execute(
+            "SELECT DISTINCT worker FROM approvals WHERE project=? AND status='pending'",
+            (str(project),))}
+
+    def _worker_name_taken(self, project, name, reserved=None):
+        if name == "coordinator":
+            return True
+        if reserved and name in reserved:
+            return True
+        if name in self._pending_worker_names(project):
+            return True
+        if self.setting(project, f"closed:{name}"):
+            return True
+        return name in self._known_names(project)
+
+    def _allocate_worker_name(self, project, name, reserved=None):
+        """NAME when fresh, else the first unused -2/-3... suffix within the 32-char limit."""
+        if not self._worker_name_taken(project, name, reserved):
+            return name
+        taken = self._known_names(project) | self._pending_worker_names(project)
+        if reserved:
+            taken |= set(reserved)
+        taken.add("coordinator")
+        number = 2
+        while True:
+            suffix = f"-{number}"
+            room = 32 - len(suffix)
+            stem = name[:room].rstrip("-") if room > 0 else ""
+            candidate = (stem or name[:1]) + suffix
+            if (len(candidate) <= 32 and WORKER_NAME.fullmatch(candidate)
+                    and candidate not in taken
+                    and not self.setting(project, f"closed:{candidate}")):
+                return candidate
+            number += 1
 
     def _is_live_agent(self, project, name):
         """Coordinator, or a worker that still exists and has not been closed."""
@@ -1826,6 +2743,7 @@ class Workspace:
             self.incoming.put((key, "done", None))
 
     def update(self):
+        self._drain_model_completions()
         while True:
             try:
                 key, kind, value = self.incoming.get_nowait()
@@ -2028,20 +2946,40 @@ class Workspace:
     def add_workers(self, project, workers, parent="coordinator"):
         workers = list(workers)
         if not workers:
-            return
+            return []
         key = str(project)
-        names = list(dict.fromkeys(name for name, _, _ in workers))
+        live = {row[0] for row in self.db.execute(
+            "SELECT name FROM workers WHERE project=?", (key,))}
+        assigned, fresh = [], {}
+        planned = [name for name, _, _ in workers]
+        reserved = self._pending_worker_names(project)
+        for name, provider, model in workers:
+            if name in live:
+                assigned_name = name
+            elif name in fresh:
+                assigned_name = fresh[name]
+            else:
+                # Reserve every other planned name so a collision allocated earlier in the batch
+                # cannot steal a fresh name that appears later in the same batch.
+                unavailable = reserved | {other for other in planned if other != name}
+                assigned_name = self._allocate_worker_name(project, name, unavailable)
+                if assigned_name == name:
+                    fresh[name] = name
+            reserved.add(assigned_name)
+            assigned.append((assigned_name, provider, model))
+        names = list(dict.fromkeys(name for name, _, _ in assigned))
         marks = ", ".join("?" for _ in names)
         existing = {row[0] for row in self.db.execute(
             f"SELECT name FROM workers WHERE project=? AND name IN ({marks})", (key, *names))}
         with self.db:
             self.db.executemany("DELETE FROM settings WHERE project=? AND name=?",
-                                ((key, f"closed:{name}") for name, _, _ in workers))
+                                ((key, f"closed:{name}") for name in names))
             self.db.executemany("INSERT OR IGNORE INTO workers VALUES (?, ?, ?, ?)",
-                                ((key, name, provider, model) for name, provider, model in workers))
+                                ((key, name, provider, model) for name, provider, model in assigned))
             self.db.executemany(
                 "INSERT OR REPLACE INTO parents(project, name, parent) VALUES (?, ?, ?)",
                 ((key, name, parent) for name in names if name not in existing))
+        return [name for name, _, _ in assigned]
 
     def _prepare_launch(self, project, name, item):
         """Validate and apply filesystem options (worktree/repo) before starting a worker."""
@@ -2078,18 +3016,25 @@ class Workspace:
             if actual_model != model:
                 raise ValueError(f"{name}'s route changed; request a fresh approval")
         elif name in self._known_names(project):
+            if self.setting(project, f"closed:{name}") or not self._is_live_agent(project, name):
+                raise ValueError(
+                    f"worker {name} was closed; a fresh provider route is required to create it again")
             raise ValueError(f"worker name {name} is already in use; choose a new name")
 
-    def _launch_job(self, project, job, requester, new=False):
+    def _launch_job(self, project, job, requester, new=False, requested_name=None):
         """Create/bind and start one worker job for REQUESTER after revalidating the relationship."""
         name, provider, model, task, item = job
         self._validate_launch_target(project, requester, name, provider, model, not new)
         self._prepare_launch(project, name, item)
-        self.add_workers(project, [(name, provider, model)], parent=requester)
+        assigned = self.add_workers(project, [(name, provider, model)], parent=requester)
+        if assigned:
+            name = assigned[0]
         if new:
             self._set_parent(project, name, requester)
+        note = (f" (requested {encode_untrusted(requested_name)} was closed; assigned "
+                f"{encode_untrusted(name)})" if requested_name and requested_name != name else "")
         self.add(project, requester, "Delegated",
-                 f"{name} ({provider}): task={encode_untrusted(task)}")
+                 f"{name} ({provider}): task={encode_untrusted(task)}{note}")
         author = "Coordinator" if requester == "coordinator" else requester.capitalize()
         self.submit(project, name, task, author)
 
@@ -2107,11 +3052,18 @@ class Workspace:
                     raise ValueError("Expected a list")
                 routes = {name: self.configured_route(project, name) for name in self.agents(project)[1:]}
                 known = self._known_names(project)
+                planned_names = {
+                    item["worker"] for item in tasks
+                    if isinstance(item, dict) and isinstance(item.get("worker"), str)
+                    and WORKER_NAME.fullmatch(item["worker"]) and item["worker"] != "coordinator"
+                }
+                reserved_names = self._pending_worker_names(project)
                 jobs = []
                 for item in tasks:
                     if not isinstance(item, dict):
                         raise ValueError("Expected a worker object")
-                    name, task = item.get("worker"), item.get("task")
+                    requested_name, task = item.get("worker"), item.get("task")
+                    name = requested_name
                     if (not isinstance(name, str) or not WORKER_NAME.fullmatch(name)
                             or name == "coordinator" or not isinstance(task, str) or not task.strip()):
                         raise ValueError("Expected a valid worker name and a nonempty task")
@@ -2123,6 +3075,7 @@ class Workspace:
                                       if "model" in item else "")
                     existing = name in routes
                     frontier_reason = ""
+                    collision = False
                     if existing:
                         if self.parent_of(project, name) != requester:
                             raise ValueError(
@@ -2145,8 +3098,12 @@ class Workspace:
                         elif provider not in providers.CHAT_ONLY_PROVIDERS:
                             model = self.checked_model(project, provider, model)
                     else:
-                        if name in known:
-                            raise ValueError(f"worker name {name} is already in use; choose a new name")
+                        collision = (name in known or name in reserved_names
+                                     or bool(self.setting(project, f"closed:{name}")))
+                        if collision and "provider" not in item:
+                            raise ValueError(
+                                f"worker {name} was closed; a fresh provider route is required to create it "
+                                "again. Include provider (and model) in the request or choose a new name.")
                         provider = item.get("provider")
                         if provider not in PROVIDERS:
                             raise ValueError(f"Choose {', '.join(PROVIDERS)} for {name}")
@@ -2172,8 +3129,6 @@ class Workspace:
                                     raise ValueError(f"{error} {reason_error}".strip()) from reason_error
                             else:
                                 model = self.checked_model(project, provider, model)
-                        if not frontier_reason:
-                            routes[name] = provider, model
                     if item.get("isolation", "worktree") != "worktree":
                         raise ValueError(f'isolation must be "worktree" for {name}')
                     requires = item.get("requires")
@@ -2191,7 +3146,16 @@ class Workspace:
                         )
                     if not existing and "repo" in item and (not isinstance(item["repo"], str) or not item["repo"]):
                         raise ValueError("repo must be a nonempty relative path")
-                    jobs.append((name, provider, model, task, item, existing, frontier_reason))
+                    if not existing:
+                        if collision:
+                            unavailable = reserved_names | (planned_names - {name})
+                            name = self._allocate_worker_name(project, name, unavailable)
+                            reserved_names.add(name)
+                            known.add(name)
+                        routes[name] = provider, model
+                        if frontier_reason:
+                            reserved_names.add(name)
+                    jobs.append((name, provider, model, task, item, existing, frontier_reason, requested_name))
             except (ValueError, OSError, AttributeError) as error:
                 self.add(project, requester, "Error", f"Invalid delegation: {error}")
                 continue
@@ -2202,24 +3166,26 @@ class Workspace:
                          f"Invalid delegation: branch owner {owner or 'is'} is not available")
                 continue
             if direct:
-                for name, provider, model, task, item, existing, frontier_reason in jobs:
+                for name, provider, model, task, item, existing, frontier_reason, requested_name in jobs:
                     try:
                         if frontier_reason:
                             self._request_frontier(project, requester, name, provider, model,
                                                    task, item, existing)
                         else:
                             self._launch_job(project, (name, provider, model, task, item), requester,
-                                             new=not existing)
+                                             new=not existing, requested_name=requested_name)
                     except (ValueError, OSError, subprocess.SubprocessError) as error:
                         self.add(project, requester, "Error", f"{name} not started: {error}")
                 continue
             # Every deeper delegated turn (new or existing child) needs a fresh owner approval.
             pending_by_owner = defaultdict(list)
-            for name, provider, model, task, item, existing, frontier_reason in jobs:
+            for name, provider, model, task, item, existing, frontier_reason, requested_name in jobs:
                 try:
                     self._validate_launch_target(project, requester, name, provider, model, existing)
                     options = {key: item[key] for key in ("isolation", "repo", "requires") if key in item}
                     options["_existing"] = existing
+                    if requested_name and requested_name != name:
+                        options["_requested_worker"] = requested_name
                     with self.db:
                         cursor = self.db.execute(
                             "INSERT INTO approvals(project, requester, owner, worker, status, task, provider, "
@@ -2227,9 +3193,11 @@ class Workspace:
                             (str(project), requester, owner, name, task, provider, model,
                              json.dumps(options), time.time()))
                     request_id = cursor.lastrowid
+                    note = (f" (requested {encode_untrusted(requested_name)} was closed; assigned {name})"
+                            if requested_name and requested_name != name else "")
                     self.add(project, requester, "Delegated",
                              f"{name} ({provider}): task={encode_untrusted(task)} "
-                             f"(pending approval #{request_id} from {owner})")
+                             f"(pending approval #{request_id} from {owner}){note}")
                     pending_by_owner[owner].append((request_id, name, provider, model, task))
                 except (ValueError, OSError) as error:
                     self.add(project, requester, "Error", f"{name} not started: {error}")

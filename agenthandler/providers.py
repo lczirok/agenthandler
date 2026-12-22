@@ -3,13 +3,17 @@
 import http.client
 import json
 import os
+import queue
 from itertools import product
 from pathlib import Path
 import re
+import selectors
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -204,12 +208,16 @@ def _ollama_tags(base):
             http.client.HTTPException) as error:
         return [], error
     entries = data.get("models") if isinstance(data, dict) else None
+    if not isinstance(entries, list):
+        return [], _DiscoveryError("Ollama /api/tags returned a malformed response")
     tags = []
-    for entry in entries if isinstance(entries, list) else []:
+    for entry in entries:
         if not isinstance(entry, dict):
-            continue
+            return [], _DiscoveryError("Ollama /api/tags returned a malformed model entry")
         tag = entry.get("name") or entry.get("model")
-        if isinstance(tag, str) and tag and tag not in tags:
+        if not isinstance(tag, str) or not tag:
+            return [], _DiscoveryError("Ollama /api/tags returned a malformed model entry")
+        if tag not in tags:
             tags.append(tag)
     return tags, None
 
@@ -313,6 +321,549 @@ def connection_status(provider, cwd):
     return output.splitlines()[0] if result.returncode == 0 and output else "Signed-in status unavailable"
 
 
+# Read-only provider model discovery. Catalog membership is a picker hint, never launch authorization:
+# agent_model_kind()/agent_model_error() above remain the only policy for starting a model.
+DISCOVERY_SUCCESS = "success"
+DISCOVERY_ERROR = "error"
+DISCOVERY_FALLBACK = "fallback"
+DEEPSEEK_TIMEOUT = 15.0
+CODEX_DISCOVERY_TIMEOUT = 15.0
+CODEX_PAGE_LIMIT = 100
+CODEX_MAX_PAGES = 100
+OPENCODE_HELP_TIMEOUT = 10.0
+OPENCODE_MODELS_TIMEOUT = 30.0
+MAX_DISCOVERY_MODELS = 5000
+MAX_DISCOVERY_BYTES = 4 * 1024 * 1024
+ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+OPENCODE_MODEL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._:/@+-]*$")
+_OPENCODE_CAPABILITY_CACHE = {}
+
+
+class _DiscoveryError(Exception):
+    """A provider discovery protocol or validation failure."""
+
+
+class _DiscoveryTimeout(_DiscoveryError):
+    """A provider discovery subprocess exceeded its deadline."""
+
+
+class _DiscoveryOverflow(_DiscoveryError):
+    """A provider discovery subprocess exceeded the output limit."""
+
+
+def _strip_ansi(text):
+    return ANSI_ESCAPE.sub("", text or "")
+
+
+def _safe_diagnostic(value, secret=None):
+    """A short, value-free diagnostic safe to keep or show."""
+    if isinstance(value, urllib.error.HTTPError):
+        text = f"HTTP {value.code}"
+    else:
+        text = str(value or "")
+    if secret:
+        text = text.replace(secret, "[redacted]")
+    text = " ".join(text.split())
+    text = "".join(char for char in text if char.isprintable())
+    return text[:200] or "model discovery failed"
+
+
+def _model_result(ids, metadata=None, *, source, status, error="", upstream_freshness="unknown"):
+    ids = list(ids)
+    meta = metadata if isinstance(metadata, dict) else {}
+    clean = {}
+    for model in ids:
+        entry = meta.get(model)
+        clean[model] = dict(entry) if isinstance(entry, dict) else {}
+    return {"ids": ids, "metadata": clean, "source": source, "status": status,
+            "error": error, "upstream_freshness": upstream_freshness}
+
+
+def _valid_model_id(value):
+    return (isinstance(value, str) and 0 < len(value) <= 200 and value == value.strip()
+            and AGENT_MODEL_ID.fullmatch(value) is not None)
+
+
+def _valid_opencode_model_id(value):
+    return (isinstance(value, str) and 0 < len(value) <= 200 and value == value.strip()
+            and OPENCODE_MODEL_ID.fullmatch(value) is not None)
+
+
+def _claude_cache_models():
+    # Aliases track the latest version; full IDs come from the CLI's own cache in ~/.claude.json.
+    config_path = Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home())) / ".claude.json"
+    try:
+        data = json.loads(config_path.read_text())
+        versions = sorted(data.get("additionalModelCostsCache") or {}, reverse=True)
+        extras = [option["value"] for option in data.get("additionalModelOptionsCache") or []
+                  if isinstance(option, dict) and option.get("value")]
+    except (OSError, ValueError, AttributeError, TypeError):
+        versions, extras = [], []
+    return list(dict.fromkeys(["fable", "opus", "sonnet", "haiku", *extras, *versions]))
+
+
+def _codex_cache_models():
+    # The list Codex's own /model picker shows, cached by the CLI.
+    cache = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")) / "models_cache.json"
+    try:
+        entries = json.loads(cache.read_text()).get("models", [])
+    except (OSError, ValueError, AttributeError, TypeError):
+        return []
+    if not isinstance(entries, list):
+        return []
+    return [entry["slug"] for entry in entries
+            if isinstance(entry, dict) and entry.get("slug") and entry.get("visibility", "list") == "list"]
+
+
+def _deepseek_error_reason(error, secret):
+    if isinstance(error, urllib.error.HTTPError):
+        return f"HTTP {error.code}"
+    reason = getattr(error, "reason", error)
+    if isinstance(reason, TimeoutError) or isinstance(error, TimeoutError):
+        return "request timed out"
+    return _safe_diagnostic(reason, secret)
+
+
+def _deepseek_discovery(endpoint=None):
+    key = os.environ.get("DEEPSEEK_API_KEY")
+    fallback = list(DEEPSEEK_MODELS)
+    if not isinstance(key, str) or not key.strip():
+        return _model_result(fallback, source="bundled", status=DISCOVERY_FALLBACK,
+                             error="DEEPSEEK_API_KEY is not set")
+    key = key.strip()
+    base = (endpoint or os.environ.get("DEEPSEEK_BASE_URL") or DEEPSEEK_BASE_URL).rstrip("/")
+    if not base:
+        base = DEEPSEEK_BASE_URL
+    request = urllib.request.Request(base + "/models", headers={"Authorization": "Bearer " + key})
+    try:
+        with urllib.request.urlopen(request, timeout=DEEPSEEK_TIMEOUT) as response:
+            raw = response.read(MAX_DISCOVERY_BYTES + 1)
+    except (OSError, ValueError, TypeError, urllib.error.URLError, http.client.HTTPException) as error:
+        return _model_result([], source="provider-protocol", status=DISCOVERY_ERROR,
+                             error=_deepseek_error_reason(error, key))
+    if len(raw) > MAX_DISCOVERY_BYTES:
+        return _model_result([], source="provider-protocol", status=DISCOVERY_ERROR,
+                             error="DeepSeek /models response exceeded the size limit")
+    try:
+        data = json.loads(raw)
+    except (ValueError, UnicodeDecodeError):
+        return _model_result([], source="provider-protocol", status=DISCOVERY_ERROR,
+                             error="DeepSeek /models returned malformed JSON")
+    entries = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(entries, list):
+        return _model_result([], source="provider-protocol", status=DISCOVERY_ERROR,
+                             error="DeepSeek /models returned a malformed response")
+    if len(entries) > MAX_DISCOVERY_MODELS:
+        return _model_result([], source="provider-protocol", status=DISCOVERY_ERROR,
+                             error="DeepSeek /models returned too many models")
+    ids, metadata = [], {}
+    for entry in entries:
+        if not isinstance(entry, dict) or not _valid_model_id(entry.get("id")):
+            return _model_result([], source="provider-protocol", status=DISCOVERY_ERROR,
+                                 error="DeepSeek /models returned a malformed model entry")
+        model = entry["id"]
+        if model in metadata:
+            continue
+        ids.append(model)
+        metadata[model] = {name: entry[name] for name in ("object", "owned_by", "created")
+                           if name in entry and isinstance(entry[name], (str, int, float, bool))}
+    return _model_result(ids, metadata, source="provider-protocol", status=DISCOVERY_SUCCESS,
+                         upstream_freshness="fresh")
+
+
+def _ollama_discovery_result(project=None, endpoint=None):
+    info = ollama_discovery(project, endpoint)
+    if info["config_error"]:
+        return _model_result([], source="provider-protocol", status=DISCOVERY_ERROR,
+                             error=_safe_diagnostic(info["error"]))
+    if info["error"]:
+        return _model_result([], source="provider-protocol", status=DISCOVERY_ERROR,
+                             error=_ollama_error_reason(info["error"]))
+    return _model_result(info["tags"], source="provider-protocol", status=DISCOVERY_SUCCESS,
+                         upstream_freshness="fresh")
+
+
+def _claude_discovery():
+    # Initialization-only Claude discovery still needs a verified, restriction-preserving adapter;
+    # until then the CLI cache remains a clearly labeled fallback.
+    return _model_result(_claude_cache_models(), source="cli-cache", status=DISCOVERY_FALLBACK)
+
+
+def _signal_process_group(process, sig):
+    try:
+        os.killpg(process.pid, sig)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            process.send_signal(sig)
+        except (ProcessLookupError, OSError):
+            pass
+
+
+def _terminate_process(process, grace=2.0):
+    """Stop a discovery child and its process group, then reap it without reading its pipes."""
+    if process.stdin is not None:
+        try:
+            process.stdin.close()
+        except (OSError, ValueError):
+            pass
+    _signal_process_group(process, signal.SIGTERM)
+    try:
+        process.wait(timeout=grace)
+    except Exception:
+        pass
+    # Kill descendants too, even when the direct child already exited on SIGTERM.
+    _signal_process_group(process, signal.SIGKILL)
+    try:
+        process.wait(timeout=grace)
+    except Exception:
+        pass
+    for stream in (process.stdout, process.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except (OSError, ValueError):
+                pass
+
+
+def _run_discovery_process(argv, *, cwd=None, timeout, max_bytes, combine_stderr=False, label="discovery"):
+    """Run a discovery command in its own process group with bounded output and time.
+
+    Returns (returncode, stdout_bytes, stderr_bytes). Output is limited while it is read,
+    and a timeout terminates the whole process group without waiting for inherited pipes.
+    """
+    try:
+        process = subprocess.Popen(
+            argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT if combine_stderr else subprocess.PIPE,
+            start_new_session=True, bufsize=0)
+    except OSError as error:
+        raise _DiscoveryError(_safe_diagnostic(error)) from error
+    try:
+        return _collect_discovery_output(process, timeout, max_bytes, label)
+    finally:
+        _terminate_process(process)
+
+
+def _collect_discovery_output(process, timeout, max_bytes, label):
+    streams = {}
+    for name, stream in (("stdout", process.stdout), ("stderr", process.stderr)):
+        if stream is None:
+            continue
+        fd = stream.fileno()
+        try:
+            os.set_blocking(fd, False)
+        except (OSError, ValueError):
+            pass
+        streams[fd] = name
+    selector = selectors.DefaultSelector()
+    for fd in streams:
+        selector.register(fd, selectors.EVENT_READ)
+    buffers = {"stdout": bytearray(), "stderr": bytearray()}
+    total = 0
+    deadline = time.monotonic() + timeout
+    try:
+        while selector.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise _DiscoveryTimeout(f"{label} timed out")
+            finished = process.poll() is not None
+            events = selector.select(0 if finished else min(remaining, 0.05))
+            if not events:
+                if finished:
+                    break
+                continue
+            for key, _ in events:
+                fd = key.fd
+                try:
+                    chunk = os.read(fd, 65536)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    try:
+                        selector.unregister(fd)
+                    except KeyError:
+                        pass
+                    continue
+                if not chunk:
+                    try:
+                        selector.unregister(fd)
+                    except KeyError:
+                        pass
+                    continue
+                total += len(chunk)
+                if total > max_bytes:
+                    raise _DiscoveryOverflow(f"{label} output exceeded the size limit")
+                buffers[streams[fd]].extend(chunk)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise _DiscoveryTimeout(f"{label} timed out")
+        try:
+            returncode = process.wait(timeout=remaining)
+        except subprocess.TimeoutExpired as error:
+            raise _DiscoveryTimeout(f"{label} timed out") from error
+        return returncode, bytes(buffers["stdout"]), bytes(buffers["stderr"])
+    finally:
+        selector.close()
+
+
+def _codex_protocol(project=None):
+    cwd = str(project) if project is not None else None
+    try:
+        process = subprocess.Popen(["codex", "app-server", "--stdio"], cwd=cwd,
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.DEVNULL, start_new_session=True, bufsize=0)
+    except OSError as error:
+        raise _DiscoveryError(_safe_diagnostic(error)) from error
+    lines = queue.Queue()
+    overflow = threading.Event()
+
+    def pump():
+        total = 0
+        pending = bytearray()
+        try:
+            stream = process.stdout
+            if stream is None:
+                return
+            while True:
+                chunk = stream.read(65536)
+                if not chunk:
+                    break
+                if isinstance(chunk, str):
+                    chunk = chunk.encode("utf-8", "replace")
+                total += len(chunk)
+                if total > MAX_DISCOVERY_BYTES:
+                    overflow.set()
+                    break
+                pending.extend(chunk)
+                while True:
+                    newline = pending.find(b"\n")
+                    if newline < 0:
+                        break
+                    line = bytes(pending[:newline + 1])
+                    del pending[:newline + 1]
+                    lines.put(line.decode("utf-8", "replace"))
+            if pending and not overflow.is_set():
+                lines.put(bytes(pending).decode("utf-8", "replace"))
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+        finally:
+            lines.put(None)
+
+    threading.Thread(target=pump, name="codex-model-discovery", daemon=True).start()
+    deadline = time.monotonic() + CODEX_DISCOVERY_TIMEOUT
+
+    def send(message):
+        if process.stdin is None:
+            raise _DiscoveryError("Codex app-server has no input stream")
+        try:
+            process.stdin.write((json.dumps(message) + "\n").encode("utf-8"))
+            process.stdin.flush()
+        except (OSError, ValueError, AttributeError) as error:
+            raise _DiscoveryError(_safe_diagnostic(error)) from error
+
+    def receive():
+        while True:
+            if overflow.is_set():
+                raise _DiscoveryError("Codex app-server output exceeded the size limit")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise _DiscoveryError("Codex app-server timed out")
+            try:
+                line = lines.get(timeout=remaining)
+            except queue.Empty as error:
+                raise _DiscoveryError("Codex app-server timed out") from error
+            if line is None:
+                if overflow.is_set():
+                    raise _DiscoveryError("Codex app-server output exceeded the size limit")
+                raise _DiscoveryError("Codex app-server closed its output")
+            if not line.strip():
+                continue
+            try:
+                message = json.loads(line)
+            except ValueError as error:
+                raise _DiscoveryError("Codex app-server returned malformed JSON") from error
+            if not isinstance(message, dict):
+                raise _DiscoveryError("Codex app-server returned a malformed message")
+            return message
+
+    def request(request_id, method, params):
+        send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
+        while True:
+            message = receive()
+            if message.get("id") != request_id:
+                continue
+            if "error" in message:
+                detail = message.get("error")
+                if isinstance(detail, dict):
+                    detail = detail.get("message") or detail.get("code") or "protocol error"
+                raise _DiscoveryError(f"Codex app-server {method} failed: {_safe_diagnostic(detail)}")
+            if "result" not in message:
+                raise _DiscoveryError(f"Codex app-server {method} returned a malformed response")
+            return message["result"]
+
+    try:
+        initialized = request(1, "initialize", {"clientInfo": {"name": "agenthandler", "version": "0.1"}})
+        if not isinstance(initialized, dict):
+            raise _DiscoveryError("Codex app-server initialize returned a malformed result")
+        send({"jsonrpc": "2.0", "method": "initialized"})
+        ids, metadata, seen = [], {}, set()
+        seen_cursors, cursor = set(), None
+        request_id, pages = 2, 0
+        while True:
+            pages += 1
+            if pages > CODEX_MAX_PAGES:
+                raise _DiscoveryError("Codex model/list pagination exceeded the page limit")
+            params = {"limit": CODEX_PAGE_LIMIT, "includeHidden": False}
+            if cursor is not None:
+                params["cursor"] = cursor
+            result = request(request_id, "model/list", params)
+            request_id += 1
+            if not isinstance(result, dict) or not isinstance(result.get("data"), list):
+                raise _DiscoveryError("Codex model/list returned a malformed response")
+            data = result["data"]
+            if len(ids) + len(data) > MAX_DISCOVERY_MODELS:
+                raise _DiscoveryError("Codex model/list returned too many models")
+            for entry in data:
+                if not isinstance(entry, dict):
+                    raise _DiscoveryError("Codex model/list returned a malformed model entry")
+                if entry.get("hidden") is True or entry.get("visibility") == "hide":
+                    continue
+                model = entry.get("model")
+                if not _valid_model_id(model):
+                    raise _DiscoveryError("Codex model/list returned a malformed model id")
+                if model in seen:
+                    continue
+                seen.add(model)
+                ids.append(model)
+                metadata[model] = {name: entry[name] for name in (
+                    "displayName", "description", "hidden", "isDefault", "defaultReasoningEffort",
+                    "supportedReasoningEfforts", "inputModalities", "modelSpecialty") if name in entry}
+            next_cursor = result.get("nextCursor")
+            if next_cursor is None or next_cursor == "":
+                break
+            if not isinstance(next_cursor, str):
+                raise _DiscoveryError("Codex model/list returned a malformed cursor")
+            if next_cursor in seen_cursors:
+                raise _DiscoveryError("Codex model/list repeated a pagination cursor")
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
+        return ids, metadata
+    finally:
+        _terminate_process(process)
+
+
+def _codex_discovery(project=None):
+    try:
+        ids, metadata = _codex_protocol(project)
+    except Exception as error:
+        message = error if isinstance(error, _DiscoveryError) else _safe_diagnostic(error)
+        return _model_result(_codex_cache_models(), source="cli-cache", status=DISCOVERY_FALLBACK,
+                             error=_safe_diagnostic(str(message)))
+    return _model_result(ids, metadata, source="provider-protocol", status=DISCOVERY_SUCCESS,
+                         upstream_freshness="unknown")
+
+
+def _opencode_supports_refresh(project=None):
+    exe = shutil.which("opencode")
+    if not exe:
+        return False
+    try:
+        stat = os.stat(exe)
+        signature = (stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        signature = None
+    key = (exe, signature, id(subprocess.Popen))
+    if signature is not None and key in _OPENCODE_CAPABILITY_CACHE:
+        return _OPENCODE_CAPABILITY_CACHE[key]
+    cwd = str(project) if project is not None else None
+    try:
+        returncode, stdout, _ = _run_discovery_process(
+            ["opencode", "--standalone", "models", "--help"], cwd=cwd,
+            timeout=OPENCODE_HELP_TIMEOUT, max_bytes=MAX_DISCOVERY_BYTES,
+            combine_stderr=True, label="opencode models --help")
+        output = _strip_ansi(stdout.decode("utf-8", "replace"))
+        supported = (returncode == 0
+                     and re.search(r"(?<![\w-])--refresh(?![\w-])", output) is not None)
+    except (_DiscoveryError, ValueError):
+        supported = False
+    if signature is not None:
+        if len(_OPENCODE_CAPABILITY_CACHE) >= 64:
+            _OPENCODE_CAPABILITY_CACHE.clear()
+        _OPENCODE_CAPABILITY_CACHE[key] = supported
+    return supported
+
+
+def _parse_opencode_models(output):
+    ids, seen = [], set()
+    for raw in _strip_ansi(output or "").splitlines():
+        line = raw.strip()
+        if not line or any(char.isspace() for char in line):
+            continue
+        if "/" not in line:
+            continue
+        if not _valid_opencode_model_id(line):
+            raise _DiscoveryError("opencode models returned a malformed model id")
+        if line in seen:
+            continue
+        seen.add(line)
+        ids.append(line)
+        if len(ids) > MAX_DISCOVERY_MODELS:
+            raise _DiscoveryError("opencode models returned too many models")
+    return ids
+
+
+def _opencode_discovery(project=None):
+    if not shutil.which("opencode"):
+        return _model_result([], source="provider-protocol", status=DISCOVERY_ERROR,
+                             error="opencode CLI is not installed")
+    refresh = _opencode_supports_refresh(project)
+    args = ["opencode", "--standalone", "models"]
+    if refresh:
+        args.append("--refresh")
+    cwd = str(project) if project is not None else None
+    try:
+        returncode, stdout, _ = _run_discovery_process(
+            args, cwd=cwd, timeout=OPENCODE_MODELS_TIMEOUT, max_bytes=MAX_DISCOVERY_BYTES,
+            label="opencode models")
+    except _DiscoveryError as error:
+        return _model_result([], source="provider-protocol", status=DISCOVERY_ERROR,
+                             error=_safe_diagnostic(str(error)))
+    if returncode != 0:
+        return _model_result([], source="provider-protocol", status=DISCOVERY_ERROR,
+                             error=f"opencode models exited with status {returncode}")
+    try:
+        ids = _parse_opencode_models(stdout.decode("utf-8", "replace"))
+    except _DiscoveryError as error:
+        return _model_result([], source="provider-protocol", status=DISCOVERY_ERROR,
+                             error=_safe_diagnostic(str(error)))
+    return _model_result(ids, source="provider-protocol", status=DISCOVERY_SUCCESS,
+                         upstream_freshness="fresh" if refresh else "unknown")
+
+
+def discover_models(provider, endpoint=None, project=None):
+    """Structured, read-only model catalog discovery for PROVIDER.
+
+    Returns IDs, metadata, source, status, error and upstream freshness. A successful empty
+    catalog has status 'success' and ids [], distinct from an error or labeled fallback.
+    """
+    try:
+        if provider == "ollama":
+            return _ollama_discovery_result(project, endpoint)
+        if provider == "deepseek":
+            return _deepseek_discovery(endpoint)
+        if provider == "claude":
+            return _claude_discovery()
+        if provider == "codex":
+            return _codex_discovery(project)
+        if provider == "opencode":
+            return _opencode_discovery(project)
+    except Exception as error:
+        return _model_result([], source="provider-protocol", status=DISCOVERY_ERROR,
+                             error=_safe_diagnostic(error))
+    return _model_result([], source="", status=DISCOVERY_ERROR,
+                         error=f"Unsupported provider {provider!r} for model discovery")
+
+
 def models(provider, endpoint=None, project=None):
     """Known model IDs for the picker; empty means type one in."""
     if provider == "ollama":
@@ -331,24 +882,9 @@ def models(provider, endpoint=None, project=None):
         except (OSError, ValueError, KeyError, TypeError, urllib.error.URLError):
             return list(DEEPSEEK_MODELS)
     if provider == "claude":
-        # Aliases track the latest version; the full IDs come from the CLI's own cache in ~/.claude.json.
-        config = Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home())) / ".claude.json"
-        try:
-            data = json.loads(config.read_text())
-            versions = sorted(data.get("additionalModelCostsCache") or {}, reverse=True)
-            extras = [option["value"] for option in data.get("additionalModelOptionsCache") or []
-                      if isinstance(option, dict) and option.get("value")]
-        except (OSError, ValueError, AttributeError, TypeError):
-            versions, extras = [], []
-        return list(dict.fromkeys(["fable", "opus", "sonnet", "haiku", *extras, *versions]))
-    if provider == "codex":  # the list Codex's own /model picker shows, cached by the CLI
-        cache = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")) / "models_cache.json"
-        try:
-            entries = json.loads(cache.read_text()).get("models", [])
-        except (OSError, ValueError, AttributeError):
-            return []
-        return [entry["slug"] for entry in entries
-                if isinstance(entry, dict) and entry.get("slug") and entry.get("visibility", "list") == "list"]
+        return _claude_cache_models()
+    if provider == "codex":
+        return _codex_cache_models()
     if provider == "opencode" and shutil.which("opencode"):
         try:
             result = subprocess.run(["opencode", "models"], capture_output=True, text=True, timeout=30,

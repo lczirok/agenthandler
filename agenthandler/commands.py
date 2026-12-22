@@ -38,6 +38,7 @@ COMMANDS = {
     "usage": ("/usage [today|7d|all]", "local token usage summary grouped by provider and model"),
     "interrupt": ("/interrupt", "stop the selected agent's current turn"),
     "frontier": ("/frontier approve|reject ID", "user-only decision on one pending frontier-model launch"),
+    "refresh-models": ("/refresh-models [PROVIDER|all]", "refresh the model catalog (24h auto; cached last-good kept)"),
 }
 REQUIRED = {"merge": 1, "new": 1, "rename": 2, "model": 1, "provider": 1, "default": 1, "login": 1, "skill": 2,
             "remember": 1, "clean": 1, "frontier": 2}
@@ -79,6 +80,8 @@ def options(app, head, done):
         return [("default", "CLI default"), *((model, "") for model in app.model_list(provider))]
     if head == "usage" and not done:
         return [("today", "since local midnight"), ("7d", "last seven days"), ("all", "all recorded calls")]
+    if head == "refresh-models" and not done:
+        return [(name, "") for name in (*PROVIDERS, "all")]
     if head == "skill" and not done:
         return list(SKILL_ACTIONS.items())
     if head == "skill" and len(done) == 1 and done[0] in ("load", "off"):
@@ -116,6 +119,8 @@ def ready(text):
         return len(args) == 1 and args[0] in ACCESS
     if head == "usage":
         return len(args) <= 1 and (not args or args[0] in USAGE_PERIODS)
+    if head == "refresh-models":
+        return len(args) <= 1 and (not args or args[0] in (*PROVIDERS, "all"))
     if head == "skill":
         return len(args) == 2 and args[0] in SKILL_ACTIONS
     if head == "frontier":
@@ -141,6 +146,138 @@ def _ollama_endpoint_report(workspace, project=None):
     return f"Ollama endpoint: {label}."
 
 
+def _format_model_age(seconds):
+    if seconds is None:
+        return "never"
+    seconds = int(max(0, seconds))
+    if seconds < 60:
+        return "just now"
+    if seconds < 3600:
+        return f"{seconds // 60}m ago"
+    if seconds < 86400:
+        return f"{seconds // 3600}h ago"
+    return f"{seconds // 86400}d ago"
+
+
+def model_catalog_summary(workspace, project, provider):
+    """Per-provider refresh/fallback status line for settings and command reports."""
+    status = workspace.model_catalog_status(project, provider)
+    count = len(status.get("ids") or [])
+    label = f"{count} model" + ("" if count == 1 else "s")
+    kind = status.get("status")
+    age = _format_model_age(status.get("age"))
+    source = status.get("source") or ""
+    last_status = status.get("last_status")
+    if kind == "fresh" and last_status == "error" and status.get("last_good"):
+        text = f"stale last-good retained · {label} · last success {age}"
+    elif kind == "fresh" and last_status == "fallback" and status.get("last_good"):
+        text = f"cached/bundled fallback · {label} · last success {age}"
+    elif kind == "fresh":
+        text = f"discovery completed · {label} · last success {age}"
+    elif kind == "stale":
+        text = f"stale last-good retained · {label} · last success {age}"
+    elif kind == "fallback":
+        when = f" · last success {age}" if status.get("refreshed_at") is not None else ""
+        text = f"cached/bundled fallback · {label}{when}"
+    elif kind == "refreshing":
+        text = "refreshing…"
+    else:
+        text = "unavailable"
+    if source and kind not in ("unavailable", "refreshing"):
+        text += f" · {source}"
+    error = status.get("last_error") or ""
+    if error and kind not in ("unavailable", "refreshing"):
+        text += f" · last attempt failed: {error}"
+    return text
+
+
+def _deliver_notify(app, message):
+    if hasattr(app, "notify_models_refreshed"):
+        app.notify_models_refreshed(message)
+    elif hasattr(app, "notify"):
+        app.notify(message)
+
+
+def _views_changed(app):
+    if hasattr(app, "refresh_model_views"):
+        app.refresh_model_views()
+
+
+def _refresh_after_change(app, workspace, project, provider, auth=False):
+    """Invalidate the affected catalog scope, then reuse the shared cache to refresh it."""
+    workspace.invalidate_models(project, provider, auth=auth)
+    if workspace.demo:
+        _views_changed(app)
+        return None
+    return workspace.refresh_models(
+        project, provider, force=True,
+        when_done=lambda _future=None: _views_changed(app))
+
+
+def _completion_message(workspace, project, providers):
+    lines = [f"{name}: {model_catalog_summary(workspace, project, name)}" for name in providers]
+    if len(lines) == 1:
+        return f"Model refresh {providers[0]}: {lines[0].split(': ', 1)[1]}"
+    return "Model refresh results:\n" + "\n".join(lines)
+
+
+def _run_refresh_command(app, workspace, project, args):
+    if len(args) > 1 or (args and args[0] not in (*PROVIDERS, "all")):
+        raise ValueError("Usage: /refresh-models [claude|codex|opencode|deepseek|ollama|all]")
+    if workspace.demo:
+        return "Model refresh skipped in demo mode."
+    if not args or args[0] != "all":
+        provider = workspace.configured_route(project, app.role)[0] if not args else args[0]
+
+        def done(_future=None, p=provider):
+            _deliver_notify(app, _completion_message(workspace, project, [p]))
+            _views_changed(app)
+
+        result = workspace.refresh_models(project, provider, force=True, when_done=done)
+        if result.get("status") == "skipped":
+            return f"Model refresh skipped for {provider} ({result.get('reason') or 'unavailable'})."
+        if result.get("joined"):
+            return f"Model refresh for {provider} is already running."
+        return f"Refreshing {provider} models…"
+    configured = workspace.configured_providers(project)
+    skipped = [name for name in PROVIDERS if name not in configured]
+    lines = {}
+    remaining = [len(configured)]
+
+    def finish(provider, _future=None):
+        lines[provider] = f"{provider}: {model_catalog_summary(workspace, project, provider)}"
+        remaining[0] -= 1
+        if remaining[0] == 0:
+            report = ["Model refresh results:"]
+            for name in PROVIDERS:
+                if name in lines:
+                    report.append(lines[name])
+                elif name in skipped:
+                    report.append(f"{name}: skipped (not configured)")
+            _deliver_notify(app, "\n".join(report))
+            _views_changed(app)
+
+    started, joined = [], []
+    for provider in configured:
+        result = workspace.refresh_models(
+            project, provider, force=True,
+            when_done=lambda _future=None, p=provider: finish(p))
+        if result.get("started"):
+            started.append(provider)
+        elif result.get("joined"):
+            joined.append(provider)
+    if not started and not joined:
+        return "Model refresh skipped: no configured providers."
+    parts = []
+    if started:
+        parts.append("refreshing " + ", ".join(started))
+    if joined:
+        parts.append("already running " + ", ".join(joined))
+    if skipped:
+        parts.append("skipping unconfigured " + ", ".join(skipped))
+    return "Model refresh: " + "; ".join(parts) + "…"
+
+
 def run(app, text):
     """Execute a command; returns a message for the user. Raises ValueError on bad input."""
     head, _, rest = text[1:].strip().partition(" ")
@@ -148,6 +285,8 @@ def run(app, text):
     workspace, project = app.workspace, app.project
     if head in ("close", "rename") and app.child:
         raise ValueError("Sub-agents are read-only; select the parent agent first.")
+    if head == "refresh-models":
+        return _run_refresh_command(app, workspace, project, args)
     if head == "frontier":
         if (len(args) != 2 or args[0] not in ("approve", "reject")
                 or not args[1].isdigit() or int(args[1]) <= 0):
@@ -168,8 +307,12 @@ def run(app, text):
         model = args[2] if len(args) > 2 else workspace.default_model(project, provider)
         model = "" if model == "default" else model
         model = workspace.checked_model(project, provider, model)
-        workspace.add_workers(project, [(name, provider, model)])
-        app.select(project, name)
+        assigned = workspace.add_workers(project, [(name, provider, model)])
+        assigned_name = assigned[0] if assigned else name
+        app.select(project, assigned_name)
+        if assigned_name != name:
+            return (f"{name} was closed; assigned {assigned_name} ({provider}). "
+                    "Your next message goes to it.")
         return f"{name} ({provider}) is ready; your next message goes to it."
     if head == "clean":
         if args != ["stopped-agents"]:
@@ -273,10 +416,12 @@ def run(app, text):
             workspace.save_setting("", "deepseek_key", "")
             os.environ.pop("DEEPSEEK_API_KEY", None)
             workspace.models.pop("deepseek", None)
+            _refresh_after_change(app, workspace, project, "deepseek", auth=True)
             return "DeepSeek key cleared."
         workspace.save_setting("", "deepseek_key", key)
         os.environ["DEEPSEEK_API_KEY"] = key
         workspace.models.pop("deepseek", None)
+        _refresh_after_change(app, workspace, project, "deepseek", auth=True)
         return f"DeepSeek key saved ({'…' + key[-4:]})."
     if head == "deepseek-url":
         if not args:
@@ -289,12 +434,14 @@ def run(app, text):
             workspace.save_setting("", "deepseek_url", "")
             os.environ.pop("DEEPSEEK_BASE_URL", None)
             workspace.models.pop("deepseek", None)
+            _refresh_after_change(app, workspace, project, "deepseek")
             return "DeepSeek base URL: default (https://api.deepseek.com)."
         if not url.startswith(("http://", "https://")):
             raise ValueError("The URL must start with http:// or https://.")
         workspace.save_setting("", "deepseek_url", url)
         os.environ["DEEPSEEK_BASE_URL"] = url
         workspace.models.pop("deepseek", None)
+        _refresh_after_change(app, workspace, project, "deepseek")
         return f"DeepSeek base URL: {url}."
     if head == "ollama-url":
         if not args:
@@ -306,6 +453,7 @@ def run(app, text):
             workspace.save_setting("", "ollama_url", "")
             os.environ.pop("OLLAMA_BASE_URL", None)
             workspace.models.pop("ollama", None)
+            _refresh_after_change(app, workspace, project, "ollama")
             return _ollama_endpoint_report(workspace, project)
         resolved, error = resolve_ollama_url(url)
         if error:
@@ -313,6 +461,7 @@ def run(app, text):
         workspace.save_setting("", "ollama_url", resolved)
         os.environ["OLLAMA_BASE_URL"] = resolved
         workspace.models.pop("ollama", None)
+        _refresh_after_change(app, workspace, project, "ollama")
         return f"Ollama endpoint: {sanitized_endpoint(resolved)}."
     if head == "test":
         provider = args[0] if args else workspace.configured_route(project, app.role)[0]

@@ -22,7 +22,7 @@ from textual.widgets import (DataTable, DirectoryTree, Footer, Input, Markdown, 
                              TabbedContent, TabPane, TextArea, Tree)
 
 from . import commands, config, knowledge
-from .providers import AUTH_COMMANDS, OLLAMA_BASE_URL, connection_status, models, test
+from .providers import AUTH_COMMANDS, OLLAMA_BASE_URL, connection_status, test
 from .workspace import DELEGATION, TASKS, PROVIDERS, Workspace
 
 STATES = {"running": ("●", "yellow"), "done": ("✓", "green"), "failed": ("✗", "red"),
@@ -394,12 +394,22 @@ class Settings(ModalScreen):
             yield Footer()
 
     def on_mount(self):
-        self.query_one(DataTable).add_columns("Provider", "Default model", "Connection", "Test call")
+        self.query_one(DataTable).add_columns("Provider", "Default model", "Connection", "Models", "Test call")
         self.action_check()
         if not self.workspace.demo:
-            self.models = {name: self.workspace.fetch_models(self.project, name) for name in PROVIDERS}
+            for name in PROVIDERS:
+                self.workspace.model_list(name, self.models_changed, self.project)
         self.render_rows()
         self.set_interval(0.5, self.render_rows)
+
+    def models_changed(self, _future=None):
+        if threading.current_thread() is threading.main_thread():
+            try:
+                self.render_rows()
+            except Exception:
+                pass
+        elif getattr(self.app, "is_running", False):
+            self.app.call_from_thread(self.models_changed)
 
     @property
     def workspace(self):
@@ -424,7 +434,15 @@ class Settings(ModalScreen):
             default = self.workspace.default_model(self.project, name)
             if name == "ollama" and not default:
                 default = "Select tag (M)"
+            if self.workspace.demo:
+                model_status = "Demo · fixtures"
+            else:
+                try:
+                    model_status = commands.model_catalog_summary(self.workspace, self.project, name)
+                except (OSError, ValueError):
+                    model_status = "unavailable"
             table.add_row(name, default or "CLI default", status,
+                          Text(model_status, "dim"),
                           Text(result, "green" if result.startswith("✓") else "red" if result.startswith("✗") else "dim"))
         table.move_cursor(row=row)
         cost = self.workspace.cost(self.project)
@@ -452,8 +470,7 @@ class Settings(ModalScreen):
         field.focus()
 
     def action_model(self):
-        future = self.models.get(self.provider)
-        known = future.result() if future and future.done() else []
+        known = self.workspace.model_list(self.provider, self.models_changed, self.project)
         if known:
             picker = self.query_one(OptionList)
             picker.clear_options()
@@ -527,7 +544,6 @@ class Settings(ModalScreen):
         self.tests.pop("ollama", None)
         if not self.workspace.demo:
             self.checks["ollama"] = self.workspace.pool.submit(connection_status, "ollama", self.project)
-            self.models["ollama"] = self.workspace.fetch_models(self.project, "ollama")
         self.render_rows()
         self.notify(message)
 
@@ -540,7 +556,6 @@ class Settings(ModalScreen):
         self.tests.pop("deepseek", None)
         if not self.workspace.demo:
             self.checks["deepseek"] = self.workspace.pool.submit(connection_status, "deepseek", self.project)
-            self.models["deepseek"] = self.workspace.pool.submit(models, "deepseek")
         self.render_rows()
         self.notify("DeepSeek key cleared." if key == "off" else "DeepSeek key saved. Press T to test.")
 
@@ -1104,6 +1119,7 @@ class AgentHandler(App):
         self.set_interval(1, self.workspace.supervise)
         self.set_interval(3, self.refresh_knowledge)
         self.set_interval(3, self.check_owner)
+        self.set_interval(60, self.workspace.refresh_due_models)
         for project in self.projects:
             self.load_builtin_skills(project)
         self.select(self.project, self.role)
@@ -2014,6 +2030,30 @@ class AgentHandler(App):
         elif self.is_running:
             self.call_from_thread(self.refresh_hints)
 
+    def notify_models_refreshed(self, message):
+        """Show a model-refresh completion report and redraw shared-cache views on the UI thread."""
+        if threading.current_thread() is threading.main_thread():
+            if not self.is_running:
+                return
+            if message:
+                self.notify(message, timeout=10)
+            self.refresh_model_views()
+        elif self.is_running:
+            self.call_from_thread(self.notify_models_refreshed, message)
+
+    def refresh_model_views(self):
+        if threading.current_thread() is threading.main_thread():
+            if self.is_running:
+                self.refresh_hints()
+                try:
+                    screen = self.screen
+                    if isinstance(screen, Settings):
+                        screen.render_rows()
+                except Exception:
+                    pass
+        elif self.is_running:
+            self.call_from_thread(self.refresh_model_views)
+
     def edit_file(self, path):
         with self.suspend():
             try:
@@ -2056,8 +2096,11 @@ class AgentHandler(App):
                 status, message = 1, str(error)
         self.notify(message, severity="information" if status == 0 else "error")
         if status == 0:
-            self.workspace.models.pop(provider, None)  # signing in can add models
-            self.model_list(provider)
+            self.workspace.models.pop(provider, None)  # signing in can add or switch models
+            self.workspace.invalidate_models(self.project, provider, auth=True)
+            self.workspace.model_list(provider, self.hints_from_any_thread, self.project)
+            self.workspace.refresh_models(self.project, provider, force=True,
+                                          when_done=lambda _future=None: self.refresh_model_views())
             self.check_provider(provider)
 
     def run_skill_add(self, source, done=None):
