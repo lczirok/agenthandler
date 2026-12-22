@@ -1321,5 +1321,38 @@ class ErrorTest(unittest.TestCase):
         self.assertEqual(errors, ["Model unavailable: deepseek/deepseek-chat\nPick another with /model."])
 
 
+class RetryTest(unittest.TestCase):
+    def test_opencode_retry_shows_the_rate_limit_reason_and_wait(self):
+        retry = {"type": "retry", "sessionID": "s", "attempt": 2,
+                 "nextRetryAt": 1_700_000_000_000 + (11 * 3600 + 18 * 60) * 1000,
+                 "error": {"type": "APIError", "status": 429,
+                           "message": "limit: 20 requests per day on Free Tier"}}
+        with mock.patch("agenthandler.providers.time.time", return_value=1_700_000_000):
+            self.assertEqual(list(events("opencode", json.dumps(retry))),
+                             [("session", "s"), ("activity",
+                               "rate limited — limit: 20 requests per day on Free Tier"
+                               " (HTTP 429) (retries in 11h18m)")])
+        retry.pop("nextRetryAt")
+        retry["error"]["retryAfterMs"] = 30000
+        self.assertEqual([value for kind, value in events("opencode", json.dumps(retry)) if kind == "activity"],
+                         ["rate limited — limit: 20 requests per day on Free Tier (HTTP 429) (retries in 30s)"])
+
+    def test_opencode_retry_without_payload_still_yields_one_short_line(self):
+        self.assertEqual(list(events("opencode", json.dumps({"type": "retry", "sessionID": "s"}))),
+                         [("session", "s"), ("activity", "retrying")])
+        line = next(value for kind, value in events(
+            "opencode", json.dumps({"type": "retry", "error": {"message": "x" * 400}})) if kind == "activity")
+        self.assertLessEqual(len(line), 200)
+
+    def test_opencode_retry_is_called_rate_limited_only_when_it_is(self):
+        for error, expected in (
+                ({"type": "provider.rate-limit", "message": "slow down", "retryAfterMs": 5000},
+                 "rate limited — slow down (retries in 5s)"),
+                ({"type": "APIError", "status": 500, "message": "server error"},
+                 "retrying — server error (HTTP 500)")):
+            line = json.dumps({"type": "retry", "error": error})
+            self.assertEqual([value for kind, value in events("opencode", line) if kind == "activity"], [expected])
+
+
 if __name__ == "__main__":
     unittest.main()

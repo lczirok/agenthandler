@@ -1476,6 +1476,37 @@ def codex_context(session):
     return tokens  # input_tokens already includes the cached part
 
 
+def retry_line(event):
+    """One readable line for opencode's retry event, with its reason and wait when reported."""
+    part = event.get("part") if isinstance(event.get("part"), dict) else {}
+    data = event.get("data") if isinstance(event.get("data"), dict) else {}
+    error = event.get("error") or part.get("error") or data.get("error") or event.get("message")
+    detail = error if isinstance(error, dict) else {}
+    message = error.get("message") if isinstance(error, dict) else error
+    if not message:
+        message = detail.get("type") or ""
+    message = " ".join(str(message).split())
+    status = detail.get("status") or detail.get("statusCode")
+    if status and str(status) not in message:
+        message = f"{message} (HTTP {status})" if message else f"HTTP {status}"
+    milliseconds = event.get("retryAfterMs") or detail.get("retryAfterMs")
+    seconds = event.get("retryAfter") or event.get("retry_after") or detail.get("retryAfter")
+    if not isinstance(milliseconds, (int, float)) and not isinstance(seconds, (int, float)):
+        next_at = event.get("nextRetryAt") or event.get("at")
+        if isinstance(next_at, (int, float)):
+            seconds = next_at / 1000 - time.time()
+    delay = milliseconds / 1000 if isinstance(milliseconds, (int, float)) else seconds
+    limited = str(status) == "429" or re.search(r"rate.?limit", f"{detail.get('type')} {message}", re.I)
+    label = "rate limited" if limited else "retrying"
+    line = f"{label} — {message}" if message else label
+    if isinstance(delay, (int, float)):
+        total = int(max(0, delay))
+        wait = (f"{total // 3600}h{(total % 3600) // 60:02d}m" if total >= 3600
+                else f"{total // 60}m{total % 60:02d}s" if total >= 60 else f"{total}s")
+        line += f" (retries in {wait})"
+    return line[:200]
+
+
 def events(provider, line):
     try:
         event = json.loads(line)
@@ -1507,6 +1538,8 @@ def events(provider, line):
     elif kind == "tool_use":
         part = event.get("part", {})
         yield "activity", tool_line(part.get("tool", "tool"), (part.get("state") or {}).get("input"))
+    elif kind == "retry":
+        yield "activity", retry_line(event)
     elif kind in {"error", "turn.failed"} or event.get("is_error"):
         error = (event.get("error") or event.get("message") or event.get("result")
                  or "; ".join(map(str, event.get("errors") or [])) or kind)
