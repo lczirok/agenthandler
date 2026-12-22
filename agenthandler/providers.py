@@ -1,5 +1,7 @@
 """Translate agent CLI events into conversation updates."""
 
+import concurrent.futures
+import gzip
 import http.client
 import json
 import math
@@ -150,14 +152,28 @@ def price(provider, model):
 
 def fetch_price_catalog(url=PRICE_URL):
     """Download and reduce the public price catalog (worker thread only). Raises on any failure."""
-    request = urllib.request.Request(url, headers={"User-Agent": "agenthandler"})
+    request = urllib.request.Request(url, headers={"User-Agent": "agenthandler", "Accept-Encoding": "gzip"})
     with urllib.request.urlopen(request, timeout=30) as response:
+        if response.headers.get("Content-Encoding") == "gzip":  # the cap applies to the decompressed size
+            response = gzip.GzipFile(fileobj=response)
         raw = response.read(PRICE_MAX_BYTES + 1)
     if len(raw) > PRICE_MAX_BYTES:
         raise ValueError("price catalog too large")
     if not (extract := price_extract(json.loads(raw))):
         raise ValueError("price catalog has no usable models")
     return extract
+
+
+def run_daemon(function, *args):
+    """Run FUNCTION in a daemon thread and return a Future; quitting never waits for it."""
+    future = concurrent.futures.Future()
+    def target():
+        try:
+            future.set_result(function(*args))
+        except BaseException as error:
+            future.set_exception(error)
+    threading.Thread(target=target, daemon=True).start()
+    return future
 
 
 def probe_claude_model(model):
@@ -177,13 +193,19 @@ def _not_dearer(new, old):
     return all(new["cost"][key] <= old["cost"][key] for key in _PRICE_KEYS)
 
 
+def _newest_fixed(provider, family):
+    """The priced fixed-allowlist model of FAMILY with the latest release date, or ''."""
+    prices = _PRICES.get(provider, {})
+    return max((m for m in AGENT_AFFORDABLE_MODELS[provider] if m in prices and prices[m]["family"] == family),
+               key=lambda m: (prices[m]["release_date"], m), default="")
+
+
 def _catalog_affordable(provider, model):
-    """A catalog model no dearer than some priced fixed-allowlist model of its family."""
+    """A catalog model no dearer than the newest priced fixed-allowlist model of its family."""
     prices = _PRICES.get(provider, {})
     entry = prices.get(model)
-    return bool(entry) and any(
-        _not_dearer(entry, prices[fixed]) for fixed in AGENT_AFFORDABLE_MODELS[provider]
-        if fixed in prices and prices[fixed]["family"] == entry["family"])
+    base = entry and _newest_fixed(provider, entry["family"])
+    return bool(base) and _not_dearer(entry, prices[base])
 
 
 def _available(provider, model, supported, probing=False):
@@ -193,30 +215,27 @@ def _available(provider, model, supported, probing=False):
 
 
 def default_candidate(provider, supported=None, probing=False):
-    """(model, dearer, base): the newest available model of the default's family, as MODEL if no
-    dearer than BASE (the first default, or the newest fixed model for an alias), else as DEARER."""
+    """(model, dearer, base): of the available models of the default's family released after BASE
+    (the first default, or the newest fixed model for an alias), MODEL is the newest one no dearer
+    than BASE and DEARER the newest overall when it is dearer."""
     prices, first = _PRICES.get(provider, {}), AGENT_DEFAULT_MODELS.get(provider, ("",))[0]
-    if first in ("sonnet", "haiku"):
-        family = "claude-" + first
-        fixed = [m for m in AGENT_AFFORDABLE_MODELS[provider] if m in prices and prices[m]["family"] == family]
-        base = max(fixed, key=lambda m: (prices[m]["release_date"], m), default="")
-    else:
-        base = first
+    base = _newest_fixed(provider, "claude-" + first) if first in ("sonnet", "haiku") else first
     if base not in prices:
         return "", "", ""
-    top = max((m for m, e in prices.items() if e["family"] == prices[base]["family"]
-               and _available(provider, m, supported, probing)),
-              key=lambda m: (prices[m]["release_date"], m), default="")
-    if not top or top == first or prices[top]["release_date"] < prices[base]["release_date"]:
-        return "", "", base
-    return (top, "", base) if _not_dearer(prices[top], prices[base]) else ("", top, base)
+    newer = sorted((m for m, e in prices.items() if e["family"] == prices[base]["family"] and m != first
+                    and e["release_date"] >= prices[base]["release_date"]
+                    and _available(provider, m, supported, probing)),
+                   key=lambda m: (prices[m]["release_date"], m), reverse=True)
+    chosen = next((m for m in newer if _not_dearer(prices[m], prices[base])), "")
+    dearer = newer[0] if newer and newer[0] != chosen and not _not_dearer(prices[newer[0]], prices[base]) else ""
+    return chosen, dearer, base
 
 
 def catalog_extras(provider, supported=None):
-    """Available catalog-allowed ids outside the fixed lists, newest first."""
+    """Allowed, available catalog ids missing from the CLI's own list, newest first."""
     prices = _PRICES.get(provider, {})
-    return sorted((m for m in prices if m not in AGENT_AFFORDABLE_MODELS[provider]
-                   and _catalog_affordable(provider, m) and _available(provider, m, supported)),
+    return sorted((m for m in prices if m not in (supported or ()) and _available(provider, m, supported)
+                   and (m in AGENT_AFFORDABLE_MODELS[provider] or _catalog_affordable(provider, m))),
                   key=lambda m: (prices[m]["release_date"], m), reverse=True)
 
 

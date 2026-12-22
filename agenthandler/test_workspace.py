@@ -1,6 +1,8 @@
 """Workspace hierarchy, approvals and migration: .venv/bin/python -m unittest agenthandler.test_workspace"""
 
 from concurrent.futures import Future
+import gzip
+import io
 import json
 import os
 from pathlib import Path
@@ -8,6 +10,7 @@ import socket
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -17,6 +20,7 @@ from .workspace import SUMMARIZE, WAKE_PROMPT, WORKER_NAME, Workspace
 
 
 _env_patcher = None
+_real_fetch = providers.fetch_price_catalog  # the module stubs the network for every test
 
 
 def setUpModule():
@@ -2578,6 +2582,69 @@ class PriceAwareTest(WorkspaceTest):
         self.assertIn("gpt-6.4-sol ($5/$0.10/$20)", first)
         self.assertIn("not part of the id", first)
         self.assertEqual(first, self.workspace.model_ids_line(self.project))
+
+    def test_middle_model_is_default_and_newest_dearer_is_reported(self):
+        extract = self.document()
+        extract["codex"]["gpt-6.3-sol"] = self.entry("gpt-sol", "2026-11-01", 5, 20)
+        extract["codex"]["gpt-6.4-sol"] = self.entry("gpt-sol", "2026-12-20", 6, 20)
+        providers.set_price_catalog(extract)
+        self.workspace.models["codex"] = listed("gpt-6.2-sol", "gpt-6.3-sol", "gpt-6.4-sol")
+        self.assertEqual(providers.default_candidate("codex", ["gpt-6.2-sol", "gpt-6.3-sol", "gpt-6.4-sol"])[:2],
+                         ("gpt-6.3-sol", "gpt-6.4-sol"))
+        self.assertEqual(self.workspace.effective_agent_model(self.project, "codex", ""), "gpt-6.3-sol")
+        for _ in range(2):
+            self.workspace.price_tick(self.project)
+        notes = [b for a, b in self.workspace.history(self.project, "coordinator") if "gpt-6.4-sol" in b]
+        self.assertEqual(len(notes), 1)
+
+    def test_new_model_compared_with_newest_fixed_only(self):
+        extract = self.document()
+        extract["claude"]["claude-haiku-4-5"] = self.entry("claude-haiku", "2025-10-01", 1, 5, 0.1)
+        extract["claude"]["claude-haiku-5-5"] = self.entry("claude-haiku", "2026-09-01", 0.1, 0.5, 0.01)
+        extract["claude"]["claude-haiku-5-7"] = self.entry("claude-haiku", "2026-12-01", 1, 5, 0.1)
+        providers.set_price_catalog(extract)
+        self.assertEqual(providers.agent_model_kind("claude", "claude-haiku-5-7")[0], "blocked")
+        self.assertEqual(providers.agent_model_kind("claude", "claude-haiku-5-5")[0], "affordable")
+
+    def test_probed_claude_model_missing_from_cli_list_is_in_prompt(self):
+        providers.set_price_catalog(self.document())
+        self.assertNotIn("claude-sonnet-5-6", self.workspace.model_ids_line(self.project))
+        providers.set_probed_models({"claude-sonnet-5-6"})
+        self.assertIn("claude-sonnet-5-6 ($2/$0.10/$10)", self.workspace.model_ids_line(self.project))
+
+    def test_price_errors_never_break_model_refresh(self):
+        with mock.patch.object(self.workspace, "_price_tick", side_effect=OSError("boom")):
+            self.workspace.refresh_models(self.project, "claude")
+            self.workspace.refresh_due_models()
+
+    def test_close_does_not_wait_for_a_blocked_fetch(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        with mock.patch("agenthandler.providers.fetch_price_catalog", lambda: release.wait(30)):
+            self.workspace.price_tick(self.project, force=True)
+            started = time.monotonic()
+            self.workspace.close()
+        self.assertLess(time.monotonic() - started, 2)
+
+    def test_fetch_reads_plain_and_gzip_and_caps_decompressed_size(self):
+        body = json.dumps({"openai": {"models": {"gpt-6.2-sol": self.entry("gpt-sol", "2026-10-01", 5, 20)}}}).encode()
+
+        class Response(io.BytesIO):
+            def __init__(self, data, encoding):
+                super().__init__(data)
+                self.headers = {"Content-Encoding": encoding} if encoding else {}
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                self.close()
+
+        fetch = _real_fetch
+        for data, encoding in ((body, ""), (gzip.compress(body), "gzip")):
+            with mock.patch("urllib.request.urlopen", return_value=Response(data, encoding)):
+                self.assertIn("gpt-6.2-sol", fetch()["codex"])
+        with mock.patch("urllib.request.urlopen", return_value=Response(gzip.compress(body + b" " * 100), "gzip")), \
+                mock.patch.object(providers, "PRICE_MAX_BYTES", 50), self.assertRaises(ValueError):
+            fetch()
 
 
 class ModelCatalogCacheTest(unittest.TestCase):

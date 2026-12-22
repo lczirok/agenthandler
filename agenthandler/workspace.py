@@ -1033,7 +1033,13 @@ class Workspace:
                 "SELECT name FROM settings WHERE project='' AND name LIKE 'price_probe:%' AND value='ok'"))
 
     def price_tick(self, project, force=False):
-        """Main-thread, never blocking: collect finished price fetch/probes, start due ones, post notices."""
+        """Never blocking, never raising: collect finished price fetch/probes, start due ones, post notices."""
+        try:
+            self._price_tick(project, force)
+        except Exception:
+            pass
+
+    def _price_tick(self, project, force):
         if self.demo or self._closed:
             return
         now = time.time()
@@ -1052,7 +1058,7 @@ class Workspace:
                 now - float(self.setting("", "price_fetched") or 0) >= MODEL_REFRESH_TTL
                 and now - float(self.setting("", "price_attempted") or 0) >= PRICE_RETRY)):
             self.save_setting("", "price_attempted", str(now))
-            self._price_future = self.pool.submit(providers.fetch_price_catalog)
+            self._price_future = providers.run_daemon(providers.fetch_price_catalog)
         for model, probe in list(self._probe_futures.items()):
             if probe.done():
                 del self._probe_futures[model]
@@ -1070,8 +1076,9 @@ class Workspace:
         wanted = providers.default_candidate("claude", known("claude"), probing=True)[0]
         record = self.setting("", f"price_probe:{wanted}")
         failed = record.startswith("fail:") and now - float(record[5:] or 0) < PRICE_RETRY_PROBE
-        if wanted and wanted not in known("claude") and not record.startswith("ok") and not failed and wanted not in self._probe_futures:
-            self._probe_futures[wanted] = self.pool.submit(providers.probe_claude_model, wanted)
+        if (wanted and wanted not in known("claude") and not record.startswith("ok") and not failed
+                and wanted not in self._probe_futures):
+            self._probe_futures[wanted] = providers.run_daemon(providers.probe_claude_model, wanted)
         for provider in ("codex", "claude", "deepseek"):
             dearer, base = providers.default_candidate(provider, known(provider), probing=True)[1:]
             if dearer and not self.setting("", f"price_notice:{dearer}"):
@@ -1134,10 +1141,7 @@ class Workspace:
         results = []
         now = time.time()
         for project_text, _ in list(self._model_in_use.values())[:1]:
-            try:
-                self.price_tick(Path(project_text))
-            except (OSError, ValueError):
-                pass
+            self.price_tick(Path(project_text))
         for scope, (project_text, provider) in list(self._model_in_use.items()):
             project = Path(project_text)
             try:

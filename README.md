@@ -198,7 +198,7 @@ scalars, comments) so AgentHandler keeps Textual as its only runtime dependency.
   project data sent) and keeps a small extract of the Sol, Luna, Terra, Sonnet, Haiku and DeepSeek
   families; on any failure the last good extract (or the built-in lists) stays in use. A plain versioned
   model of those families (never variants, Astra, Opus or Fable) is allowed for agents when its input,
-  cached and output prices are each no higher than a built-in model of the same family. When an agent
+  cached and output prices are each no higher than the newest built-in model of the same family. When an agent
   omits the model and you saved no default, the newest such model that is discovered (for Claude: proven
   by a one-time background `claude -p` probe) becomes the default if it costs no more than today's default.
   A dearer newer model is only announced once in the coordinator chat. Agent prompts list ids with their
