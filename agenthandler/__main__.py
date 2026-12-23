@@ -294,13 +294,18 @@ def context_label(n):
 
 
 def agent_label(workspace, project, role, marked=False):
-    icon, style = STATES[workspace.status(project, role)]
+    state = workspace.status(project, role)
+    icon, style = STATES[state]
     queued = len(workspace.pending[project, role])
+    has_worktree = role != "coordinator" and bool(workspace.worktree(project, role))
+    leftover = workspace.leftover_count(project) if role == "coordinator" else 0
     return Text.assemble(("◆ " if marked else "", "bold magenta"), (f"{icon} ", style),
-                         ("⑂ " if role != "coordinator" and workspace.worktree(project, role) else "", "cyan"),
+                         ("⑂ " if has_worktree else "", "cyan"),
                          (role, "reverse bold" if marked else "bold" if role == "coordinator" else ""),
                          (f"  {route_label(workspace, project, role)}", "dim"),
-                         (f"  +{queued} queued" if queued else "", "yellow"))
+                         ("  worktree" if has_worktree and state in ("done", "failed") else "", "yellow"),
+                         (f"  +{queued} queued" if queued else "", "yellow"),
+                         (f"  ⑂ {leftover} leftover worktree(s)" if leftover else "", "yellow"))
 
 
 def child_label(row):
@@ -1019,16 +1024,21 @@ class Confirm(ModalScreen):
     BINDINGS = [("y", "answer(True)", "Yes"), ("n,escape", "answer(False)", "No")]
     CSS = """
     Confirm { align: center middle; }
-    #box { width: 70; height: auto; border: round $accent; padding: 1 2; background: $surface; }
+    #box { width: 70; height: auto; max-height: 100%; border: round $accent; padding: 1 2; background: $surface; }
+    #details { height: auto; max-height: 10; margin-bottom: 1; }
     """
 
-    def __init__(self, question):
+    def __init__(self, question, details=""):
         super().__init__()
         self.question = question
+        self.details = details  # long list shown in a scrollable area; the question and y/n stay visible
 
     def compose(self) -> ComposeResult:
         with Vertical(id="box"):
             yield Static(Text(self.question))
+            if self.details:
+                with VerticalScroll(id="details"):
+                    yield Static(Text(self.details))
             yield Footer()
 
     def action_answer(self, yes):
@@ -1181,8 +1191,8 @@ class AgentHandler(App):
             until = self.task_noticed[project][1]
             badge.set_class(now >= until or int(now / 0.4) % 2 == 0, "lit")
 
-    def ask(self, question, then):
-        self.push_screen(Confirm(question), lambda yes: then() if yes else None)
+    def ask(self, question, then, details=""):
+        self.push_screen(Confirm(question, details), lambda yes: then() if yes else None)
 
     def drop_agent(self, project, name):
         self.workspace.close_agent(project, name)
@@ -1359,6 +1369,30 @@ class AgentHandler(App):
             self.select(project, "coordinator")
         else:
             self.tick()
+        targets, details = [], []
+        for name in workspace.leftover_worktrees(project):
+            path = workspace.worktree(project, name)
+            try:
+                summary = workspace.discard_summary(project, name)  # (text, fingerprint)
+            except (ValueError, OSError, subprocess.SubprocessError) as error:
+                details.append(f"- {name}: {path} (not deleted: {error})")
+                continue
+            details.append(f"- {name}: {path} ({summary[0]})")
+            targets.append((name, path, summary))
+        if details:
+            def remove_leftovers():
+                removed = 0
+                for name, path, summary in targets:  # revalidated: the popup may have been open for a while
+                    try:
+                        workspace.discard_worktree(project, name, path, summary)
+                        removed += 1
+                    except (ValueError, OSError, subprocess.SubprocessError) as error:
+                        self.notify(f"Kept {name}'s worktree: {error}", severity="error")
+                self.notify(f"Removed {removed} leftover worktree(s).")
+
+            self.ask(f"Leftover worktrees for {project.name}. Deleting them permanently loses the work "
+                     "listed here. n keeps them. (y/n)", remove_leftovers if targets else (lambda: None),
+                     "\n".join(details))
         return (f"Cleaned {project.name}: closed {len(closed)} worker(s), "
                 f"cleared {tasks_cleared} done task(s), removed {jobs_cleared} finished job(s).")
 

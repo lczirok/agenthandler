@@ -333,6 +333,7 @@ class Workspace:
         self.incoming = SimpleQueue()
         self.pending = defaultdict(deque)
         self.active = {}
+        self.leftover_cache = {}  # project -> (time, count) of leftover worktrees
         self.turn_ids = {}  # (project, role) -> identity of the running turn
         self.started = {}  # when each active turn began, for the elapsed time on screen
         self.last_supervision = {}
@@ -3319,6 +3320,22 @@ class Workspace:
         """The git worktree path this worker runs in, or ''."""
         return self.setting(project, f"worktree:{name}")
 
+    def leftover_worktrees(self, project):
+        """Sorted names of closed workers that still have a saved worktree (folder present or not)."""
+        active = set(self.agents(project))
+        rows = self.db.execute(
+            "SELECT name, value FROM settings WHERE project=? AND name LIKE 'worktree:%'",
+            (str(project),)).fetchall()
+        return sorted(n for key, value in rows if value and (n := key[len("worktree:"):]) and n not in active)
+
+    def leftover_count(self, project):
+        """Cached count for the 200 ms sidebar tick; recomputed at most every 5 s or after a change."""
+        now = time.monotonic()
+        cached = self.leftover_cache.get(project)
+        if not cached or now - cached[0] > 5:
+            cached = self.leftover_cache[project] = (now, len(self.leftover_worktrees(project)))
+        return cached[1]
+
     def worker_repo(self, project, name, requested=None, isolate=False):
         """Resolve a worker's repository, keeping old worktrees bound to the project root."""
         saved = self.setting(project, f"repo:{name}")
@@ -3371,6 +3388,7 @@ class Workspace:
             raise ValueError(f"git worktree add failed: {(made.stderr or made.stdout).strip()}")
         self.save_setting(project, f"repo:{name}", str(repo.relative_to(Path(project).resolve())))
         self.save_setting(project, f"worktree:{name}", str(path))
+        self.leftover_cache.pop(project, None)
         self.link_skills(path, project)
         return str(path)
 
@@ -3453,6 +3471,80 @@ class Workspace:
         git(repo, "branch", "-d", f"ah/{name}")  # -d keeps a branch with unmerged commits
         with self.db:
             self.db.execute("DELETE FROM settings WHERE project=? AND name=?", (str(project), f"worktree:{name}"))
+        self.leftover_cache.pop(project, None)
+
+    def discard_summary(self, project, name):
+        """(text, fingerprint): what deleting NAME's leftover worktree and branch would lose, and a hash of
+        the branch commit plus every file's content so any later change is detected; ValueError when unknown or unsafe."""
+        path, repo = self.worktree(project, name), self.worker_repo(project, name)
+        branch, parts = f"ah/{name}", []
+        digest = hashlib.sha256(git(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}").stdout.encode())
+        if Path(path).exists():
+            top = git(path, "rev-parse", "--show-toplevel")
+            head = git(path, "symbolic-ref", "-q", "HEAD")
+            status = git(path, "status", "--porcelain", "--ignored")
+            if top.returncode or status.returncode or Path(top.stdout.strip()).resolve() != Path(path).resolve():
+                raise ValueError("git status unknown")
+            if head.stdout.strip() != f"refs/heads/{branch}":
+                raise ValueError(f"worktree HEAD is not on {branch}")
+            for root, dirs, files in os.walk(path):  # symlinks are hashed as links, never followed
+                if root == path and ".git" in dirs:
+                    dirs.remove(".git")
+                dirs.sort()
+                for entry in sorted(files + [d for d in dirs if os.path.islink(os.path.join(root, d))]):
+                    full = os.path.join(root, entry)
+                    digest.update(full.encode())
+                    if os.path.islink(full):
+                        digest.update(os.readlink(full).encode())
+                        continue
+                    with open(full, "rb") as handle:
+                        while chunk := handle.read(1 << 20):
+                            digest.update(chunk)
+            lines = status.stdout.splitlines()
+            if lines:
+                shown = ", ".join(line.strip() for line in lines[:5])
+                parts.append(f"{len(lines)} uncommitted/untracked/ignored file(s): {shown}"
+                             + (", ..." if len(lines) > 5 else ""))
+        else:
+            parts.append("folder already removed")
+        exists = git(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}")
+        if exists.returncode == 0:
+            ahead = git(repo, "rev-list", "--count", f"HEAD..{branch}")
+            if ahead.returncode or not ahead.stdout.strip().isdigit():
+                raise ValueError("git commit count unknown")
+            if ahead.stdout.strip() != "0":
+                parts.append(f"{ahead.stdout.strip()} commit(s) not in HEAD")
+        elif exists.returncode != 1 or Path(path).exists():
+            raise ValueError("git branch state unknown")
+        return "; ".join(parts) or "nothing unmerged", digest.hexdigest()
+
+    def discard_worktree(self, project, name, path, summary):
+        """Permanently delete a leftover worktree and its branch ah/NAME, only if nothing changed since SUMMARY
+        (the pair returned by discard_summary) was shown."""
+        if self.worktree(project, name) != path or name not in self.leftover_worktrees(project):
+            raise ValueError("no longer a leftover worktree")
+        if (project, name) in self.active or self.pending[project, name]:
+            raise ValueError("worker is active or queued")
+        canonical = Path(path).resolve()  # a symlink alias of the same folder counts as shared
+        if any(value and Path(value).resolve() == canonical for (value,) in self.db.execute(
+                "SELECT value FROM settings WHERE name LIKE 'worktree:%' AND NOT (project=? AND name=?)",
+                (str(project), f"worktree:{name}"))):
+            raise ValueError("another worker setting uses the same worktree")
+        if self.discard_summary(project, name) != summary:
+            raise ValueError("its contents changed since shown")
+        if not self.owns():
+            raise ValueError("this instance no longer owns the state database")
+        repo, branch = self.worker_repo(project, name), f"ah/{name}"
+        done = git(repo, "worktree", "remove", "--force", path)  # also works on a missing checkout
+        if done.returncode or Path(path).exists():
+            raise ValueError(f"git worktree remove failed: {(done.stderr or done.stdout).strip()}")
+        if git(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}").returncode == 0:
+            deleted = git(repo, "branch", "-D", branch)
+            if deleted.returncode:
+                raise ValueError(f"git branch -D failed: {(deleted.stderr or deleted.stdout).strip()}")
+        with self.db:
+            self.db.execute("DELETE FROM settings WHERE project=? AND name=?", (str(project), f"worktree:{name}"))
+        self.leftover_cache.pop(project, None)
 
     def halt(self, project, role):
         """Drop the queued messages for ROLE and stop its running turn."""
@@ -3463,6 +3555,7 @@ class Workspace:
 
     def close_agent(self, project, name):
         """Remove a worker from the sidebar; its chat stays in the messages table."""
+        self.leftover_cache.pop(project, None)
         self.halt(project, name)
         self._invalidate_frontier_requests(project, worker=name, statuses=("pending", "approved"))
         with self.db:

@@ -225,7 +225,9 @@ scalars, comments) so AgentHandler keeps Textual as its only runtime dependency.
   The sidebar marks the worker with ⑂ and its reports list the branch,
   `git status` and a diff stat. `/merge NAME` commits leftover changes there and merges with
   `--no-ff`; a conflict aborts the merge and lists the files. Closing the worker offers to
-  remove the worktree.
+  remove the worktree. Leftover worktrees of closed workers are shown in the sidebar (on the
+  coordinator row, and as `worktree` on a finished or failed worker). Cleanup asks before
+  permanently deleting them and their unmerged work.
 - **Closing.** Right-click an agent or project (or press F6) for **New agent**, **Rename
   agent**, **Close agent**, **Close all workers** or **Close project**. F9 closes the
   selected worker, or all of them with the coordinator selected. Closing asks first if

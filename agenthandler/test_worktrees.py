@@ -1,6 +1,7 @@
 """Worktree workers on a temp git repo: .venv/bin/python -m unittest agenthandler.test_worktrees"""
 
 import json
+import shutil
 from pathlib import Path
 import subprocess
 import tempfile
@@ -208,6 +209,135 @@ class WorktreeTest(unittest.TestCase):
         self.assertEqual(git(project, "status", "--porcelain").stdout, "")
         self.assertEqual((project / "a.txt").read_text(), "ours\n")
 
+    def test_leftover_worktrees_lists_only_closed_workers(self):
+        project = repo()
+        self.workspace.make_worktree(project, "fix")
+        self.workspace.make_worktree(project, "other")
+        self.workspace.add_workers(project, [("fix", "claude", ""), ("other", "claude", "")])
+        self.assertEqual(self.workspace.leftover_worktrees(project), [])
+        self.workspace.close_agent(project, "fix")
+        self.assertEqual(self.workspace.leftover_worktrees(project), ["fix"])
+
+    def test_discard_removes_worktree_branch_and_setting(self):
+        project = repo()
+        path = Path(self.workspace.make_worktree(project, "fix"))
+        (path / "a.txt").write_text("committed\n")
+        git(path, "commit", "-qam", "branch work")
+        (path / "b.txt").write_text("uncommitted\n")
+        self.assertIn("uncommitted", self.workspace.unmerged(project, "fix"))
+        summary = self.workspace.discard_summary(project, "fix")
+        self.assertIn("1 commit(s) not in HEAD", summary[0])
+        self.workspace.discard_worktree(project, "fix", str(path), summary)
+        self.assertFalse(path.exists())
+        self.assertNotEqual(git(project, "rev-parse", "--verify", "--quiet", "refs/heads/ah/fix").returncode, 0)
+        self.assertEqual(self.workspace.worktree(project, "fix"), "")
+
+    def closed(self, project, name="fix"):
+        path = self.workspace.make_worktree(project, name)
+        self.workspace.add_workers(project, [(name, "claude", "")])
+        self.workspace.close_agent(project, name)
+        return path
+
+    def test_discard_refuses_shared_path_reopened_or_queued(self):
+        project, other = repo(), repo()
+        path = self.closed(project)
+        summary = self.workspace.discard_summary(project, "fix")
+        self.workspace.save_setting(other, "worktree:twin", path)
+        with self.assertRaisesRegex(ValueError, "same worktree"):
+            self.workspace.discard_worktree(project, "fix", path, summary)
+        self.workspace.db.execute("DELETE FROM settings WHERE name='worktree:twin'")
+        self.workspace.pending[project, "fix"].append("x")
+        with self.assertRaisesRegex(ValueError, "queued"):
+            self.workspace.discard_worktree(project, "fix", path, summary)
+        self.workspace.pending[project, "fix"].clear()
+        with mock.patch.object(self.workspace, "agents", return_value=["fix"]):  # the name is open again
+            with self.assertRaisesRegex(ValueError, "leftover"):
+                self.workspace.discard_worktree(project, "fix", path, summary)
+        self.assertTrue(Path(path).is_dir())
+
+    def test_discard_refuses_when_contents_changed_after_summary(self):
+        project = repo()
+        path = self.closed(project)
+        summary = self.workspace.discard_summary(project, "fix")
+        (Path(path) / "late.txt").write_text("new\n")
+        with self.assertRaisesRegex(ValueError, "changed"):
+            self.workspace.discard_worktree(project, "fix", path, summary)
+        self.assertTrue((Path(path) / "late.txt").is_file())
+
+    def test_summary_lists_ignored_files_and_refuses_other_head(self):
+        project = repo()
+        path = Path(self.closed(project))
+        (path / ".gitignore").write_text("secret.env\n")
+        (path / "secret.env").write_text("keep me\n")
+        self.assertIn("secret.env", self.workspace.discard_summary(project, "fix")[0])
+        git(path, "checkout", "-q", "--detach")
+        with self.assertRaisesRegex(ValueError, "HEAD"):
+            self.workspace.discard_summary(project, "fix")
+
+    def test_failed_branch_delete_keeps_setting(self):
+        project = repo()
+        path = self.closed(project)
+        summary = self.workspace.discard_summary(project, "fix")
+        fake = subprocess.CompletedProcess([], 1, "", "boom")
+        real = workspace_module.git
+        with mock.patch.object(workspace_module, "git",
+                                        lambda cwd, *a: fake if a[:2] == ("branch", "-D") else real(cwd, *a)):
+            with self.assertRaisesRegex(ValueError, "branch -D failed"):
+                self.workspace.discard_worktree(project, "fix", path, summary)
+        self.assertEqual(self.workspace.worktree(project, "fix"), path)
+
+    def test_missing_folder_stays_listed_and_cleanable(self):
+        project = repo()
+        path = self.closed(project)
+        shutil.rmtree(path)
+        self.assertEqual(self.workspace.leftover_worktrees(project), ["fix"])
+        summary = self.workspace.discard_summary(project, "fix")
+        self.assertIn("folder already removed", summary[0])
+        self.workspace.discard_worktree(project, "fix", path, summary)
+        self.assertEqual(self.workspace.worktree(project, "fix"), "")
+        self.assertNotEqual(git(project, "rev-parse", "--verify", "--quiet", "refs/heads/ah/fix").returncode, 0)
+
+    def test_discard_detects_edit_of_already_listed_file(self):
+        project = repo()
+        path = Path(self.closed(project))
+        (path / ".gitignore").write_text("secret.env\n")
+        (path / "secret.env").write_text("v1\n")
+        summary = self.workspace.discard_summary(project, "fix")
+        (path / "secret.env").write_text("v2\n")  # same status line, different content
+        self.assertEqual(self.workspace.discard_summary(project, "fix")[0], summary[0])
+        with self.assertRaisesRegex(ValueError, "changed"):
+            self.workspace.discard_worktree(project, "fix", str(path), summary)
+        self.assertEqual((path / "secret.env").read_text(), "v2\n")
+
+    def test_discard_of_missing_folder_keeps_other_missing_worktree_records(self):
+        project = repo()
+        path = self.closed(project)
+        other = Path(self.workspace.make_worktree(project, "other"))
+        shutil.rmtree(other)
+        shutil.rmtree(path)
+        self.workspace.discard_worktree(project, "fix", path, self.workspace.discard_summary(project, "fix"))
+        self.assertTrue((project / ".git" / "worktrees" / other.name).is_dir())
+
+    def test_discard_refuses_symlink_alias_of_shared_path(self):
+        project, other = repo(), repo()
+        path = self.closed(project)
+        alias = Path(tempfile.mkdtemp()) / "alias"
+        alias.symlink_to(path)
+        self.workspace.save_setting(other, "worktree:twin", str(alias))
+        with self.assertRaisesRegex(ValueError, "same worktree"):
+            self.workspace.discard_worktree(project, "fix", path, self.workspace.discard_summary(project, "fix"))
+        self.assertTrue(Path(path).is_dir())
+
+    def test_discard_refuses_after_losing_state_db_ownership(self):
+        project = repo()
+        path = self.closed(project)
+        summary = self.workspace.discard_summary(project, "fix")
+        self.workspace.db.execute("UPDATE owner SET token='newer-instance' WHERE id=1")
+        with self.assertRaisesRegex(ValueError, "owns"):
+            self.workspace.discard_worktree(project, "fix", path, summary)
+        self.assertTrue(Path(path).is_dir())
+        self.assertEqual(self.workspace.worktree(project, "fix"), path)
+
     def test_remove_refuses_unmerged_work_unless_confirmed(self):
         project = repo()
         path = Path(self.workspace.make_worktree(project, "fix"))
@@ -219,6 +349,60 @@ class WorktreeTest(unittest.TestCase):
         self.assertIn("b.txt", git(project, "show", "--stat", "ah/fix").stdout)  # work kept on the branch
         # A later isolated task picks the kept branch back up.
         self.assertTrue((Path(self.workspace.make_worktree(project, "fix")) / "b.txt").is_file())
+
+
+class CleanupRemovesLeftovers(unittest.IsolatedAsyncioTestCase):
+    async def test_cleanup_asks_before_deleting_leftover_worktrees(self):
+        project = repo()
+        workspace = Workspace(":memory:", demo=True)
+        try:
+            path = Path(workspace.make_worktree(project, "fix"))
+            (path / "b.txt").write_text("lost\n")
+            workspace.add_workers(project, [("fix", "claude", "")])
+            workspace.close_agent(project, "fix")
+            app = AgentHandler(workspace, [project])
+            async with app.run_test(size=(140, 40)) as pilot:
+                await pilot.pause(0.3)
+                self.assertIn("1 leftover worktree(s)", str(app.nodes[project, "coordinator"].label))
+                field = app.query_one("#message", MessageBox)
+                field.value = "/clean stopped-agents"
+                await pilot.press("enter")
+                await settle(app, pilot, lambda: isinstance(app.screen, Confirm))
+                self.assertIn(str(path), app.screen.details)
+                self.assertIn("b.txt", app.screen.details)
+                self.assertIn("n keeps them", app.screen.question)
+                await pilot.press("n")
+                await settle(app, pilot, lambda: not isinstance(app.screen, Confirm))
+                self.assertTrue(path.is_dir())
+                self.assertEqual(git(project, "rev-parse", "--verify", "--quiet", "refs/heads/ah/fix").returncode, 0)
+                self.assertEqual(workspace.worktree(project, "fix"), str(path))
+
+                field = app.query_one("#message", MessageBox)
+                field.focus()
+                field.value = "/clean stopped-agents"
+                await pilot.press("enter")
+                await settle(app, pilot, lambda: isinstance(app.screen, Confirm))
+                await pilot.press("y")
+                await settle(app, pilot, lambda: not path.exists())
+                self.assertFalse(path.exists())
+                self.assertNotEqual(git(project, "rev-parse", "--verify", "--quiet", "refs/heads/ah/fix").returncode, 0)
+                self.assertEqual(workspace.worktree(project, "fix"), "")
+                await settle(app, pilot, lambda: "leftover" not in str(app.nodes[project, "coordinator"].label))
+        finally:
+            workspace.close()
+
+
+class ConfirmFits(unittest.IsolatedAsyncioTestCase):
+    async def test_long_details_scroll_and_keep_question_visible(self):
+        app = AgentHandler(Workspace(":memory:", demo=True), [repo()])
+        async with app.run_test(size=(80, 24)) as pilot:
+            app.ask("Delete? (y/n)", lambda: None, "\n".join(f"- w{i}: /very/long/path/{'x' * 90}" for i in range(9)))
+            await pilot.pause(0.3)
+            box = app.screen.query_one("#box")
+            self.assertLessEqual(box.region.bottom, 24)
+            self.assertTrue(app.screen.query_one("Footer").region.height)
+            self.assertGreater(app.screen.query_one("#details").virtual_size.height,
+                               app.screen.query_one("#details").size.height)
 
 
 class CloseOffersRemoval(unittest.IsolatedAsyncioTestCase):
