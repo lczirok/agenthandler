@@ -1,5 +1,6 @@
 """Model lists read from the CLIs' caches: .venv/bin/python -m unittest agenthandler.test_providers"""
 
+import base64
 import json
 import os
 from pathlib import Path
@@ -12,11 +13,12 @@ import urllib.error
 from concurrent.futures import Future
 from unittest import mock
 
-from . import providers
+from . import clipboard, providers
 from .__main__ import project_label
-from .providers import (affordable_agent_model, agent_model_allowed, agent_model_error, cli_children,
-                        cli_launches, codex_context, command, discover_models, events,
-                        filter_agent_models, input_tokens, models, shell_command, strip_heredocs, tool_line)
+from .providers import (accepts_images, affordable_agent_model, agent_model_allowed, agent_model_error,
+                        cli_children, cli_launches, codex_context, command, discover_models, events,
+                        filter_agent_models, image_support_error, input_tokens, models, shell_command,
+                        strip_heredocs, tool_line)
 from .workspace import Workspace
 
 
@@ -1352,6 +1354,215 @@ class RetryTest(unittest.TestCase):
                  "retrying — server error (HTTP 500)")):
             line = json.dumps({"type": "retry", "error": error})
             self.assertEqual([value for kind, value in events("opencode", line) if kind == "activity"], [expected])
+PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+JPEG_BYTES = b"\xff\xd8\xff\xe0" + b"\x00" * 16
+
+
+class ImageCommandTest(unittest.TestCase):
+    def test_codex_attaches_images_to_fresh_and_resumed_turns(self):
+        first, second = Path("/tmp/a.png"), Path("/tmp/b.jpg")
+        fresh = command("codex", "gpt-x", None, "look", attachments=[first, second])[0]
+        flags = [fresh[index + 1] for index, value in enumerate(fresh) if value == "--image"]
+        self.assertEqual(flags, [str(first), str(second)])
+        self.assertLess(fresh.index("--image"), fresh.index("--json"))
+        resumed = command("codex", "", "sess-1", "look", attachments=[first])[0]
+        self.assertEqual(resumed[resumed.index("resume") + 1], "sess-1")
+        self.assertLess(resumed.index("resume"), resumed.index("--image"))
+        self.assertLess(resumed.index("--image"), resumed.index("--json"))
+        self.assertEqual(resumed[resumed.index("--image") + 1], str(first))
+        # Text-only callers keep the exact old argv, with no image flag.
+        self.assertNotIn("--image", command("codex", "", "sess-1", "look")[0])
+        self.assertTrue(accepts_images("codex"))
+        self.assertFalse(accepts_images("opencode"))
+
+    def test_claude_sends_images_as_base64_stream_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            png = Path(tmp) / "a.png"
+            png.write_bytes(PNG_BYTES)
+            for session in (None, "sess-1"):
+                args, stdin = command("claude", "haiku", session, "look", attachments=[png])
+                self.assertEqual(args[args.index("--input-format") + 1], "stream-json")
+                self.assertEqual("--resume" in args, session is not None)
+                self.assertNotIn(str(png), args)
+                self.assertTrue(stdin.endswith("\n"))
+                content = json.loads(stdin)["message"]["content"]
+                self.assertEqual(content[0]["source"]["media_type"], "image/png")
+                self.assertEqual(base64.b64decode(content[0]["source"]["data"]), PNG_BYTES)
+                self.assertEqual(content[1], {"type": "text", "text": "look"})
+            self.assertNotIn("--input-format", command("claude", "", None, "look")[0])
+            png.write_bytes(b"not an image")
+            with self.assertRaises(ValueError):
+                command("claude", "", None, "look", attachments=[png])
+
+    def test_routes_without_image_support_refuse_with_clear_feedback(self):
+        path = Path("/tmp/a.png")
+        for provider in ("opencode", "deepseek", "ollama", "demo"):
+            with self.assertRaises(ValueError) as caught:
+                command(provider, "", None, "look", attachments=[path])
+            message = str(caught.exception)
+            self.assertIn("cannot attach images", message)
+            if provider == "demo":
+                self.assertIn("Demo mode", message)
+            else:
+                self.assertIn(provider, message)
+                self.assertIn("codex", message)
+            self.assertIn("codex", image_support_error(provider) + ("codex" if provider == "demo" else ""))
+
+
+class ClipboardImageTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+
+    def test_symlinks_and_fifos_are_not_read_as_images(self):
+        real = self.root / "real.png"
+        real.write_bytes(PNG_BYTES)
+        link = self.root / "link.png"
+        link.symlink_to(real)
+        fifo = self.root / "pipe.png"
+        os.mkfifo(fifo)
+        for path in (link, fifo):
+            with self.assertRaises(ValueError):
+                clipboard.load_image(path)
+        self.assertEqual(clipboard.load_image(real)[0], PNG_BYTES)
+
+    def test_malformed_file_uri_is_ignored_not_raised(self):
+        self.assertIsNone(clipboard.paths_from_text("file://["))
+
+    def test_paths_from_text_accepts_paths_uris_and_escaped_drops_only(self):
+        image = self.root / "shot one.png"
+        image.write_bytes(PNG_BYTES)
+        self.assertEqual(clipboard.paths_from_text(str(image)), [image])
+        self.assertEqual(clipboard.paths_from_text(image.as_uri()), [image])
+        self.assertEqual(clipboard.paths_from_text(f"'{image}'"), [image])
+        self.assertEqual(clipboard.paths_from_text(str(image).replace(" ", "\\ ")), [image])
+        other = self.root / "other.jpg"
+        other.write_bytes(JPEG_BYTES)
+        self.assertEqual(clipboard.paths_from_text(f"'{image}' '{other}'"), [image, other])
+        self.assertIsNone(clipboard.paths_from_text("please look at this"))
+        self.assertIsNone(clipboard.paths_from_text(f"see {image}"))
+
+    def test_validation_checks_type_extension_magic_and_size(self):
+        png = self.root / "a.png"
+        png.write_bytes(PNG_BYTES)
+        jpg = self.root / "b.jpeg"
+        jpg.write_bytes(JPEG_BYTES)
+        self.assertEqual(clipboard.validate_image(png), png.resolve())
+        self.assertEqual(clipboard.validate_image(jpg), jpg.resolve())
+        gif = self.root / "c.gif"
+        gif.write_bytes(b"GIF89a")
+        with self.assertRaises(ValueError) as caught:
+            clipboard.validate_image(gif)
+        self.assertIn("only PNG and JPEG", str(caught.exception))
+        fake = self.root / "fake.png"
+        fake.write_bytes(JPEG_BYTES)
+        with self.assertRaises(ValueError) as caught:
+            clipboard.validate_image(fake)
+        self.assertIn("not a valid PNG", str(caught.exception))
+        with mock.patch.object(clipboard, "MAX_IMAGE_BYTES", len(PNG_BYTES) - 1):
+            with self.assertRaises(ValueError) as caught:
+                clipboard.validate_image(png)
+            self.assertIn("too large", str(caught.exception))
+        with self.assertRaises(ValueError) as caught:
+            clipboard.validate_image(self.root / "missing.png")
+        self.assertIn("not found", str(caught.exception))
+
+
+class AttachmentWorkspaceTest(unittest.TestCase):
+    def setUp(self):
+        self.project = Path(tempfile.mkdtemp())
+        self.workspace = Workspace(":memory:")
+        self.addCleanup(self.workspace.close)
+        self.workspace.save_setting(self.project, "coordinator", "codex")
+        self.workspace.models = {name: listed() for name in ("codex", "claude", "opencode", "deepseek", "ollama")}
+        self.key = self.project, "coordinator"
+        self.png = self.project / "shot.png"
+        self.png.write_bytes(PNG_BYTES)
+        self.jpg = self.project / "shot.jpg"
+        self.jpg.write_bytes(JPEG_BYTES)
+
+    def test_queued_private_snapshot_survives_until_finish_and_cancel(self):
+        launched = []
+
+        def fake_command(provider, model, session, prompt, access="project", endpoint=None, attachments=None):
+            launched.append((provider, tuple(attachments or ())))
+            return ["fake"], ""
+
+        def fake_submit(fn, *args, **kwargs):
+            future = Future()
+            future.set_result(None)
+            return future
+
+        with mock.patch("agenthandler.providers.command", side_effect=fake_command), \
+                mock.patch.object(self.workspace.pool, "submit", side_effect=fake_submit):
+            self.workspace.active[self.key] = (str(self.project), "coordinator", "codex", "")
+            self.workspace.submit(self.project, "coordinator", "first", attachments=[self.png])
+            self.assertEqual(launched, [])  # waits behind the active turn
+            queued = self.workspace.pending[self.key][0]
+            self.assertEqual(len(queued), 4)
+            snapshot = queued[3][0]
+            self.assertTrue(snapshot.exists())
+            self.assertEqual(snapshot.read_bytes(), PNG_BYTES)
+            self.assertNotEqual(snapshot.resolve(), self.png.resolve())
+            self.assertEqual(snapshot.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(snapshot.parent.stat().st_mode & 0o777, 0o700)
+            self.png.unlink()  # the snapshot is independent of the original file
+            self.assertTrue(snapshot.exists())
+
+            self.workspace.live[self.key].append(("text", "done"))
+            self.workspace.finish(self.project, "coordinator")
+            self.assertEqual(launched, [("codex", (snapshot,))])
+            self.assertTrue(snapshot.exists())  # still there during the active turn
+            self.assertEqual(self.workspace.turn_attachments[self.key], (snapshot,))
+            self.assertIn("Attached images: shot.png", self.workspace.history(self.project, "coordinator")[0][1])
+
+            self.workspace.live[self.key].append(("text", "done"))
+            self.workspace.finish(self.project, "coordinator")
+            self.assertFalse(snapshot.exists())
+            self.assertNotIn(self.key, self.workspace.turn_attachments)
+
+            # Cancelling a queued turn removes its snapshot too.
+            self.workspace.active[self.key] = (str(self.project), "coordinator", "codex", "")
+            self.workspace.submit(self.project, "coordinator", "queued", attachments=[self.jpg])
+            cancelled = self.workspace.pending[self.key][0][3][0]
+            self.assertTrue(cancelled.exists())
+            self.workspace.halt(self.project, "coordinator")
+            self.assertFalse(self.workspace.pending[self.key])
+            self.assertFalse(cancelled.exists())
+
+    def test_image_turn_is_kept_when_the_route_loses_image_support_and_later_turns_run(self):
+        launched = []
+
+        def fake_command(provider, model, session, prompt, access="project", endpoint=None, attachments=None):
+            launched.append((provider, tuple(attachments or ())))
+            return ["fake"], ""
+
+        future = Future()
+        future.set_result(None)
+        with mock.patch("agenthandler.providers.command", side_effect=fake_command), \
+                mock.patch.object(self.workspace.pool, "submit", return_value=future):
+            self.workspace.active[self.key] = (str(self.project), "coordinator", "codex", "")
+            self.workspace.submit(self.project, "coordinator", "look", attachments=[self.png])
+            snapshot = self.workspace.pending[self.key][0][3][0]
+            self.workspace.submit(self.project, "coordinator", "plain")
+            self.workspace.save_setting(self.project, "coordinator", "deepseek")
+            del self.workspace.active[self.key]
+            self.workspace.start(self.project, "coordinator")
+            self.assertEqual([provider for provider, _ in launched], ["deepseek"])  # the plain turn ran
+            self.assertTrue(snapshot.exists())  # the image turn is parked, not discarded
+            self.assertTrue(any(author == "Error" for author, _ in self.workspace.history(self.project, "coordinator")))
+            self.workspace.save_setting(self.project, "coordinator", "codex")
+            del self.workspace.active[self.key]
+            self.workspace.submit(self.project, "coordinator", "again")
+            self.assertEqual(launched[-1], ("codex", (snapshot,)))
+
+    def test_unsupported_route_rejects_images_before_queueing(self):
+        self.workspace.save_setting(self.project, "coordinator", "deepseek")
+        with self.assertRaises(ValueError) as caught:
+            self.workspace.submit(self.project, "coordinator", "look", attachments=[self.png])
+        self.assertIn("deepseek", str(caught.exception))
+        self.assertIn("codex", str(caught.exception))
+        self.assertFalse(self.workspace.pending[self.key])
+        self.assertEqual(self.workspace.history(self.project, "coordinator"), [])
 
 
 if __name__ == "__main__":

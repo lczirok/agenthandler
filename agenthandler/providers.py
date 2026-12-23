@@ -1,5 +1,6 @@
 """Translate agent CLI events into conversation updates."""
 
+import base64
 import concurrent.futures
 import gzip
 import http.client
@@ -24,6 +25,7 @@ import urllib.request
 
 from . import config
 from .ollama import DEFAULT_BASE_URL as OLLAMA_BASE_URL
+from . import clipboard
 from .ollama import opener as ollama_opener, sanitized_endpoint
 
 
@@ -345,6 +347,21 @@ def affordable_agent_model(provider, supported=None):
         if agent_model_allowed(provider, candidate):
             return candidate
     return ""
+
+
+IMAGE_PROVIDERS = frozenset({"codex", "claude"})
+
+
+def accepts_images(provider):
+    """Whether PROVIDER can attach screenshot files to a turn."""
+    return provider in IMAGE_PROVIDERS
+
+
+def image_support_error(provider):
+    """Clear user-facing feedback for a route that cannot accept image attachments."""
+    if provider == "demo":
+        return "Demo mode cannot attach images."
+    return f"{provider} cannot attach images. Switch to codex or claude, or remove the attached image(s)."
 
 
 AUTH_COMMANDS = {
@@ -1111,20 +1128,37 @@ ACCESS_ARGS = {
 OPENCODE_READ_ONLY = json.dumps({"permission": {"edit": "deny", "bash": "deny", "webfetch": "allow"}})
 
 
-def command(provider, model, session, prompt, access="project", endpoint=None):
+def command(provider, model, session, prompt, access="project", endpoint=None, attachments=None):
+    attachments = tuple(Path(path) for path in (attachments or ()))
+    if attachments and not accepts_images(provider):
+        raise ValueError(image_support_error(provider))
     if provider == "demo":
         return [sys.executable, "-u", "-c", DEMO], prompt
     model_args = ["--model", model] if model else []
     access_args = ACCESS_ARGS[provider][access]
     if provider == "codex":
+        # Codex exposes -i/--image on both `exec` and `exec resume`; repeat it for each image.
+        image_args = [arg for path in attachments for arg in ("--image", str(path))]
         args = ["codex", "exec", *access_args]
         if session:
-            args += ["resume", session]
+            args += ["resume", session, *image_args]
+        else:
+            args += image_args
         return args + ["--json", "--skip-git-repo-check", *model_args, "-"], prompt
     if provider == "claude":
         args = ["claude", "-p", "--verbose", "--output-format", "stream-json", *access_args]
         if session:
             args += ["--resume", session]
+        if attachments:  # base64 image blocks over stream-json stdin: no file access for the model
+            content = []
+            for path in attachments:
+                data, _, kind = clipboard.load_image(path)
+                content.append({"type": "image", "source": {
+                    "type": "base64", "media_type": clipboard.SUPPORTED_IMAGES[kind],
+                    "data": base64.b64encode(data).decode()}})
+            content.append({"type": "text", "text": prompt})
+            message = {"type": "user", "message": {"role": "user", "content": content}}
+            return args + ["--input-format", "stream-json", *model_args], json.dumps(message) + "\n"
         return args + model_args, prompt
     if provider == "deepseek":
         args = [sys.executable, "-I", "-u", str(Path(__file__).with_name("deepseek.py")),

@@ -1,6 +1,7 @@
 """Run the AgentHandler terminal app."""
 
 import argparse
+from dataclasses import dataclass
 from importlib.metadata import version
 import math
 import os
@@ -9,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -21,8 +23,8 @@ from textual.screen import ModalScreen, Screen
 from textual.widgets import (DataTable, DirectoryTree, Footer, Input, Markdown, OptionList, Static,
                              TabbedContent, TabPane, TextArea, Tree)
 
-from . import commands, config, knowledge
-from .providers import AUTH_COMMANDS, OLLAMA_BASE_URL, connection_status, test
+from . import clipboard, commands, config, knowledge
+from .providers import AUTH_COMMANDS, OLLAMA_BASE_URL, connection_status, models, test
 from .workspace import DELEGATION, TASKS, PROVIDERS, Workspace
 
 STATES = {"running": ("●", "yellow"), "done": ("✓", "green"), "failed": ("✗", "red"),
@@ -115,6 +117,13 @@ class NamePrompt(ModalScreen):
         self.dismiss(event.value.strip() or None)
 
 
+@dataclass
+class PendingImage:
+    name: str
+    path: Path
+    temporary: bool = False
+
+
 class MessageBox(TextArea):
     """Prompt box that wraps and grows with the text. Enter sends; Shift+Enter or Ctrl+J adds a line."""
 
@@ -127,6 +136,20 @@ class MessageBox(TextArea):
         self.text = text
         self.move_cursor(self.document.end)
 
+    def action_paste(self):
+        self.app.paste_from_clipboard(self)
+
+    def paste_text(self):
+        super().action_paste()
+
+    async def _on_paste(self, event):
+        paths = clipboard.paths_from_text(event.text, base=getattr(self.app, "project", None))
+        if paths:
+            event.stop()
+            self.app.attach_paths(paths)
+            return
+        await super()._on_paste(event)
+
     async def _on_key(self, event):
         if event.key == "enter":
             event.stop(), event.prevent_default()
@@ -134,6 +157,9 @@ class MessageBox(TextArea):
         elif event.key in ("shift+enter", "ctrl+j"):
             event.stop(), event.prevent_default()
             self.insert("\n")
+        elif event.key == "backspace" and not self.text and self.app.attachments:
+            event.stop(), event.prevent_default()
+            self.app.remove_attachment(-1)
         elif event.key in ("up", "down") and self.app.completions:
             event.stop(), event.prevent_default()  # arrows walk the / command list while it is open
             self.app.action_hint(1 if event.key == "down" else -1)
@@ -1069,6 +1095,9 @@ class AgentHandler(App):
     #working { height: 1; padding: 0 1; display: none; }
     #hints { height: auto; max-height: 14; background: $boost; border: none; display: none; }
     #message { height: auto; max-height: 10; }
+    #attachments { height: auto; padding: 0 1; display: none; }
+    #attachments Static { width: auto; margin: 0 1 0 0; padding: 0 1; background: $boost; }
+    #attachments Static:hover { background: $accent; color: $background; }
     """
     BINDINGS = [
         Binding("tab", "agent(1)", "Next agent", priority=True),
@@ -1103,6 +1132,9 @@ class AgentHandler(App):
         self.anchor = self.range_end = None  # where a Shift range starts, and where Shift+arrows left it
         self.knowledge_folded = True  # default collapsed; restored from the project setting on mount/select
         self.knowledge_view = None
+        self.composer_serial = 0  # bumped per sent message to drop stale clipboard captures
+        self.attachments = []  # pending screenshot files for the composer
+        self._pending_dir = None
 
     def compose(self) -> ComposeResult:
         with Horizontal():
@@ -1117,7 +1149,8 @@ class AgentHandler(App):
                 yield Vertical(id="chats")
                 yield Static(Text("● working…", "yellow"), id="working")
                 yield OptionList(id="hints")
-                yield MessageBox(id="message", placeholder="Message the selected agent · / for commands · Shift+Enter for a new line")
+                yield Horizontal(id="attachments")
+                yield MessageBox(id="message", placeholder="Message the selected agent · / for commands · paste a screenshot · Shift+Enter for a new line")
         yield TwoLineFooter()
 
     def on_mount(self):
@@ -1612,6 +1645,9 @@ class AgentHandler(App):
         elif event.widget is not None and event.widget.id == "knowledge" and event.button == 1:
             event.stop()
             self.toggle_knowledge()
+        elif event.widget is not None and event.button == 1 and getattr(event.widget, "attachment_index", None) is not None:
+            event.stop()
+            self.remove_attachment(event.widget.attachment_index)
 
     def restore_knowledge_folded(self, project):
         self.knowledge_folded = self.workspace.setting(project, "knowledge_folded") != "0"
@@ -2017,13 +2053,117 @@ class AgentHandler(App):
         child = data[2] if is_external_child(data) else None
         self.select(project, role or "coordinator", child)
 
+    def pending_dir(self):
+        if self._pending_dir is None:
+            self._pending_dir = Path(tempfile.mkdtemp(prefix="agenthandler-pending-"))
+        return self._pending_dir
+
+    def attach_paths(self, paths):
+        """Validate and queue image paths in the composer; returns how many were added."""
+        added = 0
+        for source in paths:
+            try:
+                data, name, _ = clipboard.load_image(source)  # snapshot the bytes now, send the snapshot
+                path = clipboard.write_private(data, name, self.pending_dir())
+            except (OSError, ValueError) as error:
+                self.notify(str(error), severity="error", timeout=8, markup=False)
+                continue
+            self.attachments.append(PendingImage(name, path, temporary=True))
+            added += 1
+        self.refresh_attachments()
+        return added
+
+    def attach_clipboard_image(self, data, name):
+        try:
+            path = clipboard.write_private(data, name, self.pending_dir())
+        except (OSError, ValueError) as error:
+            self.notify(str(error), severity="error", timeout=8, markup=False)
+            return
+        self.attachments.append(PendingImage(Path(name).name or path.name, path, temporary=True))
+        self.refresh_attachments()
+
+    def paste_from_clipboard(self, field):
+        """Look for a native clipboard screenshot off the UI thread, else paste text normally."""
+        context = (self.project, self.role, self.composer_serial)
+
+        def work():
+            image, error = None, None
+            try:
+                image = clipboard.read_clipboard_image()
+            except ValueError as problem:
+                error = str(problem)
+            except Exception:
+                image = None
+
+            def done():
+                if context != (self.project, self.role, self.composer_serial):
+                    return  # another agent was selected or a message was sent meanwhile
+                if error:
+                    self.notify(error, severity="error", timeout=8, markup=False)
+                elif image:
+                    self.attach_clipboard_image(*image)
+                else:
+                    field.paste_text()
+            try:
+                self.call_from_thread(done)
+            except RuntimeError:
+                pass
+        self.run_worker(work, thread=True, exclusive=True, group="clipboard-image", exit_on_error=False)
+
+    def remove_attachment(self, index):
+        if not self.attachments:
+            return
+        try:
+            item = self.attachments.pop(index)
+        except IndexError:
+            return
+        if item.temporary:
+            item.path.unlink(missing_ok=True)
+        self.refresh_attachments()
+        field = self.query_one("#message", MessageBox)
+        field.focus()
+
+    def clear_attachments(self):
+        for item in self.attachments:
+            if item.temporary:
+                item.path.unlink(missing_ok=True)
+        self.attachments.clear()
+        self.refresh_attachments()
+
+    def refresh_attachments(self):
+        if not self.is_running:
+            return
+        bar = self.query_one("#attachments", Horizontal)
+        bar.remove_children()
+        for index, item in enumerate(self.attachments):
+            chip = Static(f"✕ {item.name}", classes="attachment")
+            chip.attachment_index = index
+            bar.mount(chip)
+        bar.display = bool(self.attachments)
+
+    def on_unmount(self):
+        for item in self.attachments:
+            if item.temporary:
+                item.path.unlink(missing_ok=True)
+        self.attachments.clear()
+        if self._pending_dir is not None:
+            shutil.rmtree(self._pending_dir, ignore_errors=True)
+            self._pending_dir = None
+
     def send(self, field):
         text = field.value.strip()
-        if not text:
+        if not text and not self.attachments:
             return
         if self.completions:
             index = self.query_one("#hints", OptionList).highlighted or 0
             return self.pick(index, run=commands.ready(text))
+        if text:
+            paths = clipboard.paths_from_text(text, base=self.project)
+            if paths is not None:
+                if self.attach_paths(paths):
+                    field.value = ""
+                    self.tick()
+                return
         if text.startswith("/"):
             try:
                 message = commands.run(self, text)
@@ -2032,8 +2172,23 @@ class AgentHandler(App):
             if message:
                 self.notify(message)
         else:
-            self.workspace.submit(self.project, self.role, text)
+            attachments = [item.path for item in self.attachments]
+            if attachments:
+                try:
+                    problem = self.workspace.image_error(self.project, self.role)
+                except (ValueError, AttributeError) as error:
+                    problem = str(error)
+                if problem:
+                    return self.notify(problem, severity="warning", timeout=8, markup=False)
+                try:
+                    self.workspace.submit(self.project, self.role, text, attachments=attachments)
+                except (OSError, ValueError) as error:
+                    return self.notify(str(error), severity="error", timeout=8, markup=False)
+                self.clear_attachments()
+            else:
+                self.workspace.submit(self.project, self.role, text)
         field.value = ""
+        self.composer_serial += 1
         self.tick()
 
     def on_text_area_changed(self, event):

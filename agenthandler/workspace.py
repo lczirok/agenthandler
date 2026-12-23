@@ -1,6 +1,7 @@
 """Project conversations, subprocess lifecycle, and worker handoffs."""
 
 from collections import defaultdict, deque
+from collections.abc import Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from itertools import chain, zip_longest
 import hashlib
@@ -10,15 +11,17 @@ from pathlib import Path
 from queue import Empty, SimpleQueue
 import re
 import select
+import shutil
 import signal
 import socket
 import sqlite3
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
 
-from . import config, knowledge, providers
+from . import clipboard, config, knowledge, providers
 
 
 WAKE_DELAY = 3  # seconds to batch worker reports before waking the coordinator
@@ -348,6 +351,9 @@ class Workspace:
         self.nudge_turns = set()
         self.live = defaultdict(list)
         self.problems = {}
+        self.parked = defaultdict(list)  # (project, role) -> image turns waiting for an image-capable route
+        self.turn_attachments = {}  # (project, role) -> tuple of private snapshot paths for the active turn
+        self._attachment_root = None
         self.task_changes = defaultdict(int)  # per project; the app flashes when it moves
         self.stop = threading.Event()
         self.lock = threading.Lock()
@@ -2399,11 +2405,51 @@ class Workspace:
                     and self.parent_of(project, role) == "coordinator"):
                 self.submit(project, role, message.strip(), author="Supervisor")
 
-    def submit(self, project, role, message, author="You", frontier_auth=None):
+    def snapshot_attachment(self, source):
+        """Copy SOURCE into a private snapshot folder and return the snapshot path."""
+        if self._attachment_root is None:
+            self._attachment_root = Path(tempfile.mkdtemp(prefix="agenthandler-images-"))
+        return clipboard.copy_private(source, self._attachment_root)
+
+    @staticmethod
+    def discard_attachments(paths):
+        """Remove private attachment snapshots once their turn finished or was cancelled."""
+        for path in paths or ():
+            try:
+                Path(path).unlink(missing_ok=True)
+            except OSError:
+                pass
+            try:
+                Path(path).parent.rmdir()
+            except OSError:
+                pass
+
+    def image_error(self, project, role):
+        """Clear reason ROLE's current route cannot accept images, or '' when it can."""
+        provider = "demo" if self.demo else self.configured_route(project, role)[0]
+        return "" if providers.accepts_images(provider) else providers.image_support_error(provider)
+
+    def submit(self, project, role, message, author="You", frontier_auth=None,
+               attachments: Sequence[Path | str] | None = None):
         if author == "You":  # the user stepping in resets the failure strikes
             self.fail_count = {k: v for k, v in self.fail_count.items() if k[0] != project}
-        self.add(project, role, author, message)
-        entry = (author, message) if frontier_auth is None else (author, message, frontier_auth)
+        snapshots = []
+        if attachments:
+            provider = "demo" if self.demo else self.configured_route(project, role)[0]
+            if not providers.accepts_images(provider):
+                raise ValueError(providers.image_support_error(provider))
+            try:
+                for source in attachments:
+                    snapshots.append(self.snapshot_attachment(source))
+            except (OSError, ValueError):
+                self.discard_attachments(snapshots)
+                raise
+        body = message
+        if snapshots:
+            note = "Attached images: " + ", ".join(path.name for path in snapshots)
+            body = f"{message}\n\n{note}" if message.strip() else note
+        self.add(project, role, author, body)
+        entry = (author, body, frontier_auth, tuple(snapshots))
         self.pending[project, role].append(entry)
         self.start(project, role)
 
@@ -2450,12 +2496,10 @@ class Workspace:
         key = project, role
         if key in self.active or not self.pending[key] or not self.owns():
             return
+        if self.parked.get(key) and not self.image_error(project, role):  # route can take images again
+            self.pending[key].extendleft(reversed(self.parked.pop(key)))
         entry = self.pending[key].popleft()
-        if len(entry) == 3:
-            author, message, auth_id = entry
-        else:
-            author, message = entry
-            auth_id = None
+        author, message, auth_id, attachments = (*entry, None, ())[:4]  # tolerate short legacy entries
         # Only the turn that really carries the summary prompt is a compaction, not one queued before it.
         self.compacting[key] = author == "System" and message == SUMMARIZE
         try:
@@ -2486,6 +2530,11 @@ class Workspace:
                 model = self.effective_agent_model(project, provider, model)
             if self.demo:
                 provider, model = "demo", ""
+            if attachments and not providers.accepts_images(provider):
+                self.parked[key].append(entry)  # keep the snapshots; the other queued turns still run
+                self.add(project, role, "Error", providers.image_support_error(provider).replace(
+                    "or remove the attached image(s).", "then send any message to retry this one."))
+                return self.start(project, role)
             identity = (str(project), role, provider, model)
             existing = self.session_for(project, role, provider, model)
             # A supervision check gets no transcript and never resumes the user's session.
@@ -2501,9 +2550,10 @@ class Workspace:
                 endpoint, error = self.ollama_endpoint(project)
                 if error:
                     raise ValueError(error)
-            command, stdin = providers.command(provider, model, existing, prompt,
-                                               access, endpoint=endpoint)
+            command, stdin = providers.command(provider, model, existing, prompt, access,
+                                               endpoint=endpoint, attachments=attachments)
         except (OSError, ValueError, AttributeError, subprocess.SubprocessError) as error:
+            self.discard_attachments(attachments)
             self.add(project, role, "Error", str(error))
             return
         self.active[key] = identity
@@ -2512,6 +2562,10 @@ class Workspace:
         with self.db:
             self.db.execute("INSERT OR REPLACE INTO inflight VALUES (?, ?, ?, ?, ?, ?)",
                             (str(project), role, provider, time.time(), os.getpid(), socket.gethostname()))
+        if attachments:
+            self.turn_attachments[key] = tuple(attachments)
+        else:
+            self.turn_attachments.pop(key, None)
         if author == "Supervisor":  # a corrective turn must never queue another correction
             self.nudge_turns.add(key)
         self.started[key] = time.monotonic()
@@ -3064,6 +3118,7 @@ class Workspace:
         switched = key in self.switched
         self.switched.discard(key)
         self.turn_ids.pop(key, None)
+        self.discard_attachments(self.turn_attachments.pop(key, ()))
         self.nudge_turns.discard(key)
         with self.db:
             self.db.execute("DELETE FROM inflight WHERE project=? AND role=?", (str(project), role))
@@ -3673,6 +3728,8 @@ class Workspace:
 
     def halt(self, project, role):
         """Drop the queued messages for ROLE and stop its running turn."""
+        for entry in self.pending[project, role]:
+            self.discard_attachments(entry[3:] and entry[3])
         self.pending[project, role].clear()
         if role != "coordinator":
             self._invalidate_frontier_requests(project, worker=role, statuses=("approved",))
@@ -3737,7 +3794,7 @@ class Workspace:
                  (new, key, f"context:{old}", f"summary:{old}", f"repo:{old}")),
             ):
                 self.db.execute(sql, args)
-        for table in (self.live, self.problems, self.pending, self.context):
+        for table in (self.live, self.problems, self.pending, self.context, self.turn_attachments, self.parked):
             if (project, old) in table:
                 table[project, new] = table.pop((project, old))
 
@@ -3792,4 +3849,7 @@ class Workspace:
             try:
                 self.pool.shutdown(cancel_futures=True)
             finally:
+                if self._attachment_root is not None:
+                    shutil.rmtree(self._attachment_root, ignore_errors=True)
+                    self._attachment_root = None
                 self.db.close()

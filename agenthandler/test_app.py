@@ -5,11 +5,14 @@ from concurrent.futures import Future
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import time
 import unittest
 from unittest import mock
 
+from textual import events as textual_events
+from textual.containers import Horizontal
 from textual.widgets import Input, Markdown, Tree
 
 from . import commands, knowledge
@@ -1660,6 +1663,169 @@ class DemoFlow(unittest.IsolatedAsyncioTestCase):
             await pilot.pause(0.2)
             self.assertTrue(restarted_again.knowledge_folded)
             self.assertEqual(len(str(restarted_again.query_one("#knowledge").render()).strip().splitlines()), 1)
+
+
+PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+JPEG_BYTES = b"\xff\xd8\xff\xe0" + b"\x00" * 16
+
+
+class ScreenshotTest(unittest.IsolatedAsyncioTestCase):
+    async def test_clipboard_screenshot_attaches_while_text_paste_stays_intact(self):
+        project = Path(tempfile.mkdtemp())
+        workspace = Workspace(":memory:", demo=True)
+        self.addCleanup(workspace.close)
+        app = AgentHandler(workspace, [project])
+        async with app.run_test(size=(120, 35)) as pilot:
+            await pilot.pause(0.1)
+            field = app.query_one("#message", MessageBox)
+            bar = app.query_one("#attachments", Horizontal)
+            self.assertFalse(bar.display)
+            with mock.patch("agenthandler.clipboard.read_clipboard_image", return_value=(PNG_BYTES, "screenshot.png")):
+                await pilot.press("ctrl+v")
+                await settle(app, pilot, lambda: len(app.attachments) == 1)
+            await pilot.pause(0.1)
+            self.assertTrue(bar.display)
+            chips = list(bar.query("Static"))
+            self.assertEqual(len(chips), 1)
+            self.assertIn("screenshot.png", str(chips[0].render()))
+            staged = app.attachments[0].path
+            self.assertTrue(staged.exists())
+            await pilot.click(chips[0])
+            await settle(app, pilot, lambda: not app.attachments)
+            self.assertFalse(bar.display)
+            self.assertFalse(staged.exists())
+
+            app._clipboard = "ordinary text"
+            with mock.patch("agenthandler.clipboard.read_clipboard_image", return_value=None):
+                await pilot.press("ctrl+v")
+                await settle(app, pilot, lambda: field.value == "ordinary text")
+            self.assertEqual(field.value, "ordinary text")
+
+    async def test_late_clipboard_capture_is_dropped_after_switching_agent(self):
+        project = Path(tempfile.mkdtemp())
+        workspace = Workspace(":memory:", demo=True)
+        self.addCleanup(workspace.close)
+        app = AgentHandler(workspace, [project])
+        async with app.run_test(size=(120, 35)) as pilot:
+            await pilot.pause(0.1)
+
+            def slow(*args, **kwargs):
+                app.role = "other"  # the user selected another agent while the capture ran
+                return PNG_BYTES, "late.png"
+            with mock.patch("agenthandler.clipboard.read_clipboard_image", side_effect=slow):
+                await pilot.press("ctrl+v")
+                await pilot.pause(0.5)
+            self.assertEqual(app.attachments, [])
+
+    async def test_attached_file_is_snapshotted_so_later_edits_are_not_sent(self):
+        project = Path(tempfile.mkdtemp())
+        shot = project / "shot.png"
+        shot.write_bytes(PNG_BYTES)
+        workspace = Workspace(":memory:", demo=True)
+        self.addCleanup(workspace.close)
+        app = AgentHandler(workspace, [project])
+        async with app.run_test(size=(120, 35)) as pilot:
+            await pilot.pause(0.1)
+            app.attach_paths([shot])
+            shot.write_bytes(b"swapped")
+            self.assertEqual(app.attachments[0].path.read_bytes(), PNG_BYTES)
+
+    async def test_pasted_and_typed_paths_attach_and_invalid_images_warn(self):
+        project = Path(tempfile.mkdtemp())
+        image = project / "shot.png"
+        image.write_bytes(PNG_BYTES)
+        gif = project / "anim.gif"
+        gif.write_bytes(b"GIF89a")
+        workspace = Workspace(":memory:", demo=True)
+        self.addCleanup(workspace.close)
+        app = AgentHandler(workspace, [project])
+        notified = []
+        async with app.run_test(size=(120, 35)) as pilot:
+            await pilot.pause(0.1)
+            field = app.query_one("#message", MessageBox)
+            bar = app.query_one("#attachments", Horizontal)
+            await field._on_paste(textual_events.Paste(str(image)))
+            await pilot.pause(0.1)
+            self.assertEqual([item.name for item in app.attachments], ["shot.png"])
+            self.assertEqual(field.value, "")
+            app.remove_attachment(0)
+            await field._on_paste(textual_events.Paste(image.as_uri()))
+            await pilot.pause(0.1)
+            self.assertEqual([item.name for item in app.attachments], ["shot.png"])
+            app.remove_attachment(0)
+            await field._on_paste(textual_events.Paste("not a path"))
+            await pilot.pause(0.1)
+            self.assertEqual(field.value, "not a path")
+            self.assertFalse(app.attachments)
+
+            field.value = str(image)
+            await pilot.press("enter")
+            await pilot.pause(0.1)
+            self.assertEqual([item.name for item in app.attachments], ["shot.png"])
+            self.assertEqual(field.value, "")
+            self.assertTrue(bar.display)
+
+            # The demo route cannot attach images; feedback is shown and the pending file is kept.
+            app.notify = lambda message, **kwargs: notified.append(str(message))
+            field.value = "describe this"
+            await pilot.press("enter")
+            await pilot.pause(0.1)
+            self.assertTrue(any("Demo mode cannot attach images" in message for message in notified), notified)
+            self.assertEqual(workspace.history(project, "coordinator"), [])
+            self.assertEqual(field.value, "describe this")
+            self.assertEqual(len(app.attachments), 1)
+            field.value = ""
+            await pilot.press("backspace")
+            await pilot.pause(0.1)
+            self.assertFalse(app.attachments)
+
+            field.value = str(gif)
+            await pilot.press("enter")
+            await pilot.pause(0.1)
+            self.assertTrue(any("only PNG and JPEG" in message for message in notified), notified)
+            self.assertFalse(app.attachments)
+
+    async def test_codex_turn_receives_a_private_snapshot_then_cleans_it_up(self):
+        project = Path(tempfile.mkdtemp())
+        image = project / "shot.png"
+        image.write_bytes(PNG_BYTES)
+        workspace = Workspace(":memory:", demo=True)
+        self.addCleanup(workspace.close)
+        app = AgentHandler(workspace, [project])
+        captured = []
+
+        def fake_command(provider, model, session, prompt, access="project", endpoint=None, attachments=None):
+            snapshots = list(attachments or ())
+            captured.append({
+                "provider": provider, "attachments": snapshots, "prompt": prompt,
+                "exists": [path.exists() for path in snapshots],
+                "modes": [path.stat().st_mode & 0o777 for path in snapshots],
+                "data": [path.read_bytes() for path in snapshots],
+            })
+            return [sys.executable, "-c", 'print(\'{"type":"text","text":"ok"}\')'], ""
+
+        async with app.run_test(size=(120, 35)) as pilot:
+            await pilot.pause(0.1)
+            workspace.demo = False
+            workspace.save_setting(project, "coordinator", "codex")
+            field = app.query_one("#message", MessageBox)
+            field.value = str(image)
+            await pilot.press("enter")
+            await pilot.pause(0.1)
+            field.value = "What is in this screenshot?"
+            with mock.patch("agenthandler.providers.command", side_effect=fake_command):
+                await pilot.press("enter")
+                await settle(app, pilot, lambda: captured and not workspace.active)
+            self.assertEqual(captured[0]["provider"], "codex")
+            snapshot = captured[0]["attachments"][0]
+            self.assertNotEqual(snapshot, image.resolve())
+            self.assertEqual(captured[0]["exists"], [True])
+            self.assertEqual(captured[0]["modes"], [0o600])
+            self.assertEqual(captured[0]["data"], [PNG_BYTES])
+            self.assertIn("What is in this screenshot?", captured[0]["prompt"])
+            self.assertFalse(snapshot.exists())  # kept through the turn, removed when it finished
+            self.assertFalse(app.attachments)
+            self.assertTrue(image.exists())
 
 
 class MarkdownTest(unittest.TestCase):

@@ -244,6 +244,11 @@ scalars, comments) so AgentHandler keeps Textual as its only runtime dependency.
   the sidebar lists it underneath, keeping the last five. Select one to read its brief and
   result; what you type still goes to the parent. OpenCode reports a tool only once it has
   ended, and Codex gives no brief or end time for `spawn_agent`.
+- **Screenshots.** Paste (Ctrl+V) a clipboard image or drop an image file into the message box;
+  it shows as a chip above the input (click it or Backspace on an empty box to remove it).
+  Only PNG and JPEG up to 10 MiB are accepted, copied to a private temp snapshot, and passed
+  to the agent as a file argument, never through a shell. Codex (`--image`) and Claude (base64 over stream-json input) accept images;
+  other routes refuse the send with a message instead of dropping the image.
 - **Reading and copying.** Replies render as Markdown. Drag to select and press Ctrl+C;
   the text also goes to `wl-copy`, `xclip` or `xsel` when installed, since GNOME Terminal
   and other VTE terminals ignore the terminal clipboard sequence. Shift+drag uses your
