@@ -52,7 +52,7 @@ AGENT_AFFORDABLE_MODELS = {
 AGENT_FRONTIER_MODELS = {
     "codex": ("gpt-6.3-astra", "gpt-6.2-astra", "gpt-6-astra"),
     "claude": (
-        "opus", "fable", "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8",
+        "opus", "fable", "claude-opus-5-6", "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8",
         "claude-opus-4-7", "claude-opus-4-6", "claude-fable-5", "claude-fable-5-2",
     ),
     "deepseek": (),
