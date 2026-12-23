@@ -28,3 +28,5 @@
 - 2026-12-21 (coordinator): Push from this sandbox works with GIT_SSH_COMMAND='ssh -F /dev/null -o StrictHostKeyChecking=accept-new -i ~/.ssh/id_rsa' (system ssh_config.d has bad ownership). Release 0.1.28 shipped via tag v0.1.28.
 - 2026-12-22 (coordinator): The user does not want to track model benchmarks or prices by hand: rely on the vendors' own benchmarks, and have AgentHandler get model prices and release dates automatically.
 - 2026-12-22 (coordinator): New models in approved families (Sol, Luna, Terra, Sonnet, Haiku, DeepSeek flash/pro) may be allowed and made default automatically from the models.dev catalog when they cost the same or less; more expensive ones are only reported to the user. Frontier models are never automatic, and user-set defaults are never changed.
+- 2026-12-23 (coordinator): The coordinator commits and pushes finished, checked work on its own; releases still need the user's go-ahead.
+- 2026-12-23 (coordinator): Finish porting the old worktree features first, then split the large modules one area per release (move only, no behaviour change). New features get their own module; raise it when a file passes about 800 lines.
