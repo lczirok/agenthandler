@@ -92,6 +92,8 @@ Press **F3**, select a provider, then:
   column shows whether the catalog is fresh, stale with last-good data retained, or a labeled
   cached/bundled fallback.
 - **C** makes the provider the project coordinator.
+  Changing a coordinator's or worker's model later (same provider) keeps its conversation: the
+  saved session carries over, and a running turn finishes on its old model first.
 - **P** opens a project folder and remembers it for later launches.
 
 Then ask the coordinator for something, for example "Have Claude review the architecture

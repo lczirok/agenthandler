@@ -366,6 +366,7 @@ class Workspace:
         self.context = {}  # (project, role) -> latest input-token count the CLI reported
         self.compacting = {}  # (project, role) while a /compact or auto-compact turn is running
         self.seen = {}  # (project, role) -> newest worker-report id shown in the running turn's prompt
+        self.switched = set()  # (project, role) whose model changed during the running turn
         self.pending_sent = {}  # (project, role) -> {name: (provider, model, digest)} committed on success
         self.pending_reports = {}  # (project, role) -> (provider, model, newest report id shown) on success
         self.last_recovery = time.monotonic()
@@ -1891,9 +1892,77 @@ class Workspace:
             raise ValueError(f"Invalid provider or model for {role}")
         return provider, model
 
+    def session_for(self, project, role, provider, model):
+        """The saved session id for this exact project/role/provider/model, or None.
+
+        Sessions stay keyed by model so two models never share an id. Legacy rows may have
+        a NULL or blank model (SQLite allows duplicate NULL keys), so match both and let
+        the newest row win deterministically.
+        """
+        wanted = model if isinstance(model, str) else ""
+        row = self.db.execute(
+            "SELECT session FROM sessions WHERE project=? AND role=? AND provider=? "
+            "AND COALESCE(model, '')=? AND session IS NOT NULL AND session != '' "
+            "ORDER BY rowid DESC LIMIT 1",
+            (str(project), role, provider, wanted),
+        ).fetchone()
+        return row[0] if row else None
+
+    def save_session(self, project, role, provider, model, session):
+        """Replace this route's session row, folding legacy NULL/empty model rows into one key."""
+        key, wanted = str(project), model if isinstance(model, str) else ""
+        with self.db:
+            self.db.execute(
+                "DELETE FROM sessions WHERE project=? AND role=? AND provider=? AND COALESCE(model, '')=?",
+                (key, role, provider, wanted),
+            )
+            self.db.execute("INSERT OR REPLACE INTO sessions VALUES (?, ?, ?, ?, ?)",
+                            (key, role, provider, wanted, session))
+
+    def _outgoing_session(self, project, role, provider, model):
+        """(session, model) the outgoing route really used: a blank cloud model may have run as its resolved default."""
+        models = [model]
+        if not model.strip() and role != "coordinator" and provider not in providers.CHAT_ONLY_PROVIDERS:
+            try:
+                models.append(self.agent_model_decision(project, provider, model)[0])
+            except (ValueError, OSError, AttributeError):
+                pass
+        rows = [(self.session_for(project, role, provider, m), m) for m in dict.fromkeys(models)]
+        rows = [r for r in rows if r[0]]
+        if len(rows) < 2:
+            return rows[0] if rows else (None, None)
+        newest = self.db.execute(  # both exist: the most recently saved one was in use
+            f"SELECT session, model FROM sessions WHERE project=? AND role=? AND provider=? "
+            f"AND COALESCE(model, '') IN ({','.join('?' * len(models))}) AND session != '' "
+            "ORDER BY rowid DESC LIMIT 1", (str(project), role, provider, *models)).fetchone()
+        return (newest[0], newest[1] or "")
+
+    def _carry_cursors(self, project, role, provider, src_model, dst_model, session):
+        """Copy delivery cursors scoped to (src_model, session) to the destination model's scope."""
+        if src_model == dst_model:
+            return
+        old, new = (self._cursor_scope(role, provider, m, session) for m in (src_model, dst_model))
+        for name, value in self.db.execute(
+                "SELECT name, value FROM settings WHERE project=? AND (name LIKE 'sent:%' OR name LIKE 'reports_seen:%')",
+                (str(project),)).fetchall():
+            for prefix in ("sent:", "reports_seen:"):
+                if name.startswith(prefix + old):
+                    self.save_setting(project, prefix + new + name[len(prefix + old):], value)
+
     def set_route(self, project, role, provider, model):
-        """Switch one agent; its next turn starts (or resumes) the session for that provider and model."""
-        if (project, role) in self.active:
+        """Switch one agent; same-provider model changes keep its provider session.
+
+        The new model applies to the next turn (including a follow-up already queued),
+        while a running turn keeps its own identity and model until it finishes. Provider
+        changes still require an idle agent and start a fresh provider session.
+        """
+        model = model if isinstance(model, str) else ""
+        try:
+            old_provider, old_model = self.configured_route(project, role)
+        except (ValueError, OSError, AttributeError):
+            old_provider, old_model = "", ""
+        old_model = old_model if isinstance(old_model, str) else ""
+        if (project, role) in self.active and provider != old_provider:
             raise ValueError(f"{role} is running. Wait for it or interrupt it first.")
         if provider not in PROVIDERS:
             raise ValueError(f"Choose one of: {', '.join(PROVIDERS)}")
@@ -1901,6 +1970,16 @@ class Workspace:
             previous = self.configured_route(project, role)
         except (OSError, ValueError):
             previous = None
+        # Sessions are keyed by the resolved model (an unset Ollama tag becomes the default),
+        # so compare and carry by resolved identity, never by the raw stored value.
+        try:
+            old_resolved = self.resolve_model(project, old_provider, old_model) if old_provider == provider else None
+            new_resolved = self.resolve_model(project, provider, model) if old_provider == provider else None
+        except (ValueError, OSError, AttributeError):
+            old_resolved = new_resolved = None
+        carried = source = None
+        if old_resolved is not None and old_resolved != new_resolved:
+            carried, source = self._outgoing_session(project, role, provider, old_resolved)
         if role == "coordinator":
             self.save_setting(project, "coordinator", provider)
             self.save_setting(project, f"coordinator_model:{provider}", model)
@@ -1908,6 +1987,12 @@ class Workspace:
             with self.db:
                 self.db.execute("INSERT OR REPLACE INTO workers VALUES (?, ?, ?, ?)",
                                 (str(project), role, provider, model))
+        # Only replace the destination's saved session when there is one to carry over.
+        if carried is not None:
+            self.save_session(project, role, provider, new_resolved, carried)
+            self._carry_cursors(project, role, provider, source, new_resolved, carried)
+        if old_resolved != new_resolved and (project, role) in self.active:
+            self.switched.add((project, role))
         if previous is not None and tuple(previous) != (provider, model):
             self._invalidate_frontier_requests(project, worker=role)
 
@@ -2384,7 +2469,7 @@ class Workspace:
                     project, role, author, message, auth_id, provider, model)
                 if problem:
                     self.add(project, role, "Error", problem)
-                    return
+                    return self.start(project, role)  # the rest of the queue still runs
                 with self.db:  # single-use: consume before any subprocess dispatch
                     consumed = self.db.execute(
                         "UPDATE frontier_requests SET status='consumed', consumed=? "
@@ -2393,7 +2478,7 @@ class Workspace:
                 if consumed.rowcount != 1:
                     self.add(project, role, "Error",
                              f"Frontier approval #{auth_id} was already used; request fresh user approval.")
-                    return
+                    return self.start(project, role)
             # Agent-delegated worker turns must use an explicit policy-allowed model. Manual user
             # turns ("You") and system wakes/notifications ("System", including coordinator wakes)
             # bypass this so the user can still select and run any model by hand.
@@ -2402,10 +2487,7 @@ class Workspace:
             if self.demo:
                 provider, model = "demo", ""
             identity = (str(project), role, provider, model)
-            existing = self.db.execute(
-                "SELECT session FROM sessions WHERE project=? AND role=? AND provider=? AND model=?",
-                identity,
-            ).fetchone()
+            existing = self.session_for(project, role, provider, model)
             # A supervision check gets no transcript and never resumes the user's session.
             if key in self.supervising:
                 existing, prompt, access = None, message, "read"
@@ -2419,7 +2501,7 @@ class Workspace:
                 endpoint, error = self.ollama_endpoint(project)
                 if error:
                     raise ValueError(error)
-            command, stdin = providers.command(provider, model, existing[0] if existing else None, prompt,
+            command, stdin = providers.command(provider, model, existing, prompt,
                                                access, endpoint=endpoint)
         except (OSError, ValueError, AttributeError, subprocess.SubprocessError) as error:
             self.add(project, role, "Error", str(error))
@@ -2752,7 +2834,7 @@ class Workspace:
                 sections.append("Summary of the earlier conversation:\n" + summary)
                 self.save_setting(project, f"summary:{role}", "")  # used once
             else:
-                # A new session (first turn, or after a provider/model switch) gets the local transcript.
+                # A new session (first turn, or after a provider switch) gets the local transcript.
                 earlier = [(name, body) for name, body in self.history(project, role, 13)[:-1] if name != "Tool"]
                 if earlier:
                     sections.append("Earlier conversation with this agent:\n" + "\n".join(
@@ -2854,9 +2936,20 @@ class Workspace:
             if key in self.supervising and kind in {"session", "context"}:
                 continue
             if kind == "session":
-                with self.db:
-                    self.db.execute("INSERT OR REPLACE INTO sessions VALUES (?, ?, ?, ?, ?)",
-                                    (*self.active[key], value))
+                identity = self.active.get(key)
+                if identity is None:
+                    continue
+                saved_project, saved_role, provider, model = identity
+                self.save_session(saved_project, saved_role, provider, model, value)
+                # A same-provider model change may already have happened during this turn.
+                # Keep the running turn's identity, but also save the session on the route
+                # that the next turn (or queued follow-up) will use.
+                try:
+                    route_provider, route_model = self.route(project, role)
+                except (ValueError, OSError, AttributeError):
+                    route_provider, route_model = provider, model
+                if key in self.switched and route_provider == provider and route_model != model:
+                    self.save_session(saved_project, saved_role, provider, route_model, value)
             elif kind == "cost":
                 with self.db:
                     self.db.execute("INSERT INTO costs VALUES (?, ?, ?)", (str(project), role, value))
@@ -2968,6 +3061,8 @@ class Workspace:
     def finish(self, project, role):
         key = project, role
         identity = self.active.pop(key)
+        switched = key in self.switched
+        self.switched.discard(key)
         self.turn_ids.pop(key, None)
         self.nudge_turns.discard(key)
         with self.db:
@@ -3021,6 +3116,14 @@ class Workspace:
                 self.save_setting(project, self._report_setting(role, provider, model, session), str(newest))
             if role == "coordinator" and seen is not None:
                 self.save_setting(project, "coordinator_seen", str(seen))
+        if switched:  # the model changed mid-turn: the new route inherits what this turn delivered
+            try:
+                route_provider, route_model = self.route(project, role)
+            except (ValueError, OSError, AttributeError):
+                route_provider, route_model = None, None
+            session = self._current_session(project, role, identity[2], identity[3])
+            if route_provider == identity[2] and session:
+                self._carry_cursors(project, role, route_provider, identity[3], route_model, session)
         if error or not reply:
             self.add(project, role, "Error", error or "No response received. Check CLI login and model configuration.")
         if not error:

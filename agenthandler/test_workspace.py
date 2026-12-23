@@ -1070,6 +1070,231 @@ class HierarchyTest(WorkspaceTest):
         self.assertIn(("You", "direct conversation"), self.workspace.history(self.project, "sub"))
 
 
+class ModelSwitchTest(WorkspaceTest):
+    """Same-provider model switches preserve sessions; provider changes stay isolated."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.project = Path(directory.name) / "project"
+        self.project.mkdir()
+        self.workspace = Workspace(str(Path(directory.name) / "chat.db"), demo=False)
+        self.addCleanup(self.workspace.close)
+        models = mock.patch.object(self.workspace, "model_list", return_value=[])
+        models.start()
+        self.addCleanup(models.stop)
+        self.capture = Capture(self.workspace)
+        self.addCleanup(self.capture.stop)
+
+    def test_idle_same_provider_model_switch_preserves_session(self):
+        project = self.project
+        self.workspace.add_workers(project, [("worker", "claude", "sonnet")])
+        self.workspace.save_session(project, "worker", "claude", "sonnet", "sess-1")
+        self.workspace.set_route(project, "worker", "claude", "opus")
+        self.assertEqual(self.workspace.route(project, "worker"), ("claude", "opus"))
+        self.assertEqual(self.workspace.session_for(project, "worker", "claude", "opus"), "sess-1")
+
+        self.workspace.set_route(project, "coordinator", "claude", "sonnet")
+        self.workspace.save_session(project, "coordinator", "claude", "sonnet", "coord-sess")
+        self.workspace.set_route(project, "coordinator", "claude", "opus")
+        self.assertEqual(self.workspace.route(project, "coordinator"), ("claude", "opus"))
+        self.assertEqual(self.workspace.session_for(project, "coordinator", "claude", "opus"), "coord-sess")
+
+        with mock.patch.object(providers, "command", wraps=providers.command) as command:
+            self.workspace.submit(project, "worker", "hello", "You")
+        command.assert_called_once()
+        args, _ = command.call_args
+        self.assertEqual(args[:3], ("claude", "opus", "sess-1"))
+
+    def test_switch_from_implicit_default_model_loses_no_session(self):
+        project = self.project
+        self.workspace.add_workers(project, [("worker", "ollama", "")])
+        self.workspace.save_setting(project, "model:ollama", "a:1")
+        self.workspace.save_session(project, "worker", "ollama", "a:1", "sess-a")
+        self.workspace.save_session(project, "worker", "ollama", "b:1", "sess-b")
+        self.workspace.set_route(project, "worker", "ollama", "b:1")
+        self.assertEqual(self.workspace.session_for(project, "worker", "ollama", "b:1"), "sess-a")
+        self.assertEqual(self.workspace.session_for(project, "worker", "ollama", "a:1"), "sess-a")
+        # No active session to carry: the destination's saved session must survive.
+        self.workspace.add_workers(project, [("w2", "ollama", "")])
+        self.workspace.save_session(project, "w2", "ollama", "b:1", "sess-keep")
+        self.workspace.set_route(project, "w2", "ollama", "b:1")
+        self.assertEqual(self.workspace.session_for(project, "w2", "ollama", "b:1"), "sess-keep")
+        self.workspace.set_route(project, "worker", "ollama", "")
+        self.assertEqual(self.workspace.session_for(project, "worker", "ollama", "a:1"), "sess-a")
+
+    def test_switch_from_blank_cloud_model_carries_the_delegated_session(self):
+        project, w = self.project, self.workspace
+        w.add_workers(project, [("worker", "claude", "")])
+        w.save_setting(project, "model:claude", "sonnet")
+        w.save_session(project, "worker", "claude", "", "manual")
+        w.save_session(project, "worker", "claude", "sonnet", "delegated")  # newest: used at dispatch
+        w.set_route(project, "worker", "claude", "opus")
+        self.assertEqual(w.session_for(project, "worker", "claude", "opus"), "delegated")
+
+    def test_session_event_without_switch_leaves_other_model_session_alone(self):
+        project, w = self.project, self.workspace
+        w.add_workers(project, [("worker", "claude", "")])
+        w.save_setting(project, "model:claude", "sonnet")
+        w.save_session(project, "worker", "claude", "", "manual")
+        key = project, "worker"
+        w.active[key] = (str(project), "worker", "claude", "sonnet")
+        w.incoming.put((key, "session", "sess-new"))
+        w.update()
+        self.assertEqual(w.session_for(project, "worker", "claude", "sonnet"), "sess-new")
+        self.assertEqual(w.session_for(project, "worker", "claude", ""), "manual")
+
+    def test_switch_carries_delivery_cursors_idle_and_mid_turn(self):
+        project, w = self.project, self.workspace
+        w.add_workers(project, [("worker", "claude", "sonnet")])
+        w.save_session(project, "worker", "claude", "sonnet", "S")
+        w.save_setting(project, "sent:worker:claude:sonnet:S:tasks", "d1")
+        w.save_setting(project, "reports_seen:worker:claude:sonnet:S", "7")
+        w.set_route(project, "worker", "claude", "opus")
+        self.assertEqual(w.setting(project, "sent:worker:claude:opus:S:tasks"), "d1")
+        self.assertEqual(w.setting(project, "reports_seen:worker:claude:opus:S"), "7")
+        # A turn that completes after the switch commits its cursors for the new route too.
+        w.add_workers(project, [("w2", "claude", "sonnet")])
+        key = project, "w2"
+        w.active[key] = (str(project), "w2", "claude", "sonnet")
+        w.live[key].append(("text", "done"))
+        w.pending_sent[key] = {"tasks": ("claude", "sonnet", "d2")}
+        w.set_route(project, "w2", "claude", "opus")
+        w.incoming.put((key, "session", "S2"))
+        w.update()
+        w.finish(project, "w2")
+        self.assertEqual(w.setting(project, "sent:w2:claude:opus:S2:tasks"), "d2")
+
+    def test_rejected_frontier_entry_does_not_block_the_rest_of_the_queue(self):
+        project, w = self.project, self.workspace
+        w.add_workers(project, [("worker", "claude", "sonnet")])
+        w.pending[(project, "worker")].extend([("You", "never", 987654), ("You", "second")])
+        with mock.patch.object(w.pool, "submit") as submit, \
+                mock.patch.object(providers, "command", wraps=providers.command) as command:
+            w.start(project, "worker")
+        submit.assert_called_once()
+        self.assertIn("second", command.call_args[0][3])
+        self.assertNotIn("never", command.call_args[0][3])
+
+    def test_busy_switch_keeps_active_turn_and_applies_to_queued_follow_up(self):
+        project = self.project
+        self.workspace.add_workers(project, [("worker", "claude", "sonnet")])
+        self.workspace.save_session(project, "worker", "claude", "sonnet", "sess-old")
+        key = project, "worker"
+        identity = (str(project), "worker", "claude", "sonnet")
+        self.workspace.active[key] = identity
+        self.workspace.live[key].append(("text", "current turn"))
+        self.workspace.pending[key].append(("You", "queued follow-up"))
+
+        self.workspace.set_route(project, "worker", "claude", "opus")
+        self.assertEqual(self.workspace.active[key], identity)
+        self.assertEqual(self.workspace.route(project, "worker"), ("claude", "opus"))
+        self.assertEqual(self.workspace.session_for(project, "worker", "claude", "opus"), "sess-old")
+
+        with mock.patch.object(providers, "command", wraps=providers.command) as command:
+            self.workspace.finish(project, "worker")
+        command.assert_called_once()
+        args, _ = command.call_args
+        self.assertEqual(args[:3], ("claude", "opus", "sess-old"))
+        self.assertIn("queued follow-up", args[3])
+
+        # Provider changes are still refused while a turn is active.
+        self.workspace.active[key] = identity
+        with self.assertRaises(ValueError) as caught:
+            self.workspace.set_route(project, "worker", "codex", "gpt-x")
+        self.assertIn("is running", str(caught.exception))
+        self.assertEqual(self.workspace.route(project, "worker"), ("claude", "opus"))
+
+    def test_session_event_after_switch_attaches_to_the_new_route(self):
+        project = self.project
+        self.workspace.add_workers(project, [("worker", "claude", "sonnet")])
+        key = project, "worker"
+        identity = (str(project), "worker", "claude", "sonnet")
+        self.workspace.active[key] = identity
+        self.workspace.live[key].append(("text", "current turn"))
+        self.workspace.pending[key].append(("You", "follow-up"))
+
+        self.workspace.set_route(project, "worker", "claude", "opus")
+        self.workspace.incoming.put((key, "session", "sess-late"))
+        self.workspace.update()
+        self.assertEqual(self.workspace.active[key], identity)  # active turn identity stays stable
+        self.assertEqual(self.workspace.session_for(project, "worker", "claude", "sonnet"), "sess-late")
+        self.assertEqual(self.workspace.session_for(project, "worker", "claude", "opus"), "sess-late")
+
+        with mock.patch.object(providers, "command", wraps=providers.command) as command:
+            self.workspace.finish(project, "worker")
+        args, _ = command.call_args
+        self.assertEqual(args[:3], ("claude", "opus", "sess-late"))
+
+    def test_existing_database_uses_outgoing_session_and_reads_legacy_rows(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        project = Path(directory.name) / "project"
+        project.mkdir()
+        database = Path(directory.name) / "legacy.db"
+        db = sqlite3.connect(database)
+        db.executescript("""
+            CREATE TABLE sessions (
+                project TEXT, role TEXT, provider TEXT, model TEXT, session TEXT,
+                PRIMARY KEY (project, role, provider, model)
+            );
+            CREATE TABLE workers (
+                project TEXT, name TEXT, provider TEXT, model TEXT, PRIMARY KEY(project, name)
+            );
+        """)
+        key = str(project)
+        db.execute("INSERT INTO workers VALUES (?, 'legacy', 'claude', 'sonnet')", (key,))
+        db.execute("INSERT INTO sessions VALUES (?, 'legacy', 'claude', 'sonnet', 'sess-sonnet')", (key,))
+        db.execute("INSERT INTO sessions VALUES (?, 'legacy', 'claude', 'opus', 'stale-opus')", (key,))
+        db.execute("INSERT INTO workers VALUES (?, 'blank', 'claude', '')", (key,))
+        db.execute("INSERT INTO sessions VALUES (?, 'blank', 'claude', NULL, 'old-null')", (key,))
+        db.execute("INSERT INTO sessions VALUES (?, 'blank', 'claude', '', 'new-empty')", (key,))
+        db.commit()
+        db.close()
+
+        workspace = Workspace(database, demo=True)
+        self.addCleanup(workspace.close)
+        self.assertEqual(workspace.route(project, "legacy"), ("claude", "sonnet"))
+        workspace.set_route(project, "legacy", "claude", "opus")
+        # The outgoing route's session wins over a stale row already stored for the new model.
+        self.assertEqual(workspace.session_for(project, "legacy", "claude", "opus"), "sess-sonnet")
+        self.assertEqual(workspace.route(project, "legacy"), ("claude", "opus"))
+
+        # Legacy NULL/blank model rows are matched safely and the newest deterministically wins.
+        workspace.set_route(project, "blank", "claude", "sonnet")
+        self.assertEqual(workspace.session_for(project, "blank", "claude", "sonnet"), "new-empty")
+
+    def test_switch_preserves_project_role_and_provider_isolation(self):
+        project, other = self.project, Path(tempfile.mkdtemp())
+        for target in (project, other):
+            self.workspace.add_workers(target, [("worker", "claude", "sonnet"), ("peer", "claude", "sonnet")])
+        self.workspace.set_route(project, "coordinator", "claude", "sonnet")
+        self.workspace.save_session(project, "worker", "claude", "sonnet", "p-worker")
+        self.workspace.save_session(project, "peer", "claude", "sonnet", "p-peer")
+        self.workspace.save_session(project, "coordinator", "claude", "sonnet", "p-coord")
+        self.workspace.save_session(other, "worker", "claude", "sonnet", "o-worker")
+        self.workspace.save_session(project, "worker", "codex", "gpt-x", "p-codex")
+
+        self.workspace.set_route(project, "worker", "claude", "opus")
+        self.assertEqual(self.workspace.session_for(project, "worker", "claude", "opus"), "p-worker")
+        self.assertEqual(self.workspace.session_for(project, "peer", "claude", "sonnet"), "p-peer")
+        self.assertEqual(self.workspace.session_for(project, "coordinator", "claude", "sonnet"), "p-coord")
+        self.assertEqual(self.workspace.session_for(other, "worker", "claude", "sonnet"), "o-worker")
+        self.assertEqual(self.workspace.session_for(project, "worker", "codex", "gpt-x"), "p-codex")
+        self.assertIsNone(self.workspace.session_for(project, "peer", "claude", "opus"))
+        self.assertIsNone(self.workspace.session_for(other, "worker", "claude", "opus"))
+
+        # A provider change does not carry the Claude session into Codex.
+        self.workspace.set_route(project, "worker", "codex", "gpt-y")
+        self.assertEqual(self.workspace.route(project, "worker"), ("codex", "gpt-y"))
+        self.assertIsNone(self.workspace.session_for(project, "worker", "codex", "gpt-y"))
+        self.assertEqual(self.workspace.session_for(project, "worker", "claude", "opus"), "p-worker")
+        with mock.patch.object(providers, "command", wraps=providers.command) as command:
+            self.workspace.submit(project, "worker", "hello", "You")
+        args, _ = command.call_args
+        self.assertEqual(args[:3], ("codex", "gpt-y", None))
+
+
 class ApprovalTest(WorkspaceTest):
     def _lead_sub(self):
         delegate(self.workspace, self.project, {"worker": "lead", "provider": "claude", "task": "lead it"})

@@ -94,6 +94,27 @@ class DemoFlow(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(workspace.setting("", "ollama_url"), "")
                 self.assertNotIn("OLLAMA_BASE_URL", os.environ)
 
+    async def test_settings_route_picker_preserves_same_provider_session(self):
+        project = Path(tempfile.mkdtemp())
+        workspace = Workspace(":memory:", demo=True)
+        self.addCleanup(workspace.close)
+        workspace.set_route(project, "coordinator", "claude", "sonnet")
+        workspace.save_session(project, "coordinator", "claude", "sonnet", "sess-1")
+        app = AgentHandler(workspace, [project])
+        async with app.run_test(size=(140, 40)) as pilot:
+            await pilot.press("f3")
+            self.assertIsInstance(app.screen, Settings)
+            await pilot.press("down")  # provider table order: codex, claude, opencode, deepseek, ollama
+            await pilot.press("m")
+            field = app.screen.query_one(Input)
+            field.value = "opus"
+            await pilot.press("enter")
+            await pilot.pause(0.1)
+            await pilot.press("c")
+            await pilot.pause(0.1)
+            self.assertEqual(workspace.route(project, "coordinator"), ("claude", "opus"))
+            self.assertEqual(workspace.session_for(project, "coordinator", "claude", "opus"), "sess-1")
+
     async def test_long_chat_paging_switching_and_retention(self):
         project = Path(tempfile.mkdtemp())
         workspace = Workspace(":memory:", demo=True)

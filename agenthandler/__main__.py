@@ -518,11 +518,13 @@ class Settings(ModalScreen):
         model = self.workspace.default_model(self.project, self.provider)
         if self.provider == "ollama" and not model:
             return self.notify("Pick an Ollama model tag first (M).", severity="warning")
+        busy = (self.project, "coordinator") in self.workspace.active
         try:
             self.workspace.set_route(self.project, "coordinator", self.provider, model)
         except ValueError as error:
             return self.notify(str(error), severity="warning")
-        self.notify(f"Coordinator now uses {self.provider}.")
+        self.notify(f"Coordinator now uses {self.provider} / {model or 'default'}."
+                    + (" It starts on the next turn." if busy else ""))
         self.render_rows()
 
     def action_sign_in(self):
