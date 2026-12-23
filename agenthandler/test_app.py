@@ -1090,7 +1090,6 @@ class DemoFlow(unittest.IsolatedAsyncioTestCase):
             ("approver", "claude", ""),
         ])
         workspace.add(project, "done-worker", "Done-worker", "finished")
-        workspace.save_setting(project, "worktree:done-worker", str(project / "wt-done"))
         workspace.add(project, "failed-worker", "Error", "failed turn")
         workspace.add(project, "queued", "Queued", "finished")
         workspace.pending[project, "queued"].append(("You", "queued message"))
@@ -1174,7 +1173,6 @@ class DemoFlow(unittest.IsolatedAsyncioTestCase):
             self.assertIn((project, "active-child"), workspace.active)
             self.assertEqual(workspace.history(project, "done-worker"), [("Done-worker", "finished")])
             self.assertEqual(workspace.history(project, "nest-kid"), [("Nest-kid", "finished")])
-            self.assertEqual(workspace.setting(project, "worktree:done-worker"), str(project / "wt-done"))
 
             tasks = {row[2]: row[1] for row in workspace.tasks(project)}
             self.assertEqual(tasks, {"Open task": "open", "Active task": "in-progress"})

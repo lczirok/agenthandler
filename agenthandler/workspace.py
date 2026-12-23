@@ -333,6 +333,7 @@ class Workspace:
         self.incoming = SimpleQueue()
         self.pending = defaultdict(deque)
         self.active = {}
+        self.gone_cache = {}  # (project, name) -> (time, gone) for the sidebar mark
         self.leftover_cache = {}  # project -> (time, count) of leftover worktrees
         self.turn_ids = {}  # (project, role) -> identity of the running turn
         self.started = {}  # when each active turn began, for the elapsed time on screen
@@ -3326,7 +3327,27 @@ class Workspace:
         rows = self.db.execute(
             "SELECT name, value FROM settings WHERE project=? AND name LIKE 'worktree:%'",
             (str(project),)).fetchall()
-        return sorted(n for key, value in rows if value and (n := key[len("worktree:"):]) and n not in active)
+        return sorted(n for key, value in rows if value and (n := key[len("worktree:"):]) and n not in active
+                      and not self.worktree_gone(project, n, value))
+
+    def worktree_gone(self, project, name, path):
+        """True when PATH is missing and branch ah/NAME is verifiably gone (rev-parse exits exactly 1); git runs only for a missing folder."""
+        if Path(path).exists():
+            return False
+        try:
+            return git(self.worker_repo(project, name), "rev-parse", "--verify", "--quiet", f"refs/heads/ah/{name}").returncode == 1
+        except (ValueError, OSError, subprocess.SubprocessError):
+            return False
+
+    def has_worktree(self, project, name):
+        """The sidebar mark for an open worker: a saved worktree that is not gone; re-checked every 5 s."""
+        path = self.worktree(project, name)
+        if not path:
+            return False
+        now, cached = time.monotonic(), self.gone_cache.get((project, name))
+        if not cached or now - cached[0] > 5 or cached[2] != path:
+            cached = self.gone_cache[project, name] = (now, self.worktree_gone(project, name, path), path)
+        return not cached[1]
 
     def leftover_count(self, project):
         """Cached count for the 200 ms sidebar tick; recomputed at most every 5 s or after a change."""
@@ -3389,6 +3410,7 @@ class Workspace:
         self.save_setting(project, f"repo:{name}", str(repo.relative_to(Path(project).resolve())))
         self.save_setting(project, f"worktree:{name}", str(path))
         self.leftover_cache.pop(project, None)
+        self.gone_cache.pop((project, name), None)
         self.link_skills(path, project)
         return str(path)
 
@@ -3518,10 +3540,10 @@ class Workspace:
             raise ValueError("git branch state unknown")
         return "; ".join(parts) or "nothing unmerged", digest.hexdigest()
 
-    def discard_worktree(self, project, name, path, summary):
+    def discard_worktree(self, project, name, path, summary, closing=False):
         """Permanently delete a leftover worktree and its branch ah/NAME, only if nothing changed since SUMMARY
         (the pair returned by discard_summary) was shown."""
-        if self.worktree(project, name) != path or name not in self.leftover_worktrees(project):
+        if self.worktree(project, name) != path or (not closing and name not in self.leftover_worktrees(project)):  # CLOSING: the caller closes the worker next
             raise ValueError("no longer a leftover worktree")
         if (project, name) in self.active or self.pending[project, name]:
             raise ValueError("worker is active or queued")

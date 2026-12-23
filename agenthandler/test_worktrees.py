@@ -238,6 +238,27 @@ class WorktreeTest(unittest.TestCase):
         self.workspace.close_agent(project, name)
         return path
 
+    def test_worktree_removed_outside_the_app_drops_from_count_and_mark(self):
+        project = repo()
+        path = self.closed(project)
+        self.workspace.make_worktree(project, "live")
+        self.workspace.add_workers(project, [("live", "claude", "")])
+        live = Path(self.workspace.worktree(project, "live"))
+        shutil.rmtree(path)  # folder missing but branch ah/fix still exists: stays listed
+        self.assertEqual(self.workspace.leftover_worktrees(project), ["fix"])
+        git(project, "worktree", "prune")
+        git(project, "branch", "-D", "ah/fix")
+        self.assertEqual(self.workspace.leftover_worktrees(project), [])
+        self.assertTrue(self.workspace.has_worktree(project, "live"))
+        git(project, "worktree", "remove", "--force", str(live))
+        self.assertTrue(self.workspace.has_worktree(project, "live"))  # cached for 5 s
+        self.workspace.gone_cache.clear()
+        self.assertTrue(self.workspace.has_worktree(project, "live"))  # branch still there
+        git(project, "branch", "-D", "ah/live")
+        self.workspace.gone_cache.clear()
+        self.assertFalse(self.workspace.has_worktree(project, "live"))
+        self.assertEqual(self.workspace.worktree(project, "fix"), path)  # settings untouched
+
     def test_discard_refuses_shared_path_reopened_or_queued(self):
         project, other = repo(), repo()
         path = self.closed(project)
@@ -352,42 +373,87 @@ class WorktreeTest(unittest.TestCase):
 
 
 class CleanupRemovesLeftovers(unittest.IsolatedAsyncioTestCase):
-    async def test_cleanup_asks_before_deleting_leftover_worktrees(self):
+    async def clean(self, app, pilot):
+        field = app.query_one("#message", MessageBox)
+        field.focus()
+        field.value = "/clean stopped-agents"
+        await pilot.press("enter")
+        await settle(app, pilot, lambda: isinstance(app.screen, Confirm))
+
+    async def test_n_changes_nothing_and_y_closes_and_deletes(self):
         project = repo()
         workspace = Workspace(":memory:", demo=True)
         try:
             path = Path(workspace.make_worktree(project, "fix"))
             (path / "b.txt").write_text("lost\n")
-            workspace.add_workers(project, [("fix", "claude", "")])
-            workspace.close_agent(project, "fix")
+            old = Path(workspace.make_worktree(project, "old"))
+            workspace.add_workers(project, [("fix", "claude", ""), ("old", "claude", "")])
+            workspace.add(project, "fix", "Fix", "finished")
+            workspace.close_agent(project, "old")
+            task = workspace.add_task(project, "Done task")
+            workspace.update_task(project, task, status="done")
             app = AgentHandler(workspace, [project])
             async with app.run_test(size=(140, 40)) as pilot:
                 await pilot.pause(0.3)
-                self.assertIn("1 leftover worktree(s)", str(app.nodes[project, "coordinator"].label))
-                field = app.query_one("#message", MessageBox)
-                field.value = "/clean stopped-agents"
-                await pilot.press("enter")
-                await settle(app, pilot, lambda: isinstance(app.screen, Confirm))
+                await self.clean(app, pilot)
                 self.assertIn(str(path), app.screen.details)
                 self.assertIn("b.txt", app.screen.details)
-                self.assertIn("n keeps them", app.screen.question)
+                self.assertIn("close fix", app.screen.details)
+                self.assertIn(str(old), app.screen.details)
                 await pilot.press("n")
                 await settle(app, pilot, lambda: not isinstance(app.screen, Confirm))
-                self.assertTrue(path.is_dir())
-                self.assertEqual(git(project, "rev-parse", "--verify", "--quiet", "refs/heads/ah/fix").returncode, 0)
+                self.assertIn("fix", workspace.agents(project))
+                self.assertIsNotNone(workspace.task(project, task))
+                self.assertTrue(path.is_dir() and old.is_dir())
                 self.assertEqual(workspace.worktree(project, "fix"), str(path))
+                self.assertEqual(git(project, "rev-parse", "--verify", "--quiet", "refs/heads/ah/fix").returncode, 0)
 
-                field = app.query_one("#message", MessageBox)
-                field.focus()
-                field.value = "/clean stopped-agents"
-                await pilot.press("enter")
-                await settle(app, pilot, lambda: isinstance(app.screen, Confirm))
+                await self.clean(app, pilot)
                 await pilot.press("y")
                 await settle(app, pilot, lambda: not path.exists())
-                self.assertFalse(path.exists())
+                self.assertFalse(path.exists() or old.exists())
+                self.assertNotIn("fix", workspace.agents(project))
+                self.assertIsNone(workspace.task(project, task))
+                self.assertEqual((workspace.worktree(project, "fix"), workspace.worktree(project, "old")), ("", ""))
                 self.assertNotEqual(git(project, "rev-parse", "--verify", "--quiet", "refs/heads/ah/fix").returncode, 0)
-                self.assertEqual(workspace.worktree(project, "fix"), "")
-                await settle(app, pilot, lambda: "leftover" not in str(app.nodes[project, "coordinator"].label))
+        finally:
+            workspace.close()
+
+    async def test_worker_with_unsafe_worktree_stays_open(self):
+        project = repo()
+        workspace = Workspace(":memory:", demo=True)
+        try:
+            path = Path(workspace.make_worktree(project, "fix"))
+            git(path, "checkout", "-q", "--detach")  # discard_summary refuses a detached HEAD
+            workspace.add_workers(project, [("fix", "claude", "")])
+            workspace.add(project, "fix", "Fix", "finished")
+            app = AgentHandler(workspace, [project])
+            async with app.run_test(size=(140, 40)) as pilot:
+                await pilot.pause(0.3)
+                await self.clean(app, pilot)
+                self.assertIn("fix stays open", app.screen.details)
+                await pilot.press("y")
+                await settle(app, pilot, lambda: not isinstance(app.screen, Confirm))
+                self.assertIn("fix", workspace.agents(project))
+                self.assertTrue(path.is_dir())
+        finally:
+            workspace.close()
+
+    async def test_worktree_mark_is_visible_in_narrow_and_wide_sidebar(self):
+        project = repo()
+        workspace = Workspace(":memory:", demo=True)
+        try:
+            workspace.make_worktree(project, "gone")
+            workspace.make_worktree(project, "live")
+            workspace.add_workers(project, [("gone", "claude", ""), ("live", "claude", "")])
+            workspace.close_agent(project, "gone")
+            for width in (80, 120):
+                app = AgentHandler(workspace, [project])
+                async with app.run_test(size=(width, 30)) as pilot:
+                    await pilot.pause(0.5)
+                    svg = app.export_screenshot()
+                    self.assertIn("⑂1", svg, width)  # leftover count on the coordinator row
+                    self.assertIn("⑂", svg.replace("⑂1", ""), width)  # the live worker's own mark
         finally:
             workspace.close()
 

@@ -294,18 +294,16 @@ def context_label(n):
 
 
 def agent_label(workspace, project, role, marked=False):
-    state = workspace.status(project, role)
-    icon, style = STATES[state]
+    icon, style = STATES[workspace.status(project, role)]
     queued = len(workspace.pending[project, role])
-    has_worktree = role != "coordinator" and bool(workspace.worktree(project, role))
+    # The mark sits before the name: the sidebar clips the long route label, never the start of the row.
     leftover = workspace.leftover_count(project) if role == "coordinator" else 0
+    mark = f"⑂{leftover} " if leftover else "⑂ " if role != "coordinator" and workspace.has_worktree(project, role) else ""
     return Text.assemble(("◆ " if marked else "", "bold magenta"), (f"{icon} ", style),
-                         ("⑂ " if has_worktree else "", "cyan"),
+                         (mark, "cyan"),
                          (role, "reverse bold" if marked else "bold" if role == "coordinator" else ""),
                          (f"  {route_label(workspace, project, role)}", "dim"),
-                         ("  worktree" if has_worktree and state in ("done", "failed") else "", "yellow"),
-                         (f"  +{queued} queued" if queued else "", "yellow"),
-                         (f"  ⑂ {leftover} leftover worktree(s)" if leftover else "", "yellow"))
+                         (f"  +{queued} queued" if queued else "", "yellow"))
 
 
 def child_label(row):
@@ -1264,10 +1262,10 @@ class AgentHandler(App):
         """Close stopped workers and clear done tasks/finished observed jobs for PROJECT only.
 
         Active or queued workers, the coordinator, unresolved unknown jobs, open tasks, pending
-        approvals and workers with live descendants are left untouched. Chats and worktrees stay.
+        approvals and workers with live descendants are left untouched. Chats stay. If worktrees are involved,
+        one popup lists everything first and 'n' changes nothing; confirmed worktrees are deleted too.
         """
         workspace = self.workspace
-        closed, tasks_cleared, jobs_cleared = [], 0, 0
 
         def pending_approval_names():
             try:
@@ -1294,7 +1292,7 @@ class AgentHandler(App):
                 stack.extend(child_map.get(child, []))
             return found
 
-        def eligible(name):
+        def eligible(name, gone=()):
             roles = workspace.agents(project)
             if name == "coordinator" or name not in roles:
                 return False
@@ -1304,7 +1302,7 @@ class AgentHandler(App):
                 return False
             if workspace.status(project, name) not in ("done", "failed"):
                 return False
-            if descendants_of(name, roles):
+            if descendants_of(name, roles) - set(gone):  # PLANNED closures count as gone
                 return False
             if name in pending_approval_names():
                 return False
@@ -1326,75 +1324,109 @@ class AgentHandler(App):
         for role in roles:
             walk(role)
 
-        for name in order:  # deepest descendants first, so nested stopped workers go before their parents
-            if name == "coordinator" or not eligible(name):
-                continue
-            workspace.close_agent(project, name)  # existing close semantics: halt, remove from sidebar, keep chat
-            closed.append(name)
-            self.marks.discard((project, name))
-            self.nodes.pop((project, name), None)
-            for key in [key for key in self.chats if key[:2] == (project, name)]:
-                chat = self.chats.pop(key)
-                if chat is not None:
-                    chat.remove()
-
-        for row in workspace.tasks(project):
-            task_id, status = row[0], row[1]
-            if status != "done":
-                continue
-            current = workspace.task(project, task_id)
-            if current is None or current[1] != "done":  # recheck immediately before deleting
-                continue
-            workspace.delete_task(project, task_id)
-            tasks_cleared += 1
-
-        try:
-            child_rows = workspace.db.execute(
-                "SELECT id, status FROM children WHERE project=?", (str(project),)).fetchall()
-        except Exception:
-            child_rows = []
-        for child_id, status in child_rows:
-            if status not in TERMINAL_CHILD_STATUSES:
-                continue
-            current = workspace.db.execute("SELECT status FROM children WHERE project=? AND id=?",
-                                           (str(project), child_id)).fetchone()
-            if current is None or current[0] not in TERMINAL_CHILD_STATUSES:
-                continue  # recheck immediately: never delete running or unknown jobs
-            with workspace.db:
-                cursor = workspace.db.execute("DELETE FROM children WHERE project=? AND id=? AND status=?",
-                                              (str(project), child_id, current[0]))
-            jobs_cleared += max(0, cursor.rowcount)
-
-        if self.project == project and (self.role in closed or self.role not in workspace.agents(project)):
-            self.select(project, "coordinator")
-        else:
-            self.tick()
-        targets, details = [], []
-        for name in workspace.leftover_worktrees(project):
+        def worktree_entry(name):
+            """(name, path, summary) for NAME's worktree, None without one; raises ValueError if it cannot be deleted safely."""
             path = workspace.worktree(project, name)
+            if not path:
+                return None
             try:
-                summary = workspace.discard_summary(project, name)  # (text, fingerprint)
+                return name, path, workspace.discard_summary(project, name)  # summary = (text, fingerprint)
             except (ValueError, OSError, subprocess.SubprocessError) as error:
-                details.append(f"- {name}: {path} (not deleted: {error})")
-                continue
-            details.append(f"- {name}: {path} ({summary[0]})")
-            targets.append((name, path, summary))
-        if details:
-            def remove_leftovers():
-                removed = 0
-                for name, path, summary in targets:  # revalidated: the popup may have been open for a while
-                    try:
-                        workspace.discard_worktree(project, name, path, summary)
-                        removed += 1
-                    except (ValueError, OSError, subprocess.SubprocessError) as error:
-                        self.notify(f"Kept {name}'s worktree: {error}", severity="error")
-                self.notify(f"Removed {removed} leftover worktree(s).")
+                raise ValueError(f"{path} ({error})") from error
 
-            self.ask(f"Leftover worktrees for {project.name}. Deleting them permanently loses the work "
-                     "listed here. n keeps them. (y/n)", remove_leftovers if targets else (lambda: None),
-                     "\n".join(details))
-        return (f"Cleaned {project.name}: closed {len(closed)} worker(s), "
-                f"cleared {tasks_cleared} done task(s), removed {jobs_cleared} finished job(s).")
+        # Plan first, change nothing: deepest descendants first, so nested stopped workers go before their parents.
+        planned, entries, notes, blocked = [], {}, [], []
+        for name in order:
+            if name == "coordinator" or not eligible(name, planned):
+                continue
+            try:
+                entry = worktree_entry(name)
+            except ValueError as error:
+                blocked.append(f"- {name} stays open: worktree {error}")
+                continue
+            planned.append(name)
+            if entry:
+                entries[name] = entry
+        leftovers = {}
+        for name in workspace.leftover_worktrees(project):
+            try:
+                leftovers[name] = worktree_entry(name)
+            except ValueError as error:
+                blocked.append(f"- {name}: worktree kept, not deleted: {error}")
+
+        def perform():
+            closed, tasks_cleared, jobs_cleared, deleted = [], 0, 0, 0
+            for name in planned:
+                if not eligible(name):  # the popup may have been open for a while
+                    self.notify(f"{name} is no longer stopped; left open.", severity="warning")
+                    continue
+                if name in entries:
+                    try:  # revalidated against exactly what was shown; on failure the worker stays
+                        workspace.discard_worktree(project, name, entries[name][1], entries[name][2], closing=True)
+                        deleted += 1
+                    except (ValueError, OSError, subprocess.SubprocessError) as error:
+                        self.notify(f"Kept {name} and its worktree: {error}", severity="error")
+                        continue
+                workspace.close_agent(project, name)  # existing close semantics: halt, remove from sidebar, keep chat
+                closed.append(name)
+                self.marks.discard((project, name))
+                self.nodes.pop((project, name), None)
+                for key in [key for key in self.chats if key[:2] == (project, name)]:
+                    chat = self.chats.pop(key)
+                    if chat is not None:
+                        chat.remove()
+            for name, entry in leftovers.items():
+                try:
+                    workspace.discard_worktree(project, name, entry[1], entry[2])
+                    deleted += 1
+                except (ValueError, OSError, subprocess.SubprocessError) as error:
+                    self.notify(f"Kept {name}'s worktree: {error}", severity="error")
+
+            for row in workspace.tasks(project):
+                task_id, status = row[0], row[1]
+                if status != "done":
+                    continue
+                current = workspace.task(project, task_id)
+                if current is None or current[1] != "done":  # recheck immediately before deleting
+                    continue
+                workspace.delete_task(project, task_id)
+                tasks_cleared += 1
+
+            try:
+                child_rows = workspace.db.execute(
+                    "SELECT id, status FROM children WHERE project=?", (str(project),)).fetchall()
+            except Exception:
+                child_rows = []
+            for child_id, status in child_rows:
+                if status not in TERMINAL_CHILD_STATUSES:
+                    continue
+                current = workspace.db.execute("SELECT status FROM children WHERE project=? AND id=?",
+                                               (str(project), child_id)).fetchone()
+                if current is None or current[0] not in TERMINAL_CHILD_STATUSES:
+                    continue  # recheck immediately: never delete running or unknown jobs
+                with workspace.db:
+                    cursor = workspace.db.execute("DELETE FROM children WHERE project=? AND id=? AND status=?",
+                                                  (str(project), child_id, current[0]))
+                jobs_cleared += max(0, cursor.rowcount)
+
+            if self.project == project and (self.role in closed or self.role not in workspace.agents(project)):
+                self.select(project, "coordinator")
+            else:
+                self.tick()
+            return (f"Cleaned {project.name}: closed {len(closed)} worker(s), "
+                    f"cleared {tasks_cleared} done task(s), removed {jobs_cleared} finished job(s)"
+                    + (f", deleted {deleted} worktree(s)." if deleted else "."))
+
+        if not entries and not leftovers and not blocked:
+            return perform()
+        lines = [f"- close {name}" + (f": worktree {entries[name][1]} will be DELETED ({entries[name][2][0]})"
+                                     if name in entries else "") for name in planned]
+        lines += [f"- delete leftover worktree of {name}: {entry[1]} ({entry[2][0]})" for name, entry in leftovers.items()]
+        self.ask(f"Clean {project.name}: close the workers listed, clear done tasks and finished jobs, and "
+                 "PERMANENTLY DELETE the listed worktrees with their uncommitted work and unmerged commits. "
+                 "n or Esc changes nothing. (y/n)", lambda: self.notify(perform()),
+                 "\n".join(lines + blocked) or "nothing to close")
+        return "Confirm the cleanup popup; n changes nothing."
 
     def action_close(self):
         if isinstance(self.screen, ModalScreen):
