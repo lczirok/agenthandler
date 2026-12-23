@@ -30,3 +30,4 @@
 - 2026-12-22 (coordinator): New models in approved families (Sol, Luna, Terra, Sonnet, Haiku, DeepSeek flash/pro) may be allowed and made default automatically from the models.dev catalog when they cost the same or less; more expensive ones are only reported to the user. Frontier models are never automatic, and user-set defaults are never changed.
 - 2026-12-23 (coordinator): The coordinator commits and pushes finished, checked work on its own; releases still need the user's go-ahead.
 - 2026-12-23 (coordinator): Finish porting the old worktree features first, then split the large modules one area per release (move only, no behaviour change). New features get their own module; raise it when a file passes about 800 lines.
+- 2026-12-23 (coordinator): No hand-maintained model lists: all models, frontier ones included, come from the models.dev catalog; built-in ids are only an offline fallback. Frontier models still need user approval.

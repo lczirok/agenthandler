@@ -1067,10 +1067,10 @@ class Workspace:
                 extract = None  # keep the last good extract
             if extract:
                 self.save_setting("", "price_catalog", json.dumps(extract, separators=(",", ":")))
-                self.save_setting("", "price_fetched", str(now))
+                self.save_setting("", "price_fetched:2", str(now))
                 providers.set_price_catalog(extract)
         if self._price_future is None and (force or (
-                now - float(self.setting("", "price_fetched") or 0) >= MODEL_REFRESH_TTL
+                now - float(self.setting("", "price_fetched:2") or 0) >= MODEL_REFRESH_TTL
                 and now - float(self.setting("", "price_attempted") or 0) >= PRICE_RETRY)):
             self.save_setting("", "price_attempted", str(now))
             self._price_future = providers.run_daemon(providers.fetch_price_catalog)
@@ -1297,7 +1297,7 @@ class Workspace:
             override = self.models.get(provider)
             if override is not None:
                 self._watch_model(override, when_done)
-                return self._future_ids(override)
+                return providers.with_catalog_frontier(provider, self._future_ids(override))
         if self.demo:
             return []
         scope = self.model_scope(project, provider)
@@ -1312,7 +1312,8 @@ class Workspace:
                 self._model_add_watcher(existing, when_done)
         self._drain_model_completions()
         row = self._model_row(scope)
-        return list(row["ids"]) if row else []
+        ids = list(row["ids"]) if row else []
+        return ids if provider == "ollama" else providers.with_catalog_frontier(provider, ids)
 
     def preferred_models(self, project, provider, limit):
         """Up to LIMIT known ids: ones this project uses, Claude's aliases, then a mix of every vendor/ prefix."""

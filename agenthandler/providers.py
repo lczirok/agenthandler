@@ -49,10 +49,11 @@ AGENT_AFFORDABLE_MODELS = {
         "claude-agent/claude-haiku-4-5-20251001",
     ),
 }
+# Offline fallback only: the price catalog classifies newer frontier models by itself.
 AGENT_FRONTIER_MODELS = {
     "codex": ("gpt-6.3-astra", "gpt-6.2-astra", "gpt-6-astra"),
     "claude": (
-        "opus", "fable", "claude-opus-5-6", "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8",
+        "opus", "fable", "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8",
         "claude-opus-4-7", "claude-opus-4-6", "claude-fable-5", "claude-fable-5-2",
     ),
     "deepseek": (),
@@ -83,25 +84,27 @@ AGENT_POLICY_TEXT = (
 
 
 # Price awareness: a small extract of https://models.dev/api.json (USD per 1M tokens), treated as
-# untrusted. It only widens the allowlist with plain versioned models of approved families.
+# untrusted. It only widens the allowlist with plain versioned models of approved families, and adds
+# plain versioned frontier models, which always need the user's approval whatever their price.
 PRICE_URL = "https://models.dev/api.json"
 PRICE_MAX_BYTES = 20_000_000
 _PRICE_SPECS = {  # provider -> (models.dev vendor, strict id pattern, family prefix)
-    "codex": ("openai", re.compile(r"gpt-\d+(?:\.\d+)*-(sol|luna|terra)"), "gpt-"),
-    "claude": ("anthropic", re.compile(r"claude-(sonnet|haiku)-\d+(?:-\d+)*"), "claude-"),
+    "codex": ("openai", re.compile(r"gpt-\d+(?:\.\d+)*-(sol|luna|terra|astra)"), "gpt-"),
+    "claude": ("anthropic", re.compile(r"claude-(sonnet|haiku|opus|fable)-\d+(?:-\d+)*"), "claude-"),
     "deepseek": ("deepseek", re.compile(r"deepseek-(flash)|deepseek-v\d+(?:\.\d+)*-(pro)"), "deepseek-"),
 }
 _PRICE_KEYS = ("input", "output", "cache_read")
+_FRONTIER_FAMILIES = ("astra", "opus", "fable")
+_OPENCODE_CATALOG = {"openai": "codex", "claude-agent": "claude"}  # opencode vendor -> catalog provider
 _PRICES = {}  # provider -> {id: {"family", "release_date", "cost": {input, output, cache_read}}}
 _PROBED = set()  # Claude ids a background `claude -p` probe has proven usable
 
 
 def _price_family(provider, model):
-    """Family of a plain versioned MODEL of an approved family, '' for variants and frontier ids."""
+    """Family of a plain versioned MODEL of a known family, '' for variants."""
     spec = _PRICE_SPECS.get(provider)
     match = spec and isinstance(model, str) and spec[1].fullmatch(model)
-    if not match or model in AGENT_FRONTIER_MODELS[provider] or \
-            any(word in model.lower() for word in ("astra", "opus", "fable")):
+    if not match:
         return ""
     return spec[2] + next(group for group in match.groups() if group)
 
@@ -210,6 +213,26 @@ def _catalog_affordable(provider, model):
     return bool(base) and _not_dearer(entry, prices[base])
 
 
+def _catalog_frontier(provider, model):
+    if provider == "opencode":
+        vendor, _, model = model.partition("/")
+        provider = _OPENCODE_CATALOG.get(vendor)
+    entry = _PRICES.get(provider, {}).get(model)
+    return bool(entry) and entry["family"].rpartition("-")[2] in _FRONTIER_FAMILIES
+
+
+def with_catalog_frontier(provider, ids):
+    """IDS plus the catalog's frontier models, for pickers; an unknown (empty) list stays empty."""
+    if provider == "opencode":
+        vendors = {model.partition("/")[0] for model in ids}
+        catalog = [f"{vendor}/{model}" for vendor, source in _OPENCODE_CATALOG.items() if vendor in vendors
+                   for model in _PRICES.get(source, {})]
+    else:
+        catalog = _PRICES.get(provider, {})
+    extras = sorted((m for m in catalog if _catalog_frontier(provider, m)), reverse=True)
+    return list(dict.fromkeys([*ids, *extras])) if ids else ids
+
+
 def _available(provider, model, supported, probing=False):
     if provider == "claude":  # the CLI's own list lags behind new models
         return probing or model in _PROBED or model in (supported or ())
@@ -245,7 +268,7 @@ def _known_model_kind(provider, model):
     """'affordable', 'frontier' or '' for MODEL in PROVIDER's explicit supported mapping."""
     if model in AGENT_AFFORDABLE_MODELS.get(provider, ()):
         return "affordable"
-    if model in AGENT_FRONTIER_MODELS.get(provider, ()):
+    if model in AGENT_FRONTIER_MODELS.get(provider, ()) or _catalog_frontier(provider, model):
         return "frontier"
     return "affordable" if _catalog_affordable(provider, model) else ""
 

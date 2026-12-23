@@ -197,9 +197,10 @@ scalars, comments) so AgentHandler keeps Textual as its only runtime dependency.
   fenced `approvals` block.
 - **Prices and new models.** At most once a day (and on a manual model refresh) a background thread
   downloads the public price catalog `https://models.dev/api.json` (20 MB cap, 30s timeout, no user or
-  project data sent) and keeps a small extract of the Sol, Luna, Terra, Sonnet, Haiku and DeepSeek
-  families; on any failure the last good extract (or the built-in lists) stays in use. A plain versioned
-  model of those families (never variants, Astra, Opus or Fable) is allowed for agents when its input,
+  project data sent) and keeps a small extract of the Sol, Luna, Terra, Sonnet, Haiku, DeepSeek,
+  Astra, Opus and Fable families; on any failure the last good extract (or the built-in lists) stays in use. A plain versioned
+  Astra, Opus or Fable model in the catalog is treated as frontier (agents need your `/frontier approve`,
+  whatever its price). A plain versioned model of the other families (never variants) is allowed for agents when its input,
   cached and output prices are each no higher than the newest built-in model of the same family. When an agent
   omits the model and you saved no default, the newest such model that is discovered (for Claude: proven
   by a one-time background `claude -p` probe) becomes the default if it costs no more than today's default.

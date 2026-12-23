@@ -2962,6 +2962,15 @@ class PriceAwareTest(WorkspaceTest):
         self.assertEqual(providers.price_extract(bad), {})
         self.assertEqual(providers.price_extract("junk"), {})
 
+    def test_catalog_only_frontier_model_needs_approval_however_cheap(self):
+        providers.set_price_catalog(self.document(anthropic={"models": {
+            "claude-opus-9": self.entry("claude-opus", "2026-12-21", 0, 0, 0)}}))
+        for provider, model in (("claude", "claude-opus-9"), ("opencode", "claude-agent/claude-opus-9")):
+            self.assertEqual(providers.agent_model_kind(provider, model)[0], "frontier")
+        self.assertIn("claude-opus-9", self.workspace.model_list("claude"))
+        self.assertNotIn("claude-opus-9", self.workspace.agent_model_suggestions(self.project, "claude", 12))
+        self.assertNotEqual(self.workspace.effective_agent_model(self.project, "claude", ""), "claude-opus-9")
+
     def test_allowed_only_when_not_dearer(self):
         providers.set_price_catalog(self.document())
         self.assertEqual(providers.agent_model_kind("codex", "gpt-6.4-sol")[0], "affordable")

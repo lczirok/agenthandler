@@ -525,6 +525,7 @@ class CostTest(unittest.TestCase):
         self.addCleanup(workspace.close)
         workspace.models = {name: listed() for name in ("codex", "claude", "opencode")}
         script = f"print({STEPS[0]!r}); print({STEPS[1]!r})"
+        workspace.save_setting(project, "coordinator", "opencode")
         with mock.patch("agenthandler.providers.command", return_value=([sys.executable, "-c", script], "")):
             workspace.submit(project, "coordinator", "hi")
             deadline = time.monotonic() + 20
@@ -1312,15 +1313,20 @@ class ErrorTest(unittest.TestCase):
         workspace = Workspace(":memory:")
         self.addCleanup(workspace.close)
         workspace.models = {name: listed() for name in ("codex", "claude", "opencode")}  # no real CLI calls
-        script = f"print({UNAVAILABLE!r}); raise SystemExit(1)"
-        with mock.patch("agenthandler.providers.command", return_value=([sys.executable, "-c", script], "")):
-            workspace.submit(project, "coordinator", "hi")
-            deadline = time.monotonic() + 20
-            while workspace.active and time.monotonic() < deadline:
-                time.sleep(0.02)
-                workspace.update()
-        errors = [body for author, body in workspace.history(project, "coordinator") if author == "Error"]
-        self.assertEqual(errors, ["Model unavailable: deepseek/deepseek-chat\nPick another with /model."])
+        # opencode reports an error event; codex app-server here dies after printing one.
+        for provider, output in (("opencode", UNAVAILABLE), ("codex", "Model unavailable: deepseek/deepseek-chat")):
+            with self.subTest(provider):
+                workspace.add_workers(project, [(provider, provider, "")])
+                server = [sys.executable, "-c", f"print({output!r}); raise SystemExit(1)"]
+                with mock.patch("agenthandler.providers.command", return_value=(server, "")), \
+                        mock.patch("agenthandler.codex_transport.APP_SERVER_COMMAND", server):
+                    workspace.submit(project, provider, "hi")
+                    deadline = time.monotonic() + 20
+                    while (project, provider) in workspace.active and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                        workspace.update()
+                errors = [body for author, body in workspace.history(project, provider) if author == "Error"]
+                self.assertEqual(errors, ["Model unavailable: deepseek/deepseek-chat\nPick another with /model."])
 
 
 class RetryTest(unittest.TestCase):
@@ -1487,12 +1493,17 @@ class AttachmentWorkspaceTest(unittest.TestCase):
             launched.append((provider, tuple(attachments or ())))
             return ["fake"], ""
 
+        def fake_transport(emit, stop, prompt, cwd, images=(), **kwargs):
+            launched.append(("codex", tuple(images)))
+            return mock.Mock()
+
         def fake_submit(fn, *args, **kwargs):
             future = Future()
             future.set_result(None)
             return future
 
         with mock.patch("agenthandler.providers.command", side_effect=fake_command), \
+                mock.patch("agenthandler.codex_transport.CodexTransport", side_effect=fake_transport), \
                 mock.patch.object(self.workspace.pool, "submit", side_effect=fake_submit):
             self.workspace.active[self.key] = (str(self.project), "coordinator", "codex", "")
             self.workspace.submit(self.project, "coordinator", "first", attachments=[self.png])
@@ -1536,9 +1547,14 @@ class AttachmentWorkspaceTest(unittest.TestCase):
             launched.append((provider, tuple(attachments or ())))
             return ["fake"], ""
 
+        def fake_transport(emit, stop, prompt, cwd, images=(), **kwargs):
+            launched.append(("codex", tuple(images)))
+            return mock.Mock()
+
         future = Future()
         future.set_result(None)
         with mock.patch("agenthandler.providers.command", side_effect=fake_command), \
+                mock.patch("agenthandler.codex_transport.CodexTransport", side_effect=fake_transport), \
                 mock.patch.object(self.workspace.pool, "submit", return_value=future):
             self.workspace.active[self.key] = (str(self.project), "coordinator", "codex", "")
             self.workspace.submit(self.project, "coordinator", "look", attachments=[self.png])
