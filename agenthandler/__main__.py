@@ -183,8 +183,9 @@ def message_widgets(author, body):
         return [Static(Text.assemble(("▸ ", "dim"), (name, "bold yellow"), (f"  {detail}" if detail else "", "cyan")),
                        classes="tool")]
     style = AUTHORS.get(author, "bold green" if author.startswith("Worker") else "bold")
-    if author == "Error":
-        return [Static(Text(author, style), classes="author"), Static(Text(body, "red"))]
+    if author in ("Error", "Approval"):  # verbatim: markup must not hide part of what is asked
+        return [Static(Text(author, style), classes="author"),
+                Static(Text(body, "red" if author == "Error" else "magenta"))]
     return [Static(Text(author, style), classes="author"), Markdown(body, parser_factory=markdown_parser, open_links=False)]
 
 
@@ -321,7 +322,7 @@ def context_label(n):
 
 def agent_label(workspace, project, role, marked=False):
     icon, style = STATES[workspace.status(project, role)]
-    queued = len(workspace.pending[project, role])
+    queued = workspace.queued(project, role)
     # The mark sits before the name: the sidebar clips the long route label, never the start of the row.
     leftover = workspace.leftover_count(project) if role == "coordinator" else 0
     mark = f"⑂{leftover} " if leftover else "⑂ " if role != "coordinator" and workspace.has_worktree(project, role) else ""
@@ -1998,9 +1999,13 @@ class AgentHandler(App):
         if working.display:
             minutes, seconds = divmod(int(time.monotonic() - workspace.started[key]), 60)
             last = next((value for kind, value in reversed(workspace.live[key]) if kind == "activity"), "thinking")
-            queued = len(workspace.pending[key])
+            queued = workspace.queued(project, role)
+            asked = ", ".join(map(str, workspace.approvals.get(key, ())))
+            if asked:
+                last = f'waiting for approval {asked}: read it above, then reply "allow N" or "deny N"'
             working.update(Text.assemble(("● working ", "yellow"), (f"{minutes}m {seconds:02d}s", "bold yellow"),
-                                         ("  ·  ", "dim"), (last.split("\n")[0][:120], "cyan"),
+                                         ("  ·  ", "dim"),
+                                         (last.split("\n")[0][:120], "bold magenta" if asked else "cyan"),
                                          (f"  ·  {queued} queued, sent when this turn ends" if queued else "", "magenta")))
         items = []
         for row_id, author, body in rows + live:

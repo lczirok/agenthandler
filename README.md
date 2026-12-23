@@ -309,6 +309,17 @@ level, set with `/permissions`:
 - `full`: no permission checks or sandbox (`--dangerously-skip-permissions`,
   `--dangerously-bypass-approvals-and-sandbox`). Only in a disposable environment.
 
+## Follow-ups and approvals while an agent works
+
+A message sent while a Codex turn is running is passed into that turn. Otherwise (other
+providers, images, a changed model, a compaction or supervision turn) it is queued for the next one.
+If Codex may have received it but never confirmed, it is not resent: the chat shows the text so you
+can resend it.
+
+In `project` mode Codex may ask to go beyond its sandbox. The chat shows the command, paths,
+patch, working directory and requested scope; reply `allow ID` or `deny ID`. Requests that cannot
+be shown in full are denied, and so are all requests from workers' delegated turns (noted in their chat).
+
 ## Slash commands
 
 Type `/` in the message box for a list of every command: **↑/↓** move, **Enter** picks,

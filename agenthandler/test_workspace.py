@@ -9,13 +9,14 @@ from pathlib import Path
 import socket
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import unittest
 from unittest import mock
 
-from . import knowledge, providers
+from . import codex_transport, knowledge, providers
 from .workspace import SUMMARIZE, WAKE_PROMPT, WORKER_NAME, Workspace
 
 
@@ -1289,10 +1290,11 @@ class ModelSwitchTest(WorkspaceTest):
         self.assertEqual(self.workspace.route(project, "worker"), ("codex", "gpt-y"))
         self.assertIsNone(self.workspace.session_for(project, "worker", "codex", "gpt-y"))
         self.assertEqual(self.workspace.session_for(project, "worker", "claude", "opus"), "p-worker")
-        with mock.patch.object(providers, "command", wraps=providers.command) as command:
+        with mock.patch.object(codex_transport, "CodexTransport") as transport, \
+                mock.patch.object(self.workspace.pool, "submit"):
             self.workspace.submit(project, "worker", "hello", "You")
-        args, _ = command.call_args
-        self.assertEqual(args[:3], ("codex", "gpt-y", None))
+        kwargs = transport.call_args.kwargs
+        self.assertEqual((kwargs["model"], kwargs["session"]), ("gpt-y", None))
 
 
 class ApprovalTest(WorkspaceTest):
@@ -2699,6 +2701,215 @@ class InflightTest(unittest.TestCase):
         self.assertEqual(second.db.execute("SELECT role FROM inflight ORDER BY role").fetchall(),
                          [("foreign",), ("live",)])
         self.assertIn(Path("/tmp/p"), second.wake_at)
+
+
+FAKE_APP_SERVER = r"""
+import json, sys
+log, scenario = sys.argv[1], sys.argv[2]
+def send(**message):
+    print(json.dumps(message), flush=True)
+def done(text):
+    send(method="item/completed", params={"item": {"id": "m", "type": "agentMessage", "text": text}})
+    send(method="turn/completed", params={"threadId": "th", "turn": {"id": "tu", "status": "completed"}})
+for line in sys.stdin:
+    message = json.loads(line)
+    open(log, "a").write(line)
+    method, mid = message.get("method"), message.get("id")
+    if method == "initialize":
+        send(id=mid, result={})
+    elif method in ("thread/start", "thread/resume"):
+        send(id=mid, result={"thread": {"id": "th"}})
+    elif method == "turn/start":
+        send(id=mid, result={"turn": {"id": "tu"}})
+        later = '"turn/start"' in open(log).read().replace(line, "", 1)
+        if later:
+            done("next")
+        elif scenario == "deaf":
+            import time; time.sleep(60)
+        elif scenario == "retry":
+            send(method="error", params={"threadId": "th", "turnId": "tu", "willRetry": True,
+                                         "error": {"message": "Reconnecting 1/5", "additionalDetails": "in 2s"}})
+            done("recovered")
+        elif scenario in ("approval", "delegated"):
+            base = {"threadId": "th", "turnId": "tu", "itemId": "i"}
+            send(id=8, method="item/commandExecution/requestApproval", params=base)  # nothing to judge
+            send(id=9, method="item/commandExecution/requestApproval",
+                 params={**base, "command": "rm -rf build\n<!-- x -->", "cwd": "/work"})
+    elif method == "turn/steer":
+        if scenario == "late":
+            done("first")
+            send(id=mid, result={"turnId": "tu"})
+        elif scenario == "reject":
+            send(id=mid, error={"message": "not steerable"})
+            done("first")
+        elif scenario == "exit":
+            sys.exit(2)
+        else:
+            send(id=mid, result={"turnId": "tu"})
+            done("steered")
+    elif method == "turn/interrupt":
+        send(method="turn/completed", params={"threadId": "th", "turn": {"id": "tu", "status": "interrupted"}})
+    elif mid == 9 and (message["result"]["decision"] == "accept" or scenario == "delegated"):
+        done("ran")
+"""
+
+
+class CodexLiveTurnTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.project = Path(directory.name)
+        self.log = self.project / "rpc.log"
+        self.script = self.project / "server.py"
+        self.script.write_text(FAKE_APP_SERVER)
+        self.workspace = Workspace(":memory:")
+        self.addCleanup(self.workspace.close)
+        self.workspace.models = {name: listed() for name in ("codex", "claude", "opencode", "deepseek", "ollama")}
+        self.workspace.add_workers(self.project, [("fix", "codex", "")])
+        self.key = self.project, "fix"
+
+    def start(self, scenario="steer", message="start task", author="You"):
+        patcher = mock.patch.object(codex_transport, "APP_SERVER_COMMAND",
+                                    [sys.executable, "-u", str(self.script), str(self.log), scenario])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.workspace.submit(self.project, "fix", message, author)
+        transport = self.workspace.transports[self.key]
+        self.wait(lambda: transport.turn_id)
+
+    def wait(self, predicate):
+        deadline = time.monotonic() + 10
+        while not predicate():
+            self.assertLess(time.monotonic(), deadline, self.history())
+            time.sleep(0.01)
+            self.workspace.update()
+
+    def idle(self):
+        self.wait(lambda: not self.workspace.active)
+
+    def requests(self, method):
+        lines = self.log.read_text().splitlines()
+        return [entry for entry in map(json.loads, lines) if entry.get("method") == method]
+
+    def inputs(self):
+        return [entry["params"]["input"] for entry in self.requests("turn/start")]
+
+    def history(self, role="fix"):
+        return self.workspace.history(self.project, role)
+
+    def test_follow_up_steers_the_running_turn(self):
+        self.start()
+        self.workspace.submit(self.project, "fix", "also this")
+        self.idle()
+        self.assertEqual(self.requests("turn/steer")[0]["params"]["expectedTurnId"], "tu")
+        self.assertEqual(len(self.inputs()), 1)
+        self.assertIn(("Fix", "steered"), self.history())
+
+    def test_follow_up_is_not_steered_into_a_compaction_turn(self):
+        self.start("approval")  # stays open
+        self.workspace.compacting[self.key] = True
+        self.workspace.submit(self.project, "fix", "also this")
+        self.assertEqual(self.workspace.queued(*self.key), 1)
+        self.assertFalse(self.workspace.steering[self.key])
+
+    def test_rejected_follow_up_is_sent_as_the_next_turn(self):
+        self.start("reject")
+        self.workspace.submit(self.project, "fix", "also this")
+        self.wait(lambda: len(self.inputs()) == 2 and not self.workspace.active)
+        self.assertIn("also this", self.inputs()[1][-1]["text"])
+
+    def test_unconfirmed_follow_up_is_shown_back_and_not_resent(self):
+        self.start("exit")
+        self.workspace.submit(self.project, "fix", "also this")
+        self.idle()
+        self.assertIn(("Error", "Follow-up delivery unconfirmed, resend if needed:\nalso this"), self.history())
+        self.assertEqual(len(self.inputs()), 1)
+
+    def test_answer_arriving_after_the_turn_completed_is_not_resent(self):
+        self.start("late")
+        self.workspace.submit(self.project, "fix", "also this")
+        self.idle()
+        self.assertEqual(len(self.inputs()), 1)
+        self.assertFalse(any("unconfirmed" in body for _, body in self.history()))
+
+    def test_retries_are_shown(self):
+        self.start("retry")
+        self.idle()
+        self.assertIn(("Tool", "Codex retrying: Reconnecting 1/5 (in 2s)"), self.history())
+
+    def test_delegated_turn_is_denied_instead_of_waiting(self):
+        self.start("delegated", author="Coordinator")
+        self.idle()
+        self.assertTrue(any(author == "System" and "Denied automatically" in body and "rm -rf build" in body
+                            for author, body in self.history()))
+        self.assertFalse(any(author == "Approval" for author, _ in self.history()))
+
+    def test_interrupt_before_an_executor_slot_is_free_never_starts_codex(self):
+        with mock.patch.object(self.workspace.pool, "submit") as submit:
+            self.workspace.submit(self.project, "fix", "start task")
+        self.assertTrue(self.workspace.interrupt(*self.key))
+        run, *args = submit.call_args.args
+        with mock.patch.object(subprocess, "Popen") as popen:
+            run(*args)
+        popen.assert_not_called()
+        self.idle()
+        self.assertIn(("Error", "Turn interrupted."), self.history())
+
+    def test_file_change_approval_shows_the_patch_or_is_refused(self):
+        def describe(**change):
+            return codex_transport.describe_approval(
+                codex_transport.FILE_APPROVAL, {}, [{"path": "a.py", "kind": {"type": "update"}, **change}], "/work")
+
+        self.assertIn("+import os", describe(diff="@@ -1 +1 @@\n-import re\n+import os"))
+        self.assertIsNone(describe())
+        self.assertIsNone(describe(diff="+x\n" * codex_transport.PATCH_LIMIT))
+
+    def test_image_and_model_switch_follow_ups_wait_for_the_next_turn(self):
+        self.start("approval")
+        image = self.project / "shot.png"
+        image.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 32)
+        self.workspace.set_route(self.project, "fix", "codex", "gpt-x")
+        self.workspace.submit(self.project, "fix", "new model")
+        self.workspace.submit(self.project, "fix", "look", attachments=[image])
+        self.assertEqual(self.workspace.queued(*self.key), 2)
+        self.workspace.interrupt(*self.key)
+        self.wait(lambda: len(self.inputs()) == 3 and not self.workspace.active)
+        self.assertEqual(self.requests("turn/start")[1]["params"]["model"], "gpt-x")
+        self.assertEqual(self.inputs()[2][0]["type"], "localImage")
+        self.assertIn(("Error", "Turn interrupted."), self.history())
+
+    def test_approval_shows_what_is_asked_and_denies_what_it_cannot_show(self):
+        self.start("approval")
+        self.wait(lambda: self.workspace.approvals.get(self.key))
+        number = next(iter(self.workspace.approvals[self.key]))
+        self.assertRegex(number, "^[0-9a-f]{8}$")
+        self.workspace.submit(self.project, "fix", "allow 1")  # left over from before a restart
+        self.assertTrue(self.workspace.approvals[self.key])
+        asked = next(body for author, body in self.history() if author == "Approval")
+        for text in ("rm -rf build\n    <!-- x -->", "Working directory:\n    /work", "Requested scope:"):
+            self.assertIn(text, asked)
+        self.workspace.submit(self.project, "fix", "allow")  # without its number nothing is granted
+        self.assertTrue(self.workspace.approvals[self.key])
+        self.workspace.submit(self.project, "fix", f"allow {number}")
+        self.idle()
+        answers = {entry["id"]: entry["result"] for entry in map(json.loads, self.log.read_text().splitlines())
+                   if "result" in entry}
+        self.assertEqual(answers, {8: {"decision": "decline"}, 9: {"decision": "accept"}})
+
+    def test_ui_calls_do_not_block_when_codex_stops_reading(self):
+        self.start("deaf")
+        transport = self.workspace.transports[self.key]
+        before = transport._written
+        began = time.monotonic()
+        for _ in range(3):
+            self.workspace.submit(self.project, "fix", "x" * 500_000)
+        self.wait(lambda: transport._written > before)  # the first is now half-written
+        self.workspace.interrupt(*self.key)
+        self.workspace.interrupt(*self.key)
+        self.assertLess(time.monotonic() - began, 2)
+        # The half-written one may have arrived; the two never written are each sent as a later turn.
+        self.wait(lambda: len(self.inputs()) == 3 and not self.workspace.active)
+        self.assertEqual(sum("delivery unconfirmed" in body for _, body in self.history()), 1)
 
 
 if __name__ == "__main__":

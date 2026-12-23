@@ -1794,15 +1794,23 @@ class ScreenshotTest(unittest.IsolatedAsyncioTestCase):
         app = AgentHandler(workspace, [project])
         captured = []
 
-        def fake_command(provider, model, session, prompt, access="project", endpoint=None, attachments=None):
-            snapshots = list(attachments or ())
-            captured.append({
-                "provider": provider, "attachments": snapshots, "prompt": prompt,
-                "exists": [path.exists() for path in snapshots],
-                "modes": [path.stat().st_mode & 0o777 for path in snapshots],
-                "data": [path.read_bytes() for path in snapshots],
-            })
-            return [sys.executable, "-c", 'print(\'{"type":"text","text":"ok"}\')'], ""
+        class FakeTransport:
+            thread_id = None
+
+            def __init__(self, emit, stop, prompt, cwd, images=(), **kwargs):
+                self.emit = emit
+                captured.append({
+                    "attachments": list(images), "prompt": prompt,
+                    "exists": [path.exists() for path in images],
+                    "modes": [path.stat().st_mode & 0o777 for path in images],
+                    "data": [path.read_bytes() for path in images],
+                })
+
+            def spawn(self):
+                return mock.Mock()
+
+            def run(self):
+                self.emit("text", "ok")
 
         async with app.run_test(size=(120, 35)) as pilot:
             await pilot.pause(0.1)
@@ -1813,10 +1821,9 @@ class ScreenshotTest(unittest.IsolatedAsyncioTestCase):
             await pilot.press("enter")
             await pilot.pause(0.1)
             field.value = "What is in this screenshot?"
-            with mock.patch("agenthandler.providers.command", side_effect=fake_command):
+            with mock.patch("agenthandler.codex_transport.CodexTransport", FakeTransport):
                 await pilot.press("enter")
                 await settle(app, pilot, lambda: captured and not workspace.active)
-            self.assertEqual(captured[0]["provider"], "codex")
             snapshot = captured[0]["attachments"][0]
             self.assertNotEqual(snapshot, image.resolve())
             self.assertEqual(captured[0]["exists"], [True])

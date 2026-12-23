@@ -21,7 +21,7 @@ import threading
 import time
 import uuid
 
-from . import clipboard, config, knowledge, providers
+from . import clipboard, codex_transport, config, knowledge, providers
 
 
 WAKE_DELAY = 3  # seconds to batch worker reports before waking the coordinator
@@ -213,6 +213,9 @@ def price_text(prices):
     return "/".join("$" + (f"{x:g}" + "0" * (len(f"{x:g}".partition(".")[2]) == 1)) for x in prices)
 
 
+APPROVAL_REPLY = re.compile(r"(allow|deny)(?:\s+#?([0-9a-f]{8}|\d+))?", re.IGNORECASE)
+
+
 class Workspace:
     def __init__(self, path, demo=False):
         self.demo = demo
@@ -358,6 +361,9 @@ class Workspace:
         self.stop = threading.Event()
         self.lock = threading.Lock()
         self.processes = {}
+        self.transports = {}  # (project, role) -> app-server transport of the running Codex turn
+        self.steering = defaultdict(dict)  # key -> {request id: [message, rejection]} not yet accepted
+        self.approvals = defaultdict(dict)  # key -> {approval id: details} waiting for the user
         self._model_lock = threading.RLock()
         self._model_inflight = {}  # scope -> in-flight model discovery request
         self._model_superseded = {}  # token -> invalidated request still allowed to notify watchers
@@ -2448,10 +2454,60 @@ class Workspace:
         if snapshots:
             note = "Attached images: " + ", ".join(path.name for path in snapshots)
             body = f"{message}\n\n{note}" if message.strip() else note
+        if author == "You" and not snapshots and self.answer_approval(project, role, message):
+            return
         self.add(project, role, author, body)
+        if author == "You" and self.steer(project, role, body, bool(snapshots)):
+            return
         entry = (author, body, frontier_auth, tuple(snapshots))
         self.pending[project, role].append(entry)
         self.start(project, role)
+
+    def steer(self, project, role, message, has_images):
+        """Hand a follow-up to the running Codex turn; False means queue it for the next turn."""
+        key = project, role
+        transport = self.transports.get(key)
+        # Supervision and compaction turns are temporary: the user's words would vanish with them.
+        if transport is None or key in self.supervising or self.compacting.get(key):
+            return False
+        # Images and a changed model take effect with the next turn; earlier queued messages go first.
+        if (has_images or key in self.switched or any(entry[0] == "You" for entry in self.pending[key])
+                or self.rejected_steers(project, role)):
+            return False
+        request_id = transport.steer(message)
+        if request_id is None:
+            return False
+        self.steering[key][request_id] = [message, None]
+        return True
+
+    def rejected_steers(self, project, role):
+        return sum(1 for _, error in self.steering.get((project, role), {}).values() if error)
+
+    def queued(self, project, role):
+        """Messages that will run after the current turn."""
+        return len(self.pending[project, role]) + self.rejected_steers(project, role)
+
+    def answer_approval(self, project, role, message):
+        """Treat "allow N" / "deny N" as the answer to a waiting approval; allow always needs its number."""
+        key = project, role
+        pending = self.approvals.get(key)
+        match = APPROVAL_REPLY.fullmatch(message.strip())
+        if not pending or not match:
+            return False
+        word, number = match.group(1).lower(), match.group(2)
+        if number is None:
+            if word != "deny" or len(pending) != 1:
+                self.add(project, role, "System", "Nothing was sent. Reply " + " or ".join(
+                    f'"allow {n}" / "deny {n}"' for n in pending) + ".")
+                return True
+            number = next(iter(pending))
+        self.add(project, role, "You", message)
+        transport = self.transports.get(key)
+        number = number.lower()
+        sent = pending.pop(number, None) is not None and transport.decide(number, word == "allow")
+        self.add(project, role, "System", f"Approval {number} {'allowed' if word == 'allow' else 'denied'}."
+                 if sent else f"Approval {number} is no longer pending; nothing was sent.")
+        return True
 
     def _check_frontier_auth(self, project, role, author, message, auth_id, provider, model):
         """Validate one-use user approval bound to this exact queued turn; returns error or ''."""
@@ -2550,8 +2606,15 @@ class Workspace:
                 endpoint, error = self.ollama_endpoint(project)
                 if error:
                     raise ValueError(error)
-            command, stdin = providers.command(provider, model, existing, prompt, access,
-                                               endpoint=endpoint, attachments=attachments)
+            if provider == "codex":
+                transport = codex_transport.CodexTransport(
+                    lambda kind, value: self.incoming.put((key, kind, value)), self.stop, prompt, cwd,
+                    model=model, session=existing, access=access, images=attachments,
+                    ask=key not in self.supervising and not self.compacting[key],
+                    attended=role == "coordinator" or author == "You")
+            else:
+                command, stdin = providers.command(provider, model, existing, prompt, access,
+                                                   endpoint=endpoint, attachments=attachments)
         except (OSError, ValueError, AttributeError, subprocess.SubprocessError) as error:
             self.discard_attachments(attachments)
             self.add(project, role, "Error", str(error))
@@ -2571,7 +2634,11 @@ class Workspace:
         self.started[key] = time.monotonic()
         self.live[key].clear()
         self.problems.pop(key, None)
-        self.pool.submit(self.run, key, provider, command, stdin, cwd)
+        if provider == "codex":
+            self.transports[key] = transport
+            self.pool.submit(self.run_codex, key, transport)
+        else:
+            self.pool.submit(self.run, key, provider, command, stdin, cwd)
 
     def _current_session(self, project, role, provider, model):
         row = self.db.execute(
@@ -2979,6 +3046,27 @@ class Workspace:
                 self.processes.pop(key, None)
             self.incoming.put((key, "done", None))
 
+    def run_codex(self, key, transport):
+        try:
+            with self.lock:
+                if self.stop.is_set():
+                    return
+                process = transport.spawn()
+                if process:
+                    self.processes[key] = process
+            if not process:
+                self.incoming.put((key, "error", "Turn interrupted."))
+                return
+            transport.run()
+            if (tokens := providers.codex_context(transport.thread_id)) is not None:
+                self.incoming.put((key, "context", tokens))
+        except OSError as error:
+            self.incoming.put((key, "error", str(error)))
+        finally:
+            with self.lock:
+                self.processes.pop(key, None)
+            self.incoming.put((key, "done", None))
+
     def update(self):
         self._drain_model_completions()
         while True:
@@ -3024,6 +3112,28 @@ class Workspace:
                     rows[-1] = ("text", rows[-1][1] + value)
                 else:
                     rows.append((kind, value))
+            elif kind == "steer":
+                request_id, error = value
+                if error is None:
+                    self.steering[key].pop(request_id, None)
+                elif request_id in self.steering[key]:
+                    self.steering[key][request_id][1] = error
+                    self.add(project, role, "System", f"Codex did not take your follow-up ({error[:200]}). "
+                             "It is queued and will be sent when this turn ends.")
+            elif kind == "notice":
+                self.add(project, role, "System", value)
+            elif kind == "approval":
+                approval_id, details = value
+                if details is None:
+                    if self.approvals[key].pop(approval_id, None) is not None:
+                        self.add(project, role, "System", f"Approval {approval_id} is no longer needed.")
+                    continue
+                self.approvals[key][approval_id] = details
+                self.add(project, role, "Approval", f"{details}\n\nReply \"allow {approval_id}\" or "
+                         f"\"deny {approval_id}\" in this chat.")
+                if role != "coordinator":
+                    self.add(project, "coordinator", "System",
+                             f"{role} is waiting for your approval {approval_id}; open its chat.")
             elif kind == "done":
                 self.finish(project, role)
 
@@ -3115,6 +3225,15 @@ class Workspace:
     def finish(self, project, role):
         key = project, role
         identity = self.active.pop(key)
+        self.transports.pop(key, None)
+        self.approvals.pop(key, None)
+        unsent = list(self.steering.pop(key, {}).values())
+        # Never lose a follow-up: one Codex certainly did not take goes first in the next turn. One it may
+        # have taken is only shown back, because sending it again could run it twice.
+        self.pending[key].extendleft(("You", message, None, ()) for message, error in reversed(unsent) if error)
+        for message, error in unsent:
+            if not error:  # "Error" is shown verbatim, so no part of the message is hidden by markup
+                self.add(project, role, "Error", f"Follow-up delivery unconfirmed, resend if needed:\n{message}")
         switched = key in self.switched
         self.switched.discard(key)
         self.turn_ids.pop(key, None)
@@ -3731,6 +3850,7 @@ class Workspace:
         for entry in self.pending[project, role]:
             self.discard_attachments(entry[3:] and entry[3])
         self.pending[project, role].clear()
+        self.steering.pop((project, role), None)
         if role != "coordinator":
             self._invalidate_frontier_requests(project, worker=role, statuses=("approved",))
         self.interrupt(project, role)
@@ -3799,6 +3919,8 @@ class Workspace:
                 table[project, new] = table.pop((project, old))
 
     def interrupt(self, project, role):
+        if transport := self.transports.get((project, role)):
+            return transport.interrupt()
         with self.lock:
             process = self.processes.get((project, role))
             if process and process.poll() is None:
