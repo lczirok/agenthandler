@@ -212,7 +212,9 @@ scalars, comments) so AgentHandler keeps Textual as its only runtime dependency.
   list is unknown, except for Ollama tags, which must resolve to an installed tag or a clear
   endpoint diagnostic). Chat-only workers are marked in the roster and reject tool-requiring
   routes. The coordinator answers questions and design discussion itself and hands edits, tests
-  and long reads to workers. When a worker finishes or fails, the coordinator is woken
+  and long reads to workers. It keeps the project's goal as a checklist: a fenced `goal` block in
+  its reply (`{"goal": "...", "items": [{"text": "...", "done": false}]}`, empty items clears it)
+  is saved per project, hidden from the chat and shown to it on every turn. When a worker finishes or fails, the coordinator is woken
   to collect the result. Failure wakes are at least 30s apart and pause for a worker
   after 3 failures in a row. `skills/background-delegation` is the same rule as a skill for plain Claude Code
   or Codex sessions: link it into `~/.claude/skills` or `~/.codex/skills`.

@@ -21,7 +21,7 @@ import threading
 import time
 import uuid
 
-from . import clipboard, codex_transport, config, knowledge, providers
+from . import clipboard, codex_transport, config, goal, knowledge, providers
 
 
 WAKE_DELAY = 3  # seconds to batch worker reports before waking the coordinator
@@ -81,7 +81,7 @@ def check_task(title, notes):
 
 def strip_control_blocks(reply):
     """Remove fenced task, approval and delegation blocks from a report forwarded to a parent."""
-    for pattern in (DELEGATION, APPROVALS, TASKS):
+    for pattern in (DELEGATION, APPROVALS, TASKS, goal.BLOCK):
         reply = pattern.sub("", reply or "")
     return reply.strip()
 
@@ -94,28 +94,24 @@ def encode_untrusted(text, limit=None):
     return json.dumps(value, ensure_ascii=True).replace("`", "\\u0060")
 
 
-def standalone_approval_blocks(reply):
-    """Return payloads of top-level ```approvals fences, ignoring quoted or nested examples."""
+def standalone_blocks(reply, name):
+    """Return payloads of top-level ```NAME fences, ignoring quoted or nested examples."""
     lines = (reply or "").splitlines()
     blocks = []
     index = 0
     while index < len(lines):
-        line = lines[index]
-        if not line.startswith("```"):
-            index += 1
-            continue
-        opening = re.fullmatch(r"(`{3,})([^`]*)", line.rstrip())
+        opening = re.fullmatch(r"( {0,3})(`{3,}(?=[^`]*$)|~{3,})(.*)", lines[index].rstrip())
         if not opening:
             index += 1
             continue
-        ticks, info = opening.group(1), opening.group(2).strip()
-        closing = re.compile(r"`{%d,}[ \t]*$" % len(ticks))
+        indent, fence, info = opening.groups()
+        closing = re.compile(r" {0,3}%s{%d,}[ \t]*$" % (fence[0], len(fence)))
         end = index + 1
         while end < len(lines) and not closing.fullmatch(lines[end]):
             end += 1
         if end >= len(lines):
             break  # unclosed fence: it cannot be a standalone decision
-        if info == "approvals":
+        if not indent and fence[0] == "`" and info.strip() == name:
             blocks.append("\n".join(lines[index + 1:end]))
         index = end + 1
     return blocks
@@ -2387,6 +2383,8 @@ class Workspace:
             row = (f"{role} {self.status(project, role)} {int(now - start)}s{flags} "
                    f"task={task[:90]} recent={recent[-220:]} jobs={jobs}")
             lines.append(" ".join(row.split())[:530].replace("`", "'"))
+        if saved := goal.checklist(self, project):
+            lines.append(saved)
         return "\n".join(lines)
 
     def apply_supervision(self, project, starts, reply):
@@ -2731,6 +2729,7 @@ class Workspace:
         self.pending_reports.pop((project, role), None)
         sections = [f"Role: {role.capitalize()}"]
         if role == "coordinator":
+            sections.append(goal.RULES)  # outside the once-per-session gate
             fixed = len(sections)  # everything from here to the roster is static instructions
             sections.append(
                 "Coordinate the project. Choose how many workers the task needs, including zero. "
@@ -2757,8 +2756,6 @@ class Workspace:
                 'Optionally set "repo":"subfolder" to select a Git root relative to the project for that worker. '
                 'Optionally set "requires":"tools" on any worker that must read or edit files, inspect the repo '
                 "or run commands; chat-only providers refuse such tool-requiring routes. "
-                "Answer questions, brainstorming, design discussion, opinions and explanations yourself "
-                "in your reply, from this chat, project memory and worker reports; do not delegate them. "
                 "After delegating, reply in one or two lines."
             )
             sections.append(
@@ -2771,9 +2768,7 @@ class Workspace:
             if not self.changed(project, role, "rules", "\n\n".join(sections[fixed:]), resumed, provider, model):
                 del sections[fixed:]
                 sections.append(
-                    "Same coordinator rules as at the start of this session. Answer questions, brainstorming, "
-                    "design discussion, opinions and explanations yourself in your reply, from this chat, "
-                    "project memory and worker reports; do not delegate them. After delegating, reply in one "
+                    "Same coordinator rules as at the start of this session. After delegating, reply in one "
                     "or two lines. Record lasting user decisions as one line in PROJECT_MEMORY.md, "
                     f"or in {knowledge.global_memory()} if they apply to all projects.")
             # With a coding route set, the generic claude tier hint would pull coding back to sonnet/haiku.
@@ -2980,6 +2975,8 @@ class Workspace:
         elif self._sent_cursor(project, role, "memory", provider, model):
             if self.changed(project, role, "memory", "(removed)", resumed, provider, model):
                 sections.append("Shared project memory: removed (PROJECT_MEMORY.md no longer exists).")
+        if role == "coordinator":
+            sections.append((goal.checklist(self, project) or "No saved goal.") + "\n" + goal.HINT)
         sections.append(f"Message from {author}.\nCurrent message:\n{message}")
         return "\n\n".join(sections)
 
@@ -3141,7 +3138,7 @@ class Workspace:
     def apply_approvals(self, project, role, reply):
         """Apply standalone fenced approvals blocks from ROLE's reply, validating ownership server-side."""
         problems = []
-        for block in standalone_approval_blocks(reply):
+        for block in standalone_blocks(reply, "approvals"):
             try:
                 entries = json.loads(block)
                 if not isinstance(entries, list):
@@ -3303,6 +3300,7 @@ class Workspace:
             self.add(project, role, "Error", error or "No response received. Check CLI login and model configuration.")
         if not error:
             self.apply_tasks(project, role, reply)  # before delegating, so workers see the new tasks
+            goal.apply(self, project, role, standalone_blocks(reply, "goal"))
             self.apply_approvals(project, role, reply)  # decisions launch approved children once
             self.delegate(project, reply, requester=role)  # every managed role delegates as itself
         if role != "coordinator":

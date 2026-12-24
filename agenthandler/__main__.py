@@ -23,7 +23,7 @@ from textual.screen import ModalScreen, Screen
 from textual.widgets import (DataTable, DirectoryTree, Footer, Input, Markdown, OptionList, Static,
                              TabbedContent, TabPane, TextArea, Tree)
 
-from . import clipboard, commands, config, knowledge
+from . import clipboard, commands, config, goal, knowledge
 from .providers import AUTH_COMMANDS, OLLAMA_BASE_URL, connection_status, models, test
 from .workspace import DELEGATION, TASKS, PROVIDERS, Workspace
 
@@ -2010,7 +2010,7 @@ class AgentHandler(App):
         items = []
         for row_id, author, body in rows + live:
             if author == "Coordinator":
-                body = DELEGATION.sub("", body).strip()
+                body = goal.BLOCK.sub("", DELEGATION.sub("", body)).strip()
             if author in (role.capitalize(), "Coordinator") or author.startswith("Worker "):
                 body = TASKS.sub("", body).strip()
             if body.strip():

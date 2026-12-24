@@ -32,3 +32,4 @@
 - 2026-12-23 (coordinator): Finish porting the old worktree features first, then split the large modules one area per release (move only, no behaviour change). New features get their own module; raise it when a file passes about 800 lines.
 - 2026-12-23 (coordinator): No hand-maintained model lists: all models, frontier ones included, come from the models.dev catalog; built-in ids are only an offline fallback. Frontier models still need user approval.
 - 2026-12-24 (coordinator): The coordinator fixes obvious bugs it finds without asking; it asks only for product choices, irreversible or outward actions, and releases.
+- 2026-12-24 (coordinator): #145 approved: add the coordinator brain prompt rules plus an AgentHandler-saved goal checklist shown to the coordinator every turn. The user likes AgentHandler but is not yet happy with the coordinator's judgment.
