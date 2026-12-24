@@ -419,6 +419,31 @@ class CleanupRemovesLeftovers(unittest.IsolatedAsyncioTestCase):
         finally:
             workspace.close()
 
+    async def test_stopped_worker_with_gone_worktree_closes_without_popup(self):
+        project = repo()
+        workspace = Workspace(":memory:", demo=True)
+        try:
+            missing = project.parent / "proj-wt-gone"
+            workspace.save_setting(project, "worktree:gone", str(missing))
+            workspace.add_workers(project, [("gone", "claude", "")])
+            workspace.add(project, "gone", "Gone", "finished")
+            app = AgentHandler(workspace, [project])
+            notified = []
+            app.notify = lambda message, **kwargs: notified.append(str(message))
+            async with app.run_test(size=(140, 40)) as pilot:
+                await pilot.pause(0.3)
+                field = app.query_one("#message", MessageBox)
+                field.focus()
+                field.value = "/clean stopped-agents"
+                await pilot.press("enter")
+                await settle(app, pilot, lambda: "gone" not in workspace.agents(project))
+                self.assertNotIsInstance(app.screen, Confirm)
+                self.assertNotIn("gone", workspace.agents(project))
+                self.assertTrue(any("closed 1 worker(s)" in message for message in notified), notified)
+                self.assertFalse(any("worktree" in message.lower() for message in notified), notified)
+        finally:
+            workspace.close()
+
     async def test_worker_with_unsafe_worktree_stays_open(self):
         project = repo()
         workspace = Workspace(":memory:", demo=True)

@@ -1363,7 +1363,7 @@ class AgentHandler(App):
         def worktree_entry(name):
             """(name, path, summary) for NAME's worktree, None without one; raises ValueError if it cannot be deleted safely."""
             path = workspace.worktree(project, name)
-            if not path:
+            if not path or workspace.worktree_gone(project, name, path):
                 return None
             try:
                 return name, path, workspace.discard_summary(project, name)  # summary = (text, fingerprint)
