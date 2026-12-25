@@ -21,7 +21,7 @@ import threading
 import time
 import uuid
 
-from . import clipboard, codex_transport, config, goal, knowledge, providers
+from . import clipboard, codex_transport, config, goal, knowledge, providers, questions
 
 
 WAKE_DELAY = 3  # seconds to batch worker reports before waking the coordinator
@@ -81,7 +81,7 @@ def check_task(title, notes):
 
 def strip_control_blocks(reply):
     """Remove fenced task, approval and delegation blocks from a report forwarded to a parent."""
-    for pattern in (DELEGATION, APPROVALS, TASKS, goal.BLOCK):
+    for pattern in (DELEGATION, APPROVALS, TASKS, goal.BLOCK, questions.BLOCK):
         reply = pattern.sub("", reply or "")
     return reply.strip()
 
@@ -290,6 +290,7 @@ class Workspace:
             UPDATE children SET status='error', result='AgentHandler closed while this ran.', ended=started
                 WHERE status='running';
         """)
+        self.db.executescript(questions.SCHEMA)
         # Older state DBs already have a usage table from the first metrics release: add new columns.
         usage_columns = {row[1] for row in self.db.execute("PRAGMA table_info(usage)").fetchall()}
         missing_usage_columns = [
@@ -334,6 +335,7 @@ class Workspace:
         self._closed = False
         self.incoming = SimpleQueue()
         self.pending = defaultdict(deque)
+        self.carried = {}  # (project, role) -> the messages the running turn was given
         self.active = {}
         self.gone_cache = {}  # (project, name) -> (time, gone) for the sidebar mark
         self.leftover_cache = {}  # project -> (time, count) of leftover worktrees
@@ -2617,8 +2619,9 @@ class Workspace:
         except (OSError, ValueError, AttributeError, subprocess.SubprocessError) as error:
             self.discard_attachments(attachments)
             self.add(project, role, "Error", str(error))
-            return
+            return self.start(project, role)  # nothing else would drain the rest of the queue
         self.active[key] = identity
+        self.carried[key] = [message]
         self.turn_ids[key] = uuid.uuid4().hex
         self.recover_inflight()  # report a dead instance's row for this key before replacing it
         with self.db:
@@ -2977,6 +2980,7 @@ class Workspace:
                 sections.append("Shared project memory: removed (PROJECT_MEMORY.md no longer exists).")
         if role == "coordinator":
             sections.append((goal.checklist(self, project) or "No saved goal.") + "\n" + goal.HINT)
+            sections.append(questions.prompt(self, project, message))
         sections.append(f"Message from {author}.\nCurrent message:\n{message}")
         return "\n\n".join(sections)
 
@@ -3113,7 +3117,8 @@ class Workspace:
             elif kind == "steer":
                 request_id, error = value
                 if error is None:
-                    self.steering[key].pop(request_id, None)
+                    if sent := self.steering[key].pop(request_id, None):  # only now is it delivered
+                        self.carried.setdefault(key, []).append(sent[0])
                 elif request_id in self.steering[key]:
                     self.steering[key][request_id][1] = error
                     self.add(project, role, "System", f"Codex did not take your follow-up ({error[:200]}). "
@@ -3251,6 +3256,9 @@ class Workspace:
         if not error and not reply.strip() and identity[2] == "ollama":
             error = ("No reply from Ollama. Check that Ollama is running and verify /ollama-url, "
                      "then pick an installed tag with /model.")
+        carried = self.carried.pop(key, [])
+        if role == "coordinator" and not error and reply.strip():
+            questions.delivered(self, project, carried)
         with self.db:  # running observed children have no confirmed outcome when the turn ends
             self.db.execute(
                 "UPDATE children SET status='unknown', ended=? "
@@ -3301,6 +3309,7 @@ class Workspace:
         if not error:
             self.apply_tasks(project, role, reply)  # before delegating, so workers see the new tasks
             goal.apply(self, project, role, standalone_blocks(reply, "goal"))
+            questions.apply(self, project, role, standalone_blocks(reply, "questions"))
             self.apply_approvals(project, role, reply)  # decisions launch approved children once
             self.delegate(project, reply, requester=role)  # every managed role delegates as itself
         if role != "coordinator":

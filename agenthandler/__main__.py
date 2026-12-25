@@ -23,8 +23,9 @@ from textual.screen import ModalScreen, Screen
 from textual.widgets import (DataTable, DirectoryTree, Footer, Input, Markdown, OptionList, Static,
                              TabbedContent, TabPane, TextArea, Tree)
 
-from . import clipboard, commands, config, goal, knowledge
+from . import clipboard, commands, config, goal, knowledge, questions
 from .providers import AUTH_COMMANDS, OLLAMA_BASE_URL, connection_status, models, test
+from .questions_panel import QuestionsPanel
 from .workspace import DELEGATION, TASKS, PROVIDERS, Workspace
 
 STATES = {"running": ("●", "yellow"), "done": ("✓", "green"), "failed": ("✗", "red"),
@@ -1113,6 +1114,7 @@ class AgentHandler(App):
         Binding("f9", "close", "Close agent"),
         Binding("ctrl+t", "mark", "Mark"),
         Binding("ctrl+k", "fold_knowledge", "Fold knowledge", priority=True),
+        Binding("ctrl+g", "questions", "Q&A", priority=True),
         Binding("escape", "clear_marks", show=False),
         Binding("ctrl+o", "sidebar", "Sidebar"),
         Binding("up", "hint(-1)", show=False),
@@ -1148,6 +1150,7 @@ class AgentHandler(App):
                     yield Static(id="badge")
                     yield Static(f"v{app_version()}", id="version")
                 yield Vertical(id="chats")
+                yield QuestionsPanel()
                 yield Static(Text("● working…", "yellow"), id="working")
                 yield OptionList(id="hints")
                 yield Horizontal(id="attachments")
@@ -1658,6 +1661,16 @@ class AgentHandler(App):
         self.workspace.save_setting(self.project, "knowledge_folded", "1" if self.knowledge_folded else "0")
         self.refresh_knowledge()
 
+    def action_questions(self):
+        if isinstance(self.screen, ModalScreen):
+            return
+        panel = self.query_one(QuestionsPanel)
+        panel.collapsed = not panel.collapsed
+        if panel.collapsed:
+            self.query_one("#message", MessageBox).focus()
+        else:  # after the refresh: hidden widgets cannot take the focus
+            self.call_after_refresh((panel.list if panel.field.disabled else panel.field).focus)
+
     def action_fold_knowledge(self):
         self.toggle_knowledge()
 
@@ -1737,6 +1750,7 @@ class AgentHandler(App):
                 self.nodes[project, None] = tree.root.add("", data=(project, None), expand=True)
             self.reconcile_project(project)
         self.show_badge()
+        self.query_one(QuestionsPanel).sync(self.workspace, self.project)
         self.render_chat()
 
     def hierarchy(self, project, roles):
@@ -2010,7 +2024,7 @@ class AgentHandler(App):
         items = []
         for row_id, author, body in rows + live:
             if author == "Coordinator":
-                body = goal.BLOCK.sub("", DELEGATION.sub("", body)).strip()
+                body = questions.BLOCK.sub("", goal.BLOCK.sub("", DELEGATION.sub("", body))).strip()
             if author in (role.capitalize(), "Coordinator") or author.startswith("Worker "):
                 body = TASKS.sub("", body).strip()
             if body.strip():

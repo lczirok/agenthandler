@@ -267,6 +267,14 @@ agent's prompt lists the open ones. The rules are in the built-in `agenthandler-
 skill, linked into each project you open (kept out of git). Open tasks are listed to
 agents only when they change, capped at the 10 newest plus a count of older ones. Turn it off per project in F4 or with `/skill off agenthandler-tasks`.
 
+## Questions
+
+The coordinator puts what it needs from you in a fenced `questions` block (hidden from the
+chat). The **Questions · N open** panel above the message box keeps them: **Ctrl+G** unfolds it,
+pick one, type the answer and press Enter. The answer is sent to the coordinator as your
+message. The question counts as answered, listed under *Answered*, once the coordinator's turn with it
+succeeds; if that fails it stays open with your text. **↑/↓** move between open questions.
+
 ## Skills and project memory
 
 **F4** (or `/skills`) lists every skill the CLIs load: `~/.claude/skills` (including skills
@@ -365,6 +373,7 @@ Type `/` in the message box for a list of every command: **↑/↓** move, **Ent
 | F2, F3, F4 | Projects, settings, skills and memory |
 | F5, F6 | New agent, menu |
 | F7, F8, F9 | Tasks, interrupt, close agent |
+| Ctrl+G | Open or fold the coordinator's questions |
 | Ctrl+T, Escape | Mark a worker, clear marks |
 | Ctrl+O | Move between the message box and the sidebar |
 | Page Up, Page Down | Scroll the chat |
