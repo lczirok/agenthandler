@@ -33,3 +33,5 @@
 - 2026-12-23 (coordinator): No hand-maintained model lists: all models, frontier ones included, come from the models.dev catalog; built-in ids are only an offline fallback. Frontier models still need user approval.
 - 2026-12-24 (coordinator): The coordinator fixes obvious bugs it finds without asking; it asks only for product choices, irreversible or outward actions, and releases.
 - 2026-12-24 (coordinator): #145 approved: add the coordinator brain prompt rules plus an AgentHandler-saved goal checklist shown to the coordinator every turn. The user likes AgentHandler but is not yet happy with the coordinator's judgment.
+- 2026-12-26 (coordinator): The coordinator must be able to redirect or stop a running worker mid-turn (as Claude Code can), not only queue instructions until the worker's turn ends.
+- 2026-12-26 (coordinator): Preventing token burn is the coordinator's job: when workers may be doing overlapping work, supervision must check it and stop or redirect one, never just note it and leave them running.

@@ -405,16 +405,18 @@ class SupervisionTest(unittest.TestCase):
         self.w.update()
         self.assertIsNone(self.w.db.execute("SELECT session FROM sessions").fetchone())
         with mock.patch.object(self.w, "interrupt") as stop:
-            reply(self.w, *self.coord, '{"interrupt":"fix"}')
+            self.w.launched.add(self.worker)
+            reply(self.w, *self.coord, '{"stop":"fix","why":"loop"}')
             stop.assert_called_once_with(*self.worker)
+            self.w.cut.clear()
             self.w.live[self.worker].append(("activity", "still working"))
             self.clock.return_value += 5
             self.w.supervise()
             self.w.started[self.worker] += 1
-            reply(self.w, *self.coord, '{"interrupt":"fix"}')
+            reply(self.w, *self.coord, '{"stop":"fix"}')
             stop.assert_called_once()
 
-    def test_no_delegation_or_duplicate_nudge(self):
+    def test_no_delegation_or_second_redirect(self):
         self.w.save_setting(self.project, "supervision_interval", "60")
         self.w.supervise()
         reply(self.w, *self.coord, delegation({"worker": "extra", "task": "retry"}))
@@ -423,13 +425,13 @@ class SupervisionTest(unittest.TestCase):
             self.w.live[self.worker].append(("activity", "more output"))
             self.clock.return_value += 60
             self.w.supervise()
-            reply(self.w, *self.coord, '{"nudge":"fix","message":"Run only login tests"}')
+            reply(self.w, *self.coord, '{"redirect":"fix","message":"Run only login tests"}')
         self.assertEqual(len(self.w.pending[self.worker]), 1)
         reply(self.w, *self.worker, "First pass finished.")
         self.assertIn(self.worker, self.w.active)
         self.clock.return_value += 60
         self.w.supervise()
-        reply(self.w, *self.coord, '{"nudge":"fix","message":"Repeat again"}')
+        reply(self.w, *self.coord, '{"redirect":"fix","message":"Repeat again"}')
         self.assertFalse(self.w.pending[self.worker])
 
     def test_user_message_takes_priority_over_supervision_action(self):
@@ -437,10 +439,24 @@ class SupervisionTest(unittest.TestCase):
         self.w.supervise()
         self.w.submit(*self.coord, "Let fix finish.")
         with mock.patch.object(self.w, "interrupt") as stop:
-            reply(self.w, *self.coord, '{"interrupt":"fix"}')
+            reply(self.w, *self.coord, '{"stop":"fix"}')
             stop.assert_not_called()
         self.assertIn("Let fix finish.", self.pool.call_args.args[-2])
         self.assertNotIn(self.coord, self.w.supervising)
+
+    def test_supervision_stops_a_worker_but_cannot_start_one(self):
+        self.w.save_setting(self.project, "supervision_interval", "60")
+        self.w.carried[self.worker] = ["Repair the login form"]
+        self.w.supervise()
+        self.assertIn("asked=Repair the login form", self.pool.call_args.args[-2])
+        reply(self.w, *self.coord, delegation({"worker": "extra", "provider": "claude", "task": "retry"}))
+        self.assertNotIn("extra", self.w.agents(self.project))
+        self.w.live[self.worker].append(("activity", "more output"))
+        self.clock.return_value += 60
+        self.w.supervise()
+        reply(self.w, *self.coord, '{"stop":"fix","why":"duplicates fix2"}')
+        self.assertEqual(self.w.cut[self.worker], "stop")
+        self.assertIn("duplicates fix2", self.w.history(*self.coord)[-1][1])
 
     def test_worker_finish_wakes_coordinator_once(self):
         reply(self.w, *self.worker, "Fixed it.")

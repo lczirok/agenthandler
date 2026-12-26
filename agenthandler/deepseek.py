@@ -9,6 +9,7 @@ import http.client
 import json
 import os
 import re
+import select
 import shutil
 import signal
 import socket
@@ -821,12 +822,37 @@ def system_message():
     return {"role": "system", "content": text}
 
 
+class Inbox:
+    """Stream-json user messages on stdin, read without blocking between model calls."""
+
+    def __init__(self):
+        self.data = b""
+
+    def peek(self, block=False):
+        while b"\n" not in self.data and (block or select.select([0], [], [], 0)[0]):
+            chunk = os.read(0, 65536)
+            if not chunk:
+                break
+            self.data += chunk
+        return b"\n" in self.data
+
+    def take(self, block=False):
+        """(uuid, text) of the next complete message, or None."""
+        if not self.peek(block):
+            return None
+        line, self.data = self.data.split(b"\n", 1)
+        message = json.loads(line)
+        return message.get("uuid"), "\n".join(part.get("text", "") for part in message["message"]["content"])
+
+
 def main():
     global MODEL, ACCESS, SESSION
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--session")
     parser.add_argument("--access", choices=("read", "project", "full"), default="project")
+    parser.add_argument("--follow-ups", action="store_true",
+                        help="stdin is one JSON user message per line; more may arrive while running")
     args = parser.parse_args()
     MODEL, ACCESS, SESSION = args.model, args.access, args.session
 
@@ -835,7 +861,8 @@ def main():
              "or use provider opencode with model deepseek/deepseek-v4-pro.")
     if SESSION and not re.fullmatch(r"[0-9a-f]{32}", SESSION):
         fail("Invalid session id; expected 32 hex characters.")
-    prompt = sys.stdin.read()
+    inbox = Inbox() if args.follow_ups else None
+    prompt = inbox.take(block=True)[1] if inbox else sys.stdin.read()
     session_id = SESSION or uuid.uuid4().hex
     SESSION = session_id
     emit({"type": "system", "subtype": "init", "session_id": session_id})
@@ -848,6 +875,11 @@ def main():
 
     try:
         for _ in range(MAX_CALLS):
+            while inbox and (taken := inbox.take()):
+                uid, follow_up = taken
+                messages.append({"role": "user", "content": follow_up})
+                # The echo confirms delivery: the next call carries it.
+                emit({"type": "user", "isReplay": True, "uuid": uid, "message": {"content": []}})
             text, reasoning, calls, prompt_tokens = call_api(messages, tools)
             assistant = {"role": "assistant", "content": text}
             if reasoning:
@@ -858,7 +890,7 @@ def main():
                                            for call in calls]
             messages.append(assistant)
             parsed = [(call, *parse_arguments(call["arguments"])) for call in calls]
-            if not calls:
+            if not calls and not (inbox and inbox.peek()):
                 save_messages(session_id, messages)
                 return
             for call, args, arg_error in parsed:

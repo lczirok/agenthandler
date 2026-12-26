@@ -152,6 +152,7 @@ class CodexTransport:
         self.attended = attended
         self.approval_policy = "on-request" if ask and access == "project" else "never"
         self.process = self.thread_id = self.turn_id = None
+        self.resolved = ""  # the model Codex says the thread runs
         self._ids = itertools.count(1)
         self._lock = threading.RLock()
         self._out = bytearray()  # bytes waiting for the app-server's stdin
@@ -263,6 +264,7 @@ class CodexTransport:
             else:
                 result = self._call("thread/start", params)
             self.thread_id = result["thread"]["id"]
+            self.resolved = str(result.get("model") or "")
             self.emit("session", self.thread_id)
             turn = {"threadId": self.thread_id, "input": [
                 *({"type": "localImage", "path": str(path)} for path in self.images),

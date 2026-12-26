@@ -327,6 +327,12 @@ providers, images, a changed model, a compaction or supervision turn) it is queu
 If Codex may have received it but never confirmed, it is not resent: the chat shows the text so you
 can resend it.
 
+The coordinator can also change course: delegating to a busy direct worker reaches its running turn
+(Codex, Claude and DeepSeek take it live; others are interrupted and resumed), and
+`{"worker":"name","stop":true}` stops one. A supervision check may stop or redirect, never start.
+A worker running on a frontier or unknown default model cannot be redirected, only stopped. If Codex never confirms a
+redirect, the coordinator is told instead of it being resent.
+
 In `project` mode Codex may ask to go beyond its sandbox. The chat shows the command, paths,
 patch, working directory and requested scope; reply `allow ID` or `deny ID`. Requests that cannot
 be shown in full are denied, and so are all requests from workers' delegated turns (noted in their chat).

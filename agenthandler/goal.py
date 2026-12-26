@@ -15,7 +15,10 @@ RULES = (
     "- Check recorded decisions (project memory) before acting.\n"
     "- Own the loop: change, check, commit, clean up, report. Fix obvious bugs without asking.\n"
     "- Challenge weak designs and propose the next step. Ask only when it matters: product choices, "
-    "releases, irreversible or outward actions (these need the user)."
+    "releases, irreversible or outward actions (these need the user).\n"
+    "- Delegating to a busy worker redirects its running turn now; a delegate item "
+    '{"worker":"x","stop":true} (no task) stops it.\n'
+    "- Never start a worker whose task overlaps a running one; redirect the running one."
 )
 HINT = ('Set or replace the saved checklist with a ```goal block: '
         '{"goal":"...","items":[{"text":"...","done":false}]} (empty items clears it).')

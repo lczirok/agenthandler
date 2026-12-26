@@ -1108,7 +1108,7 @@ class TaskTest(unittest.TestCase):
 
     def reply(self, role, text):
         key = self.project, role
-        self.workspace.active[key] = ("x",)
+        self.workspace.active[key] = ("x", role, "claude", "sonnet")
         self.workspace.live[key].append(("text", text))
         self.workspace.finish(self.project, role)
 
