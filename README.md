@@ -285,7 +285,7 @@ Skills are shared by Claude, Codex and DeepSeek, and each CLI sees each skill on
 Loading symlinks the skill only into the folder of a CLI that does not already load it
 natively (`.claude/skills` for Claude, `.agents/skills` for Codex; OpenCode reads both) and adds those paths to
 `.git/info/exclude`; offloading only removes the symlinks. Built-in skills (Superpowers,
-ponytail, Anthropic's `frontend-design`, `delegation-briefs`, `agenthandler-tasks`,
+ponytail, Anthropic's `frontend-design`, Vercel's `web-design-guidelines`, `delegation-briefs`, `agenthandler-tasks`,
 `coordinator-supervision`) are on
 by default; turn one off with `/skill off NAME`. DeepSeek does not get skills synced from
 claude.ai, which need Claude's connectors.
