@@ -338,7 +338,8 @@ class Workspace:
         self.carried = {}  # (project, role) -> the messages the running turn was given
         self.active = {}
         self.gone_cache = {}  # (project, name) -> (time, gone) for the sidebar mark
-        self.leftover_cache = {}  # project -> (time, count) of leftover worktrees
+        self.dirty_cache = {}  # (project, name) -> (time, dirty, path) for the sidebar mark
+        self.leftover_cache = {}  # project -> (time, names) of leftover worktrees
         self.turn_ids = {}  # (project, role) -> identity of the running turn
         self.started = {}  # when each active turn began, for the elapsed time on screen
         self.last_supervision = {}
@@ -3700,13 +3701,37 @@ class Workspace:
             cached = self.gone_cache[project, name] = (now, self.worktree_gone(project, name, path), path)
         return not cached[1]
 
-    def leftover_count(self, project):
-        """Cached count for the 200 ms sidebar tick; recomputed at most every 5 s or after a change."""
+    def worktree_dirty(self, project, name):
+        """True when the worker's worktree has uncommitted or untracked changes; cached 5 s for the sidebar tick."""
+        if not self.has_worktree(project, name):
+            return False
+        path = self.worktree(project, name)
+        now, cached = time.monotonic(), self.dirty_cache.get((project, name))
+        if not cached or now - cached[0] > 5 or cached[2] != path:
+            try:
+                # No optional locks: a background status must not take index.lock from the worker's own commit.
+                dirty = Path(path).is_dir() and bool(
+                    git(path, "--no-optional-locks", "status", "--porcelain").stdout.strip())
+            except (OSError, ValueError, subprocess.SubprocessError):  # ValueError: undecodable file names
+                dirty = False
+            cached = self.dirty_cache[project, name] = (now, dirty, path)
+        return cached[1]
+
+    def leftover_names(self, project):
+        """Cached names of leftover worktrees; recomputed at most every 5 s or after a change."""
         now = time.monotonic()
         cached = self.leftover_cache.get(project)
         if not cached or now - cached[0] > 5:
-            cached = self.leftover_cache[project] = (now, len(self.leftover_worktrees(project)))
+            cached = self.leftover_cache[project] = (now, self.leftover_worktrees(project))
         return cached[1]
+
+    def leftover_count(self, project):
+        """Cached count for the 200 ms sidebar tick."""
+        return len(self.leftover_names(project))
+
+    def leftover_dirty(self, project):
+        """True when any leftover worktree has uncommitted changes; uses the same 5 s cache."""
+        return any(self.worktree_dirty(project, name) for name in self.leftover_names(project))
 
     def worker_repo(self, project, name, requested=None, isolate=False):
         """Resolve a worker's repository, keeping old worktrees bound to the project root."""
@@ -3762,6 +3787,7 @@ class Workspace:
         self.save_setting(project, f"worktree:{name}", str(path))
         self.leftover_cache.pop(project, None)
         self.gone_cache.pop((project, name), None)
+        self.dirty_cache.pop((project, name), None)
         self.link_skills(path, project)
         return str(path)
 

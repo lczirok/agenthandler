@@ -227,7 +227,8 @@ scalars, comments) so AgentHandler keeps Textual as its only runtime dependency.
   tasks and merges. Isolation defaults to the project repository or, if the project is not
   a Git root, its only direct repository subfolder. With several candidates, specify `repo`.
   The worktree sits beside the chosen repository as `REPO-wt-NAME` on branch `ah/NAME`.
-  The sidebar marks the worker with ⑂ and its reports list the branch,
+  The sidebar marks the worker with ⑂, prefixed by `*` when the worktree has uncommitted or
+  untracked changes, and its reports list the branch,
   `git status` and a diff stat. `/merge NAME` commits leftover changes there and merges with
   `--no-ff`; a conflict aborts the merge and lists the files. Closing the worker offers to
   remove the worktree. Leftover worktrees of closed workers are counted in the sidebar as `⑂N` before the

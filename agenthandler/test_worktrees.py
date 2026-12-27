@@ -10,7 +10,7 @@ import unittest
 from unittest import mock
 
 from . import workspace as workspace_module
-from .__main__ import AgentHandler, Confirm, MessageBox
+from .__main__ import AgentHandler, Confirm, MessageBox, agent_label
 from .test_app import settle
 from .workspace import Workspace, git
 
@@ -186,6 +186,17 @@ class WorktreeTest(unittest.TestCase):
         self.assertNotIn("fix", self.workspace.agents(project))
         self.assertIn("plain", self.workspace.agents(project))  # the other worker still runs
         wait(self.workspace)
+
+    def test_sidebar_star_marks_uncommitted_worktree_changes(self):
+        project = repo()
+        path = Path(self.workspace.make_worktree(project, "fix"))
+        self.workspace.add_workers(project, [("fix", "claude", "")])
+        clean = agent_label(self.workspace, project, "fix").plain
+        self.assertIn("⑂", clean)
+        self.assertNotIn("*", clean)
+        (path / "new.txt").write_text("dirty\n")
+        self.workspace.dirty_cache.clear()
+        self.assertIn("*⑂", agent_label(self.workspace, project, "fix").plain)
 
     def test_merge_commits_leftovers_and_merges(self):
         project = repo()
