@@ -925,6 +925,20 @@ class DeliveryCursorTest(WorkspaceTest):
         settled = self.prompt("coordinator", "next", True)
         self.assertNotIn("report one", settled)
 
+    def test_rejected_tasks_block_is_reported_once_on_the_next_prompt(self):
+        self.session("coordinator", "claude", "sonnet", "s1")
+        bad = '```tasks\n[{"title": "x", "status": "open", "owner": "coordinator"}]\n```'
+        self.finish_turn("coordinator", reply=bad)
+        nxt = self.prompt("coordinator", "go", True)
+        self.assertIn("Your last ```tasks block was rejected", nxt)
+        self.assertIn("Invalid task entries", nxt)
+        self.finish_turn("coordinator", error="turn failed")
+        kept = self.prompt("coordinator", "retry", True)
+        self.assertIn("Your last ```tasks block was rejected", kept)
+        self.finish_turn("coordinator")
+        after = self.prompt("coordinator", "next", True)
+        self.assertNotIn("Your last ```tasks block was rejected", after)
+
     def test_cleared_tasks_and_removed_memory_are_reported_once(self):
         memory = self.project / "PROJECT_MEMORY.md"
         memory.write_text("- keep this note\n")

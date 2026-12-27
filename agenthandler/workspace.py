@@ -65,6 +65,9 @@ APPROVALS = re.compile(r"```approvals\s*\n(.*?)\n```", re.DOTALL)
 TASKS = re.compile(r"```tasks\s*\n(.*?)\n```", re.DOTALL)
 TASK_VERBS = {"add": {"notes"}, "start": set(), "done": {"notes"}, "update": {"title", "notes"}}  # other keys allowed
 TASK_STATES = ("open", "in-progress", "done")
+TASKS_SYNTAX = ('a ```tasks block: a JSON list of {"add": title, "notes": optional}, {"start": id}, '
+                '{"done": id, "notes": optional}, {"update": id, "title": .., "notes": ..} '
+                '(agenthandler-tasks skill).')
 SUMMARIZE = ("Summarize this conversation for your own continuation: goals, decisions made (with reasons), "
              "current state of the work, open questions, and next steps. Be complete but compact "
              "(max ~400 words). Reply with the summary only.")
@@ -385,6 +388,7 @@ class Workspace:
         self.switched = set()  # (project, role) whose model changed during the running turn
         self.pending_sent = {}  # (project, role) -> {name: (provider, model, digest)} committed on success
         self.pending_reports = {}  # (project, role) -> (provider, model, newest report id shown) on success
+        self.pending_task_errors = set()  # (project, role) shown a task_error note, clear it on success
         self.last_recovery = time.monotonic()
         self.recover_inflight()
 
@@ -2091,7 +2095,9 @@ class Workspace:
                 except ValueError as error:
                     problems.append(str(error))
         if problems:
-            self.add(project, role, "Error", f"Invalid task entries: {'; '.join(problems[:5])[:600]}")
+            text = f"Invalid task entries: {'; '.join(problems[:5])[:600]}\nManage tasks with {TASKS_SYNTAX}"
+            self.add(project, role, "Error", text)
+            self.save_setting(project, f"task_error:{role}", text)
 
     def apply_task(self, project, role, entry):
         if not isinstance(entry, dict):
@@ -2735,6 +2741,7 @@ class Workspace:
     def prompt(self, project, role, author, message, resumed, provider="", model=""):
         self.pending_sent.pop((project, role), None)  # an unstarted earlier build delivered nothing
         self.pending_reports.pop((project, role), None)
+        self.pending_task_errors.discard((project, role))
         sections = [f"Role: {role.capitalize()}"]
         if role == "coordinator":
             sections.append(goal.RULES)  # outside the once-per-session gate
@@ -2946,12 +2953,15 @@ class Workspace:
             if len(todo) > len(shown):
                 lines += f"\n+{len(todo) - len(shown)} older open tasks; F7 lists them"
             if self.changed(project, role, "tasks", lines, resumed, provider, model):
-                sections.append("Open tasks:\n" + lines
-                                + "\nManage tasks with a ```tasks block (agenthandler-tasks skill).")
+                sections.append("Open tasks:\n" + lines + "\nManage tasks with " + TASKS_SYNTAX)
         elif self._sent_cursor(project, role, "tasks", provider, model):
             # Once delivered, an empty list is announced so stale tasks are not assumed.
             if self.changed(project, role, "tasks", "(no open tasks)", resumed, provider, model):
                 sections.append("Open tasks: the task list is empty (no open tasks remain).")
+        if task_error := self.setting(project, f"task_error:{role}"):
+            sections.append("Your last ```tasks block was rejected "
+                            "(nothing from the bad entries was applied): " + task_error)
+            self.pending_task_errors.add((project, role))
         if not resumed:
             sections.append("Use project instructions in AGENTS.md when present.")
             summary = self.setting(project, f"summary:{role}")
@@ -3296,6 +3306,8 @@ class Workspace:
         error = self.problems.pop(key, None)
         pending = self.pending_sent.pop(key, {})
         pending_reports = self.pending_reports.pop(key, None)
+        had_task_error = key in self.pending_task_errors
+        self.pending_task_errors.discard(key)
         seen = self.seen.pop(key, None)
         if not error and not reply.strip() and identity[2] == "ollama":
             error = ("No reply from Ollama. Check that Ollama is running and verify /ollama-url, "
@@ -3340,6 +3352,8 @@ class Workspace:
                 self.save_setting(project, self._report_setting(role, provider, model, session), str(newest))
             if role == "coordinator" and seen is not None:
                 self.save_setting(project, "coordinator_seen", str(seen))
+            if had_task_error:
+                self.save_setting(project, f"task_error:{role}", "")  # cleared before apply_tasks may set a new one
         if switched:  # the model changed mid-turn: the new route inherits what this turn delivered
             try:
                 route_provider, route_model = self.route(project, role)
