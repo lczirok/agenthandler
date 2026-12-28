@@ -1385,6 +1385,24 @@ class DemoFlow(unittest.IsolatedAsyncioTestCase):
         finally:
             workspace.close()
 
+    async def test_project_picker_new_folder_keys(self):
+        base = Path(tempfile.mkdtemp()).resolve()
+        workspace = Workspace(":memory:", demo=True)
+        app = AgentHandler(workspace, [base])
+        try:
+            with mock.patch.object(Path, "home", return_value=base):
+                async with app.run_test(size=(140, 40)) as pilot:
+                    await pilot.press("f2")
+                    await pilot.pause(0.2)
+                    await pilot.press("n")
+                    await pilot.pause(0.1)
+                    await pilot.press(*"fresh", "enter", "enter")
+                    await pilot.pause(0.2)
+                    self.assertTrue((base / "fresh").is_dir())
+                    self.assertEqual(app.project, base / "fresh")
+        finally:
+            workspace.close()
+
     async def test_project_picker(self):
         first, second, base = (Path(tempfile.mkdtemp()) for _ in range(3))
         workspace = Workspace(":memory:", demo=True)

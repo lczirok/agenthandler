@@ -808,7 +808,8 @@ class ProjectPicker(ModalScreen):
             yield Static("[b]Projects[/b]  open ones below · Enter switches")
             yield OptionList(*(Text.assemble(("● " if p == self.current else "  ", "green"), (p.name, "bold"),
                                              (f"  {p.parent}", "dim")) for p in self.projects), id="open")
-            yield Input(str(self.current.parent) + "/", id="path",
+            # select_on_focus would let the name typed after `n` replace the whole path
+            yield Input(str(self.current.parent) + "/", id="path", select_on_focus=False,
                         placeholder="Folder path · Enter opens it · a missing folder is created after a second Enter")
             yield Folders(Path.home())
             yield Footer()
