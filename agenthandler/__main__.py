@@ -326,11 +326,17 @@ def agent_label(workspace, project, role, marked=False):
     queued = workspace.queued(project, role)
     # The mark sits before the name: the sidebar clips the long route label, never the start of the row.
     leftover = workspace.leftover_count(project) if role == "coordinator" else 0
-    dirty = workspace.leftover_dirty(project) if role == "coordinator" else workspace.worktree_dirty(project, role)
+    if role == "coordinator":
+        dirty, ahead = workspace.leftover_dirty(project), workspace.leftover_ahead(project)
+        up = "↑" if ahead else ""
+    else:
+        dirty, ahead = workspace.worktree_dirty(project, role), workspace.worktree_ahead(project, role)
+        up = f"↑{ahead}" if ahead else ""
     mark = f"⑂{leftover} " if leftover else "⑂ " if role != "coordinator" and workspace.has_worktree(project, role) else ""
     star = [("*", "bold yellow")] if dirty else []
+    arrow = [(up, "bold yellow")] if up else []
     return Text.assemble(("◆ " if marked else "", "bold magenta"), (f"{icon} ", style),
-                         *star, (mark, "cyan"),
+                         *star, *arrow, (mark, "cyan"),
                          (role, "reverse bold" if marked else "bold" if role == "coordinator" else ""),
                          (f"  {route_label(workspace, project, role)}", "dim"),
                          (f"  +{queued} queued" if queued else "", "yellow"))

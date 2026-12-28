@@ -36,3 +36,4 @@
 - 2026-12-26 (coordinator): The coordinator must be able to redirect or stop a running worker mid-turn (as Claude Code can), not only queue instructions until the worker's turn ends.
 - 2026-12-26 (coordinator): Preventing token burn is the coordinator's job: when workers may be doing overlapping work, supervision must check it and stop or redirect one, never just note it and leave them running.
 - 2026-12-27 (coordinator): For website work, bundle both Anthropic's frontend-design and Vercel's web design guidelines skills. WebSearch is permitted for research.
+- 2026-12-28 (coordinator): The agent list marks worktrees with uncommitted changes (*) and with commits not yet merged (↑N).

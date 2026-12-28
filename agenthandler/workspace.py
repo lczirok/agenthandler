@@ -341,7 +341,7 @@ class Workspace:
         self.carried = {}  # (project, role) -> the messages the running turn was given
         self.active = {}
         self.gone_cache = {}  # (project, name) -> (time, gone) for the sidebar mark
-        self.dirty_cache = {}  # (project, name) -> (time, dirty, path) for the sidebar mark
+        self.dirty_cache = {}  # (project, name) -> (time, dirty, ahead, path) for the sidebar marks
         self.leftover_cache = {}  # project -> (time, names) of leftover worktrees
         self.turn_ids = {}  # (project, role) -> identity of the running turn
         self.started = {}  # when each active turn began, for the elapsed time on screen
@@ -3717,19 +3717,33 @@ class Workspace:
 
     def worktree_dirty(self, project, name):
         """True when the worker's worktree has uncommitted or untracked changes; cached 5 s for the sidebar tick."""
+        return self._worktree_state(project, name)[0]
+
+    def worktree_ahead(self, project, name):
+        """Commits on branch ah/NAME not in the worker repo's HEAD; cached 5 s for the sidebar tick."""
+        return self._worktree_state(project, name)[1]
+
+    def _worktree_state(self, project, name):
+        """(dirty, ahead) for NAME's worktree and branch, or (False, 0) when there is no worktree."""
         if not self.has_worktree(project, name):
-            return False
+            return False, 0
         path = self.worktree(project, name)
         now, cached = time.monotonic(), self.dirty_cache.get((project, name))
-        if not cached or now - cached[0] > 5 or cached[2] != path:
+        if not cached or now - cached[0] > 5 or cached[3] != path:
             try:
                 # No optional locks: a background status must not take index.lock from the worker's own commit.
                 dirty = Path(path).is_dir() and bool(
                     git(path, "--no-optional-locks", "status", "--porcelain").stdout.strip())
             except (OSError, ValueError, subprocess.SubprocessError):  # ValueError: undecodable file names
                 dirty = False
-            cached = self.dirty_cache[project, name] = (now, dirty, path)
-        return cached[1]
+            try:
+                output = git(self.worker_repo(project, name), "rev-list", "--count",
+                             f"HEAD..ah/{name}").stdout.strip()
+                ahead = int(output) if output.isdigit() else 0
+            except (OSError, ValueError, subprocess.SubprocessError):
+                ahead = 0
+            cached = self.dirty_cache[project, name] = (now, dirty, ahead, path)
+        return cached[1], cached[2]
 
     def leftover_names(self, project):
         """Cached names of leftover worktrees; recomputed at most every 5 s or after a change."""
@@ -3746,6 +3760,10 @@ class Workspace:
     def leftover_dirty(self, project):
         """True when any leftover worktree has uncommitted changes; uses the same 5 s cache."""
         return any(self.worktree_dirty(project, name) for name in self.leftover_names(project))
+
+    def leftover_ahead(self, project):
+        """True when any leftover worktree has unmerged commits; uses the same 5 s cache."""
+        return any(self.worktree_ahead(project, name) for name in self.leftover_names(project))
 
     def worker_repo(self, project, name, requested=None, isolate=False):
         """Resolve a worker's repository, keeping old worktrees bound to the project root."""

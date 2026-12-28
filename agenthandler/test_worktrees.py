@@ -198,6 +198,18 @@ class WorktreeTest(unittest.TestCase):
         self.workspace.dirty_cache.clear()
         self.assertIn("*⑂", agent_label(self.workspace, project, "fix").plain)
 
+    def test_sidebar_arrow_marks_unmerged_worktree_commits(self):
+        project = repo()
+        path = Path(self.workspace.make_worktree(project, "fix"))
+        self.workspace.add_workers(project, [("fix", "claude", "")])
+        (path / "a.txt").write_text("changed\n")
+        git(path, "commit", "-qam", "branch work")
+        self.workspace.dirty_cache.clear()
+        self.assertIn("↑1⑂", agent_label(self.workspace, project, "fix").plain)
+        self.workspace.merge(project, "fix")
+        self.workspace.dirty_cache.clear()
+        self.assertNotIn("↑", agent_label(self.workspace, project, "fix").plain)
+
     def test_merge_commits_leftovers_and_merges(self):
         project = repo()
         path = Path(self.workspace.make_worktree(project, "fix"))
