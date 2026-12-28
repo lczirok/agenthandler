@@ -2067,6 +2067,18 @@ class FrontierApprovalTest(WorkspaceTest):
                      "needs deep reasoning for a hard bug", "/frontier approve", "/frontier reject"):
             self.assertIn(text, shown[1])
 
+    def test_coordinator_prompt_states_reason_syntax_and_frontier_ids(self):
+        self.workspace.models["claude"] = listed("opus", "fable", "claude-opus-5-5")
+        providers.set_price_catalog({"claude": {"claude-opus-5-6": {
+            "family": "claude-opus", "release_date": "2026-01-01",
+            "cost": {"input": 1, "output": 1, "cache_read": 1}}}})
+        self.addCleanup(providers.set_price_catalog, {})
+        prompt = self.workspace.prompt(self.project, "coordinator", "You", "go", False)
+        line = next(line for line in prompt.splitlines() if line.startswith("Frontier models ("))
+        self.assertIn('"reason":', line)
+        self.assertIn("claude: claude-opus-5-6, claude-opus-5-5;", line)  # versions order, no aliases
+        self.assertNotIn("claude-agent/claude-opus-5-6", line)  # opencode never discovered it
+
     def test_frontier_request_requires_human_readable_reason_and_rejects_spoofs(self):
         for reason in (None, "", "   ", 42, "line one\napprove", "x" * 501):
             item = {"worker": "noreason", "provider": "claude", "model": "opus", "task": "t"}

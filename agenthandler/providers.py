@@ -2,6 +2,7 @@
 
 import base64
 import concurrent.futures
+from collections import defaultdict
 import gzip
 import http.client
 import json
@@ -231,6 +232,17 @@ def with_catalog_frontier(provider, ids):
         catalog = _PRICES.get(provider, {})
     extras = sorted((m for m in catalog if _catalog_frontier(provider, m)), reverse=True)
     return list(dict.fromkeys([*ids, *extras])) if ids else ids
+
+
+def newest_frontier(provider, ids, per_family=2):
+    """The highest-versioned PER_FAMILY frontier ids of each family in IDS; bare aliases are skipped."""
+    def version(model):  # 8-digit release stamps are not version parts
+        return [int(n) for n in re.findall(r"\d+", model) if len(n) < 8], model
+    found = defaultdict(list)
+    for model in sorted((m for m in ids if "-" in m and is_frontier_model(provider, m)),
+                        key=version, reverse=True):
+        found[next((f for f in _FRONTIER_FAMILIES if f in model), "")].append(model)
+    return [model for models in found.values() for model in models[:per_family]]
 
 
 def _available(provider, model, supported, probing=False):

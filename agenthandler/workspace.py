@@ -1455,6 +1455,24 @@ class Workspace:
                 "($input/$cached/$output per 1M tokens) after an id is its price, not part of the id): "
                 + "; ".join(available))
 
+    def frontier_ids_line(self, project):
+        """The coordinator's prompt line on how to request a frontier model, with the newest ids."""
+        def listed_ids(provider):
+            ids = self.model_list(provider, project=project)
+            if provider != "opencode":
+                return ids
+            # OpenCode can only run what it discovered, so leave out the catalog extras.
+            if provider in self.models:
+                return self._future_ids(self.models[provider])
+            return (self._model_row(self.model_scope(project, provider)) or {}).get("ids", [])
+        available = "; ".join(
+            f"{provider}: {', '.join(ids)}" for provider in PROVIDERS
+            if provider not in providers.CHAT_ONLY_PROVIDERS and
+            (ids := providers.newest_frontier(provider, listed_ids(provider))))
+        return ('Frontier models (needs reason + user approval): put "model":"<exact id>" and '
+                '"reason":"<one line>" in the delegate item; the user then runs /frontier approve ID.'
+                + (f" Ids: {available}" if available else ""))
+
     def agent_default_label(self, project, provider):
         """Policy-safe default shown in agent prompts."""
         saved = self.default_model(project, provider)
@@ -1499,7 +1517,8 @@ class Workspace:
         reason = item.get("reason")
         if not isinstance(reason, str) or not reason.strip():
             raise ValueError(
-                f"Frontier model {provider}/{model} for {name} requires a human-readable reason")
+                f"Frontier model {provider}/{model} for {name} requires a human-readable reason: "
+                'add "reason":"..." to the delegate item')
         reason = reason.strip()
         if len(reason) > 500 or any(ord(char) < 32 or ord(char) == 127 for char in reason):
             raise ValueError(f"Frontier launch reason for {name} must be one readable line of at most 500 chars")
@@ -2836,6 +2855,7 @@ class Workspace:
                 )
             if line := self.model_ids_line(project):
                 sections.append(line)
+            sections.append(self.frontier_ids_line(project))
             if not self.changed(project, role, "refs", "\n".join(sections[refs:]), resumed, provider, model):
                 del sections[refs:]
             reports = self.recent_reports(project, role, provider, model, resumed)
@@ -3559,7 +3579,10 @@ class Workspace:
                             try:
                                 frontier_reason = self._frontier_reason(item, provider, model, name)
                             except ValueError as reason_error:
-                                raise ValueError(f"{error} {reason_error}".strip()) from reason_error
+                                # Only this item is refused; the rest of the block still runs.
+                                self.add(project, requester, "Error",
+                                         f"Invalid delegation: {error} {reason_error}")
+                                continue
                         elif provider not in providers.CHAT_ONLY_PROVIDERS:
                             model = self.checked_model(project, provider, model)
                     else:
@@ -3591,7 +3614,10 @@ class Workspace:
                                 try:
                                     frontier_reason = self._frontier_reason(item, provider, model, name)
                                 except ValueError as reason_error:
-                                    raise ValueError(f"{error} {reason_error}".strip()) from reason_error
+                                    # Only this item is refused; the rest of the block still runs.
+                                    self.add(project, requester, "Error",
+                                             f"Invalid delegation: {error} {reason_error}")
+                                    continue
                             else:
                                 model = self.checked_model(project, provider, model)
                     if item.get("isolation", "worktree") != "worktree":
