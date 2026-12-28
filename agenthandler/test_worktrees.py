@@ -296,6 +296,19 @@ class WorktreeTest(unittest.TestCase):
             self.workspace.discard_worktree(project, "fix", path, summary)
         self.assertTrue((Path(path) / "late.txt").is_file())
 
+    def test_summary_ignores_skill_links_and_pycache_but_reports_real_ignored_files(self):
+        project = repo()
+        (project / ".gitignore").write_text("__pycache__/\n.claude/settings.local.json\n")
+        git(project, "add", "-A")
+        git(project, "commit", "-q", "-m", "ignore build files")
+        path = Path(self.closed(project))
+        self.assertTrue((path / ".claude/skills/delegation-briefs/SKILL.md").is_file())
+        (path / "__pycache__").mkdir()
+        (path / "__pycache__/x.pyc").write_bytes(b"\0")
+        self.assertEqual(self.workspace.discard_summary(project, "fix")[0], "nothing unmerged")
+        (path / ".claude/settings.local.json").write_text("{}\n")
+        self.assertIn(".claude/settings.local.json", self.workspace.discard_summary(project, "fix")[0])
+
     def test_summary_lists_ignored_files_and_refuses_other_head(self):
         project = repo()
         path = Path(self.closed(project))

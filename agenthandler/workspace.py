@@ -3895,7 +3895,7 @@ class Workspace:
         if Path(path).exists():
             top = git(path, "rev-parse", "--show-toplevel")
             head = git(path, "symbolic-ref", "-q", "HEAD")
-            status = git(path, "status", "--porcelain", "--ignored")
+            status = git(path, "status", "--porcelain", "--ignored", "-uall")
             if top.returncode or status.returncode or Path(top.stdout.strip()).resolve() != Path(path).resolve():
                 raise ValueError("git status unknown")
             if head.stdout.strip() != f"refs/heads/{branch}":
@@ -3913,11 +3913,24 @@ class Workspace:
                     with open(full, "rb") as handle:
                         while chunk := handle.read(1 << 20):
                             digest.update(chunk)
-            lines = status.stdout.splitlines()
+            lines = []
+            for line in status.stdout.splitlines():
+                if line.startswith("!! "):
+                    rel = line[3:]
+                    if knowledge.is_skill_link(Path(path) / rel):
+                        continue
+                    if rel.endswith(".pyc") and "__pycache__" in Path(rel).parts:
+                        continue
+                lines.append(line)
             if lines:
-                shown = ", ".join(line.strip() for line in lines[:5])
-                parts.append(f"{len(lines)} uncommitted/untracked/ignored file(s): {shown}"
-                             + (", ..." if len(lines) > 5 else ""))
+                groups = {}  # one ignored folder (.venv/) must not crowd other names out of the five shown
+                for line in lines:
+                    key = "!! " + line[3:].split("/")[0] if line.startswith("!! ") else line
+                    groups.setdefault(key, []).append(line)
+                names = [group[0].strip() if len(group) == 1 else f"{key}/ ({len(group)} files)"
+                         for key, group in groups.items()]
+                parts.append(f"{len(lines)} uncommitted/untracked/ignored file(s): {', '.join(names[:5])}"
+                             + (", ..." if len(names) > 5 else ""))
         else:
             parts.append("folder already removed")
         exists = git(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}")

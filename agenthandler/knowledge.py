@@ -151,16 +151,30 @@ def load(project, skill, folders=None):
         exclude(project, f"/{folder}/{skill['name']}")
 
 
+def skill_sources():
+    """Folders whose skill symlinks AgentHandler creates in a project."""
+    home = Path.home()
+    return (BUILTIN, home / ".codex/skills", home / ".claude/skills", home / ".claude/plugins",
+            Path(SOURCES["library"]).expanduser())
+
+
+def is_skill_link(path):
+    """True if PATH is a symlink into one of AgentHandler's skill sources."""
+    path = Path(path)
+    if not path.is_symlink():
+        return False
+    target = Path(os.path.abspath(path.parent / os.readlink(path)))
+    return any(target.is_relative_to(source) for source in skill_sources())
+
+
 def prune_links(project, native):
     """Remove symlinks to skills AgentHandler links that sit where the CLI already loads them itself."""
-    home = Path.home()
-    sources = (BUILTIN, home / ".codex/skills", home / ".claude/skills", home / ".claude/plugins")
     for folder in PROJECT_DIRS:
         for link in sorted((project / folder).glob("*")):
             if not link.is_symlink():  # real folders and files belong to the repo
                 continue
             target = Path(os.path.abspath(link.parent / os.readlink(link)))
-            if not any(target.is_relative_to(source) for source in sources):
+            if not any(target.is_relative_to(source) for source in skill_sources()):
                 continue
             skill = {"name": link.name, "path": target, "global": native.get(link.name, [])}
             if folder not in folders_for(skill):
