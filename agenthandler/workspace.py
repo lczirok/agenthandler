@@ -120,6 +120,31 @@ def standalone_blocks(reply, name):
     return blocks
 
 
+PARALLEL_RULE = ("Parallel delegation: when there are several independent tasks, start them all at once, one "
+                 "agent each, as many as needed; do not queue them or give one agent unrelated tasks. "
+                 "Split by files that do not overlap; do not run the same work twice.")
+PARALLEL_OFF = "Parallel delegation is now off: drop that earlier rule."
+
+
+class TurnPool(ThreadPoolExecutor):
+    """Coordinator turns get their own threads: full worker slots must never stop it redirecting a worker."""
+
+    def __init__(self):
+        super().__init__(max_workers=32)  # one thread per running turn
+        self.coordinator = ThreadPoolExecutor(max_workers=8)  # one turn per open project
+
+    def submit(self, fn, /, *args, **kwargs):
+        # A turn's first argument is its (project, role) key.
+        if args and isinstance(args[0], tuple) and args[0][1] == "coordinator":
+            return self.coordinator.submit(fn, *args, **kwargs)
+        return super().submit(fn, *args, **kwargs)
+
+    def shutdown(self, wait=True, *, cancel_futures=False):
+        self.coordinator.shutdown(wait=False, cancel_futures=cancel_futures)
+        super().shutdown(wait, cancel_futures=cancel_futures)
+        self.coordinator.shutdown(wait)
+
+
 class ModelCache(dict):
     """Provider model futures used by tests; Ollama futures are keyed by normalized endpoint too."""
 
@@ -331,7 +356,7 @@ class Workspace:
                 value = self.setting("", setting)
                 if value:
                     os.environ[env] = value
-        self.pool = ThreadPoolExecutor(max_workers=8)
+        self.pool = TurnPool()
         self._price_future, self._probe_futures = None, {}  # background price fetch / Claude probes
         if not demo:
             self._load_prices()
@@ -2943,6 +2968,13 @@ class Workspace:
                 sections.append("Recent worker reports:\n" + "\n".join(
                     f"{name}: {body[:3000 if resumed else 1500]}" for _, name, body in reports))
                 self.remember_report_cursor(project, role, provider, model, reports)
+        # Gated on its own, so switching it in F3 reaches a resumed session too.
+        if self.setting("", "parallel", "on") != "off":
+            if self.changed(project, role, "parallel", PARALLEL_RULE, resumed, provider, model):
+                sections.append(PARALLEL_RULE)
+        elif resumed and self._sent_cursor(project, role, "parallel", provider, model):
+            if self.changed(project, role, "parallel", PARALLEL_OFF, resumed, provider, model):
+                sections.append(PARALLEL_OFF)
         pending = self.delegation_requests(project, status="pending")
         owned = [request for request in pending if request["owner"] == role]
         if owned:

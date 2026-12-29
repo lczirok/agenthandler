@@ -411,7 +411,7 @@ def project_label(workspace, project):
 class Settings(ModalScreen):
     BINDINGS = [("escape,f3", "dismiss", "Close"), ("m", "model", "Model"), ("c", "coordinator", "Coordinator"),
                 ("l", "sign_in", "Sign in / API key"), ("r", "check", "Check"), ("t", "test", "Test call"),
-                ("p", "add_project", "Add project")]
+                ("p", "add_project", "Add project"), ("d", "parallel", "Parallel delegation")]
     CSS = """
     Settings { align: center middle; }
     #box { width: 124; height: auto; border: round $accent; padding: 1 2; background: $surface; }
@@ -488,7 +488,13 @@ class Settings(ModalScreen):
         spend = f"${cost:.4f} reported by OpenCode" if cost is not None else "no OpenCode spend reported"
         self.query_one("#summary", Static).update(
             f"Coordinator: [b]{route_label(self.workspace, self.project, 'coordinator')}[/b]\n"
-            f"Usage: {spend} · subscription quotas unavailable")
+            f"Usage: {spend} · subscription quotas unavailable\n"
+            f"Parallel delegation: [b]{self.workspace.setting('', 'parallel', 'on')}[/b] (D to switch)")
+
+    def action_parallel(self):
+        value = "off" if self.workspace.setting("", "parallel", "on") != "off" else "on"
+        self.workspace.save_setting("", "parallel", value)
+        self.render_rows()
 
     def action_check(self):
         if not self.workspace.demo:

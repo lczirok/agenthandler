@@ -37,3 +37,4 @@
 - 2026-12-26 (coordinator): Preventing token burn is the coordinator's job: when workers may be doing overlapping work, supervision must check it and stop or redirect one, never just note it and leave them running.
 - 2026-12-27 (coordinator): For website work, bundle both Anthropic's frontend-design and Vercel's web design guidelines skills. WebSearch is permitted for research.
 - 2026-12-28 (coordinator): The agent list marks worktrees with uncommitted changes (*) and with commits not yet merged (↑N).
+- 2026-12-29 (coordinator): How many agents to start for several independent tasks is a global F3 setting (parallel delegation, on by default at the user's request); follow the rule in the prompt, not this line. Overlapping work is never run twice.

@@ -95,6 +95,8 @@ Press **F3**, select a provider, then:
   Changing a coordinator's or worker's model later (same provider) keeps its conversation: the
   saved session carries over, and a running turn finishes on its old model first.
 - **P** opens a project folder and remembers it for later launches.
+- **D** switches parallel delegation (all projects, on by default): the coordinator and workers start
+  independent tasks all at once, one agent each.
 
 Then ask the coordinator for something, for example "Have Claude review the architecture
 and have two DeepSeek workers check the frontend and tests independently."
@@ -390,7 +392,7 @@ Type `/` in the message box for a list of every command: **↑/↓** move, **Ent
 | Where | Keys |
 | --- | --- |
 | Sidebar | **Shift+↑/↓** extend selection, **Delete**/Backspace close, **←/→** collapse/expand, **Enter** go to the message box |
-| Settings (F3) | **L** sign in, **R** check, **T** test call, **M** model, **C** coordinator, **P** add project |
+| Settings (F3) | **L** sign in, **R** check, **T** test call, **M** model, **C** coordinator, **P** add project, **D** parallel delegation |
 | Skills (F4) | **Space** load/offload, **n** new skill, **a** add folder, **e** edit, **/** filter |
 | Tasks (F7) | **a** add, **e** edit, **Space**/**x** done/reopen, **s** in progress, **Delete** remove, **f** open/all, **Ctrl+S** save in the editor |
 | Project picker (F2) | **o** open highlighted folder, **n** new folder in it |

@@ -17,7 +17,7 @@ import unittest
 from unittest import mock
 
 from . import codex_transport, knowledge, providers
-from .workspace import SUMMARIZE, WAKE_PROMPT, WORKER_NAME, Workspace
+from .workspace import PARALLEL_OFF, PARALLEL_RULE, SUMMARIZE, WAKE_PROMPT, WORKER_NAME, Workspace
 
 
 _env_patcher = None
@@ -619,6 +619,29 @@ class PromptSizeTest(WorkspaceTest):
         self.assertIn("PROJECT_MEMORY.md", coordinator)
         self.assertNotIn("Coordinate the project.", coordinator)
         self.assertIn("Coordinate the project.", self.workspace.prompt(self.project, "coordinator", "You", "go", False))
+
+    def test_coordinator_turn_starts_while_worker_pool_is_full(self):
+        self.capture.stop()
+        release, started = threading.Event(), threading.Event()
+        self.addCleanup(release.set)  # runs before the workspace closes
+        for _ in range(32):
+            self.workspace.pool.submit(release.wait, 10)
+        with mock.patch.object(self.workspace, "run", side_effect=lambda *_: started.set()):
+            self.workspace.submit(self.project, "coordinator", "go", "You")
+            self.assertTrue(started.wait(5))
+
+    def test_parallel_rule_follows_the_setting(self):
+        for role in ("coordinator", "lead"):
+            prompt = lambda resumed: self.workspace.prompt(
+                self.project, role, "You", "go", resumed, "deepseek", "")
+            self.workspace.save_setting("", "parallel", "on")
+            self.assertIn(PARALLEL_RULE, prompt(False))
+            self.deliver(role, provider="deepseek")
+            self.workspace.save_setting("", "parallel", "off")
+            self.assertIn(PARALLEL_OFF, prompt(True))
+            fresh = prompt(False)
+            self.assertNotIn(PARALLEL_RULE, fresh)
+            self.assertNotIn(PARALLEL_OFF, fresh)
 
     def test_global_rules_in_a_fresh_prompt(self):
         rules = knowledge.global_memory()
