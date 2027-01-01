@@ -97,6 +97,8 @@ Press **F3**, select a provider, then:
 - **P** opens a project folder and remembers it for later launches.
 - **D** switches parallel delegation (all projects, on by default): the coordinator and workers start
   independent tasks all at once, one agent each.
+- **B** switches working through the backlog (all projects, on by default): the coordinator starts every
+  open task and goal item that does not need you, and stops only when the rest do.
 
 Then ask the coordinator for something, for example "Have Claude review the architecture
 and have two DeepSeek workers check the frontend and tests independently."
@@ -202,7 +204,8 @@ scalars, comments) so AgentHandler keeps Textual as its only runtime dependency.
   project data sent) and keeps a small extract of the Sol, Luna, Terra, Sonnet, Haiku, DeepSeek,
   Astra, Opus and Fable families; on any failure the last good extract (or the built-in lists) stays in use. A plain versioned
   Astra, Opus or Fable model in the catalog is treated as frontier (agents need your `/frontier approve`,
-  whatever its price). A plain versioned model of the other families (never variants) is allowed for agents when its input,
+  whatever its price; one approval covers that worker on that model, follow-ups included, until it is
+  closed or renamed, its model changes or AgentHandler restarts, and `/frontier reject ID` revokes it). A plain versioned model of the other families (never variants) is allowed for agents when its input,
   cached and output prices are each no higher than the newest built-in model of the same family. When an agent
   omits the model and you saved no default, the newest such model that is discovered (for Claude: proven
   by a one-time background `claude -p` probe) becomes the default if it costs no more than today's default.
@@ -392,7 +395,7 @@ Type `/` in the message box for a list of every command: **↑/↓** move, **Ent
 | Where | Keys |
 | --- | --- |
 | Sidebar | **Shift+↑/↓** extend selection, **Delete**/Backspace close, **←/→** collapse/expand, **Enter** go to the message box |
-| Settings (F3) | **L** sign in, **R** check, **T** test call, **M** model, **C** coordinator, **P** add project, **D** parallel delegation |
+| Settings (F3) | **L** sign in, **R** check, **T** test call, **M** model, **C** coordinator, **P** add project, **D** parallel delegation, **B** work through backlog |
 | Skills (F4) | **Space** load/offload, **n** new skill, **a** add folder, **e** edit, **/** filter |
 | Tasks (F7) | **a** add, **e** edit, **Space**/**x** done/reopen, **s** in progress, **Delete** remove, **f** open/all, **Ctrl+S** save in the editor |
 | Project picker (F2) | **o** open highlighted folder, **n** new folder in it |

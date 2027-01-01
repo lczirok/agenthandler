@@ -142,7 +142,8 @@ def _answer(method, params, allow):
 
 
 class CodexTransport:
-    def __init__(self, emit, stop, prompt, cwd, model="", session="", access="project", images=(), ask=False, attended=False):
+    def __init__(self, emit, stop, prompt, cwd, model="", session="", access="project", images=(), ask=False, attended=False,
+                 admit=None):
         self.emit = emit  # emit(kind, value) into the workspace's incoming queue
         self.stop = stop
         self.prompt, self.cwd, self.model, self.session = prompt, str(cwd), model, session or ""
@@ -150,6 +151,7 @@ class CodexTransport:
         # read-only stays read-only and full never asks. An unattended turn's requests are declined at once,
         # so waiting workers cannot fill every executor slot.
         self.attended = attended
+        self.admit = admit  # admit(send) calls send unless the turn was refused, else returns why
         self.approval_policy = "on-request" if ask and access == "project" else "never"
         self.process = self.thread_id = self.turn_id = None
         self.resolved = ""  # the model Codex says the thread runs
@@ -236,7 +238,9 @@ class CodexTransport:
                 raise EOFError
 
     def _call(self, method, params):
-        request_id = self._request(method, params)
+        return self._await(method, self._request(method, params))
+
+    def _await(self, method, request_id):
         while True:
             message = self._read()
             if "method" not in message and message.get("id") == request_id:
@@ -271,7 +275,19 @@ class CodexTransport:
                 {"type": "text", "text": self.prompt}]}
             if self.model:
                 turn["model"] = self.model
-            turn = self._call("turn/start", turn)["turn"]
+            sent = []
+
+            def send():
+                sent.append(self._request("turn/start", turn))
+                self._flush()
+
+            if self.admit:
+                if reason := self.admit(send):
+                    self._error(reason)
+                    return
+            else:
+                send()
+            turn = self._await("turn/start", sent[0])["turn"]
             self.turn_id = self.turn_id or turn["id"]
             while not self._done:
                 self._handle(self._read())

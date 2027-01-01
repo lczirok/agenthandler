@@ -37,7 +37,7 @@ PROVIDERS = ("codex", "claude", "opencode", "deepseek", "ollama")
 LEGACY_PROVIDERS = {"coordinator": "codex", "architect": "claude", "designer": "codex", "coder": "opencode"}
 CLAUDE_ALIASES = ("haiku", "sonnet", "opus")
 WORKER_NAME = re.compile(r"[a-z][a-z0-9-]{0,31}")
-FRONTIER_APPROVAL_TTL = 600  # seconds a frontier request or approval stays valid
+FRONTIER_APPROVAL_TTL = 600  # seconds a pending frontier request can still be approved
 REPORT_PAGE = 24  # worker reports delivered per turn; the cursor advances to the last one shown
 MODEL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+-]*$")
 CLAUDE_CATALOG_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+-]*(?:\[[A-Za-z0-9._-]{1,16}\])?$")
@@ -124,6 +124,15 @@ PARALLEL_RULE = ("Parallel delegation: when there are several independent tasks,
                  "agent each, as many as needed; do not queue them or give one agent unrelated tasks. "
                  "Split by files that do not overlap; do not run the same work twice.")
 PARALLEL_OFF = "Parallel delegation is now off: drop that earlier rule."
+BACKLOG_RULE = ("Work through backlog: after handling reports, start every open task and goal item that does not "
+                "need the user; an in-progress task with no running worker is not started; work around blockers "
+                "yourself. Releases, deploys, irreversible actions and product choices still need the user. Stop "
+                "only when all remaining items need the user, and say which and why. A task reported blocked twice for "
+                "the same reason needs the user.")
+BACKLOG_STALL = 5  # automatic coordinator wakes without a closed task before the backlog is dropped
+BACKLOG_STOP = ("the work-through-backlog rule no longer applies: do not start or retry backlog work, "
+                "report and stop.")
+BACKLOG_OFF = f"Work through backlog is now off: {BACKLOG_STOP}"
 
 
 class TurnPool(ThreadPoolExecutor):
@@ -345,7 +354,7 @@ class Workspace:
             with self.db:
                 for name, kind in missing_catalog_columns:
                     self.db.execute(f"ALTER TABLE model_catalogs ADD COLUMN {name} {kind}")
-        with self.db:  # queued frontier approvals and authorizations do not survive a restart
+        with self.db:  # frontier requests and grants do not survive a restart
             self.db.execute(
                 "UPDATE frontier_requests SET status='invalidated', decided=COALESCE(decided, ?) "
                 "WHERE status IN ('pending', 'approved')", (time.time(),))
@@ -395,6 +404,10 @@ class Workspace:
         self.answered = {}  # key -> live row where output answering the latest redirect starts
         self.cut = {}  # key -> "stop" or "redirect": the running turn was ended on purpose
         self.launched = set()  # keys whose CLI process was started
+        self.gated = set()  # keys whose turn the agent model policy applies to
+        self.refused = {}  # key -> why a turn still waiting for the executor must not launch
+        self.manual_compact = set()  # keys whose queued compaction the user asked for
+        self.idle_wakes = {}  # project -> automatic coordinator wakes since a task closed or the user spoke
         self.approvals = defaultdict(dict)  # key -> {approval id: details} waiting for the user
         self._model_lock = threading.RLock()
         self._model_inflight = {}  # scope -> in-flight model discovery request
@@ -1495,7 +1508,9 @@ class Workspace:
             if provider not in providers.CHAT_ONLY_PROVIDERS and
             (ids := providers.newest_frontier(provider, listed_ids(provider))))
         return ('Frontier models (needs reason + user approval): put "model":"<exact id>" and '
-                '"reason":"<one line>" in the delegate item; the user then runs /frontier approve ID.'
+                '"reason":"<one line>" in the delegate item; the user then runs /frontier approve ID. '
+                'One approval covers that worker on that model, follow-ups included (no new request), '
+                'until it is closed, its model changes or AgentHandler restarts.'
                 + (f" Ids: {available}" if available else ""))
 
     def agent_default_label(self, project, provider):
@@ -1561,8 +1576,29 @@ class Workspace:
         if worker is not None:
             sql += " AND worker=?"
             args.append(worker)
-        with self.db:
+        with self.lock, self.db:  # committed before the launch lock is released
             self.db.execute(sql, args)
+            self._refuse_unstarted(project)
+
+    def _refuse_unstarted(self, project):
+        """Refuse turns not yet launched whose frontier grant is gone. The caller holds self.lock."""
+        for key in self.gated:
+            if key[0] != project or key not in self.active or key in self.launched:
+                continue
+            _, role, provider, model = self.active[key]
+            if (providers.agent_model_kind(provider, model)[0] == "frontier"
+                    and not self.frontier_grant(project, role, provider, model)):
+                self.refused[key] = (f"Not started: the frontier approval for {role} ({provider}/{model}) "
+                                     "was revoked; request fresh user approval.")
+
+    def _admit(self, key, send):
+        """Launch with SEND unless revoked, atomically with revocation; returns why not, or ''."""
+        with self.lock:
+            if key in self.refused:
+                return self.refused.pop(key)
+            send()
+            self.launched.add(key)
+        return ""
 
     def _check_frontier_reuse_options(self, project, name, item):
         """Reject repo/isolation options an existing worker's approval path cannot honor."""
@@ -1602,8 +1638,27 @@ class Workspace:
                  f"Not started. User: run /frontier approve {request_id} or /frontier reject {request_id}.")
         return request_id
 
+    def frontier_grant(self, project, worker, provider, model):
+        """True when the user's approval covers this coordinator worker on exactly this route."""
+        return bool(self.db.execute(
+            "SELECT 1 FROM frontier_requests WHERE project=? AND worker=? AND provider=? AND model=? "
+            "AND requester='coordinator' AND status='approved'",
+            (str(project), worker, provider, model)).fetchone()) and \
+            self.parent_of(project, worker) == "coordinator"
+
+    def worker_model(self, project, worker, provider, model):
+        """effective_agent_model, except that WORKER's grant allows its exact frontier model."""
+        resolved, kind, _ = self.agent_model_decision(project, provider, model)
+        if kind == "frontier" and self.frontier_grant(project, worker, provider, resolved):
+            return resolved
+        return self.effective_agent_model(project, provider, model)
+
     def decide_frontier(self, project, request_id, decision):
-        """User-only decision on one pending frontier request; approval authorizes one exact turn."""
+        """User-only decision: approve or reject a pending request, or reject (revoke) a grant.
+
+        A grant covers the worker on that provider and model until it is closed or renamed, its
+        route changes, or AgentHandler restarts.
+        """
         if type(request_id) is not int or request_id <= 0:
             raise ValueError("Frontier request id must be a positive integer")
         if decision not in ("approve", "reject"):
@@ -1624,9 +1679,19 @@ class Workspace:
                        f"{FRONTIER_APPROVAL_TTL // 60} minutes; request fresh user approval.")
             self.add(project, "coordinator", "System", message)
             raise ValueError(message)
+        if status == "approved" and decision == "reject":
+            with self.lock:
+                with self.db:  # every approval of this exact grant, or another one would keep it alive
+                    self.db.execute(
+                        "UPDATE frontier_requests SET status='rejected', decided=? "
+                        "WHERE project=? AND worker=? AND provider=? AND model=? AND status='approved'",
+                        (time.time(), str(project), worker, provider, model))
+                self._refuse_unstarted(project)
+            message = f"Frontier approval #{request_id} revoked: {worker} ({provider}/{model})."
+            self.add(project, "coordinator", "System", message)
+            return message
         if status != "pending":
-            raise ValueError(
-                f"Frontier request #{request_id} is already {status}; request fresh user approval for follow-ups.")
+            raise ValueError(f"Frontier request #{request_id} is already {status}")
         if decision == "reject":
             with self.db:
                 changed = self.db.execute(
@@ -1700,7 +1765,9 @@ class Workspace:
                  f"{worker} ({provider}): task={encode_untrusted(task)} "
                  f"(user-approved frontier #{request_id})")
         self.submit(project, worker, task, "Coordinator", frontier_auth=request_id)
-        return f"Frontier request #{request_id} approved for one turn: {worker} ({provider}/{model})."
+        return (f"Frontier request #{request_id} approved: {worker} ({provider}/{model}), follow-ups included, "
+                "until it is closed, its model changes or AgentHandler restarts. "
+                f"/frontier reject {request_id} revokes it.")
 
     def setting(self, project, name, default=""):
         row = self.db.execute("SELECT value FROM settings WHERE project=? AND name=?",
@@ -1721,6 +1788,23 @@ class Workspace:
     def save_setting(self, project, name, value):
         with self.db:
             self.db.execute("INSERT OR REPLACE INTO settings VALUES (?, ?, ?)", (str(project), name, value))
+
+    def set_default_model(self, project, provider, model):
+        """Save a project default; workers it moves to another model lose their frontier grants."""
+        def routes():
+            found = {}
+            for name in self.agents(project)[1:]:
+                route = self.configured_route(project, name)
+                if route[0] == provider:
+                    found[name] = self.agent_model_decision(project, *route)[0]
+            return found
+
+        before = routes()
+        self.save_setting(project, f"model:{provider}", model)
+        after = routes()
+        for name, old in before.items():
+            if after[name] != old:
+                self._invalidate_frontier_requests(project, worker=name)
 
     def context_tokens(self, project, role):
         """The latest input-token count ROLE's CLI reported, or None until it does."""
@@ -1759,6 +1843,11 @@ class Workspace:
             if kind not in ("affordable", "exempt"):
                 return  # automatic worker turns run only on policy-safe routes
         self.add(project, role, "System", f"Auto-compacting: context {tokens} tokens passed {limit}.")
+        self.submit(project, role, SUMMARIZE, "System")
+
+    def compact(self, project, role):
+        """The user's own /compact: like any user turn, it may run on a manually chosen route."""
+        self.manual_compact.add((project, role))
         self.submit(project, role, SUMMARIZE, "System")
 
     def agents(self, project):
@@ -2115,6 +2204,8 @@ class Workspace:
         with self.db:
             self.db.execute("UPDATE tasks SET title=?, notes=?, status=?, owner=?, updated=? WHERE id=?",
                             (title, notes, status, owner or row[3], time.time(), task_id))
+        if status == "done" and row[1] != "done":
+            self.idle_wakes.pop(project, None)
         self.task_changes[project] += 1
 
     def delete_task(self, project, task_id):
@@ -2361,6 +2452,14 @@ class Workspace:
             if self._pending_reports(project, "coordinator", self._coordinator_seen(project), 1):
                 self.last_wake[project] = now
                 prompt = WAKE_FAIL_PROMPT.format(names=", ".join(failed)) if failed else WAKE_PROMPT
+                idle = self.idle_wakes[project] = self.idle_wakes.get(project, 0) + 1
+                if idle > BACKLOG_STALL and self.setting("", "backlog", "on") != "off":
+                    about = f" Failed: {', '.join(failed)}." if failed else ""
+                    prompt = f"Worker reports arrived.{about} Backlog is paused: {BACKLOG_STOP}"
+                    if idle == BACKLOG_STALL + 1:
+                        self.add(project, "coordinator", "System",
+                                 f"Backlog paused: no task closed in {BACKLOG_STALL} automatic wakes. "
+                                 "Send a message to resume.")
                 self.submit(project, "coordinator", prompt, author="System")
 
     def supervise(self):
@@ -2492,6 +2591,7 @@ class Workspace:
                attachments: Sequence[Path | str] | None = None):
         if author == "You":  # the user stepping in resets the failure strikes
             self.fail_count = {k: v for k, v in self.fail_count.items() if k[0] != project}
+            self.idle_wakes.pop(project, None)
         snapshots = []
         if attachments:
             provider = "demo" if self.demo else self.configured_route(project, role)[0]
@@ -2563,20 +2663,15 @@ class Workspace:
         return True
 
     def _check_frontier_auth(self, project, role, author, message, auth_id, provider, model):
-        """Validate one-use user approval bound to this exact queued turn; returns error or ''."""
+        """Validate the approval bound to its first queued turn; returns error or ''."""
         row = self.db.execute(
-            "SELECT requester, worker, provider, model, task, status, decided FROM frontier_requests "
+            "SELECT requester, worker, provider, model, task, status FROM frontier_requests "
             "WHERE project=? AND id=?", (str(project), auth_id)).fetchone()
         if not row:
             return f"Frontier approval #{auth_id} no longer exists; request fresh user approval."
-        requester, worker, want_provider, want_model, task, status, decided = row
-        expired = (status == "approved" and decided is not None
-                   and time.time() - decided > FRONTIER_APPROVAL_TTL)
+        requester, worker, want_provider, want_model, task, status = row
         problem = ""
-        if expired:
-            problem = (f"Frontier approval #{auth_id} expired after "
-                       f"{FRONTIER_APPROVAL_TTL // 60} minutes")
-        elif status != "approved":
+        if status != "approved":
             problem = f"Frontier approval #{auth_id} is {status}, not approved"
         elif requester != "coordinator" or author != "Coordinator":
             problem = f"Frontier approval #{auth_id} is not valid for this turn"
@@ -2588,18 +2683,21 @@ class Workspace:
             problem = f"Frontier approval #{auth_id} does not match the current route"
         if problem:
             if status == "approved":
-                new_status = "expired" if expired else "invalidated"
                 with self.db:
-                    changed = self.db.execute(
-                        "UPDATE frontier_requests SET status=?, decided=COALESCE(decided, ?) "
-                        "WHERE project=? AND id=? AND status='approved'",
-                        (new_status, time.time(), str(project), auth_id))
-                if expired and changed.rowcount == 1:
-                    self.add(project, "coordinator", "System",
-                             f"Frontier approval #{auth_id} for {worker} expired before dispatch; "
-                             "request fresh user approval.")
+                    self.db.execute(
+                        "UPDATE frontier_requests SET status='invalidated' "
+                        "WHERE project=? AND id=? AND status='approved'", (str(project), auth_id))
             return problem + "; request fresh user approval."
         return ""
+
+    def _report_refused(self, project, role, problem):
+        """Tell the parent about a delegated turn that never started, as a worker error would."""
+        parent = self.parent_of(project, role) or "coordinator"
+        if not self._is_live_agent(project, parent):
+            parent = "coordinator"
+        self.add(project, parent, f"Worker {role}", problem)
+        if parent == "coordinator":
+            self.arm_wake(project, role, True)
 
     def start(self, project, role):
         key = project, role
@@ -2611,6 +2709,10 @@ class Workspace:
         author, message, auth_id, attachments = (*entry, None, ())[:4]  # tolerate short legacy entries
         # Only the turn that really carries the summary prompt is a compaction, not one queued before it.
         self.compacting[key] = author == "System" and message == SUMMARIZE
+        manual = author == "You" or (self.compacting[key] and key in self.manual_compact)
+        if self.compacting[key]:
+            self.manual_compact.discard(key)
+        gated = role != "coordinator" and not manual
         try:
             provider, model = self.route(project, role)
             if auth_id is not None:
@@ -2622,21 +2724,14 @@ class Workspace:
                     project, role, author, message, auth_id, provider, model)
                 if problem:
                     self.add(project, role, "Error", problem)
+                    self._report_refused(project, role, problem)
                     return self.start(project, role)  # the rest of the queue still runs
-                with self.db:  # single-use: consume before any subprocess dispatch
-                    consumed = self.db.execute(
-                        "UPDATE frontier_requests SET status='consumed', consumed=? "
-                        "WHERE project=? AND id=? AND status='approved'",
-                        (time.time(), str(project), auth_id))
-                if consumed.rowcount != 1:
-                    self.add(project, role, "Error",
-                             f"Frontier approval #{auth_id} was already used; request fresh user approval.")
-                    return self.start(project, role)
-            # Agent-delegated worker turns must use an explicit policy-allowed model. Manual user
-            # turns ("You") and system wakes/notifications ("System", including coordinator wakes)
-            # bypass this so the user can still select and run any model by hand.
-            elif role != "coordinator" and author not in ("You", "System"):
-                model = self.effective_agent_model(project, provider, model)
+            # The one policy check for a starting worker turn: whatever the agents queued (delegations,
+            # approval wakes, auto-compaction) needs an allowed or granted model on the route it runs on
+            # now. The user's own turns and coordinator turns may run any model picked by hand.
+            if gated and auth_id is None:  # automatic compaction never uses a grant
+                model = (self.effective_agent_model(project, provider, model) if self.compacting[key]
+                         else self.worker_model(project, role, provider, model))
             if self.demo:
                 provider, model = "demo", ""
             if attachments and not providers.accepts_images(provider):
@@ -2663,6 +2758,7 @@ class Workspace:
                 transport = codex_transport.CodexTransport(
                     lambda kind, value: self.incoming.put((key, kind, value)), self.stop, prompt, cwd,
                     model=model, session=existing, access=access, images=attachments,
+                    admit=lambda send: self._admit(key, send),
                     ask=key not in self.supervising and not self.compacting[key],
                     attended=role == "coordinator" or author == "You")
             else:
@@ -2670,12 +2766,17 @@ class Workspace:
                                                    endpoint=endpoint, attachments=attachments)
         except (OSError, ValueError, AttributeError, subprocess.SubprocessError) as error:
             self.discard_attachments(attachments)
+            compaction = self.compacting.pop(key, None)
             self.add(project, role, "Error", str(error))
+            if gated and not compaction:
+                self._report_refused(project, role, str(error))
             return self.start(project, role)  # nothing else would drain the rest of the queue
         self.pipes.pop(key, None)
         if provider in ("claude", "deepseek") and role != "coordinator" and not self.compacting[key]:
             command, self.pipes[key] = redirect.Pipe.open(provider, command, stdin)
         self.active[key] = identity
+        self.refused.pop(key, None)
+        (self.gated.add if gated else self.gated.discard)(key)
         self.carried[key] = [message]
         self.turn_ids[key] = uuid.uuid4().hex
         self.recover_inflight()  # report a dead instance's row for this key before replacing it
@@ -2855,7 +2956,7 @@ class Workspace:
                 sections.append(block)
             roster = ", ".join(
                 f"{name} ({provider}, "
-                f"{self.agent_route_label(project, provider, model)}"
+                f"{model + ', user-approved' if self.frontier_grant(project, name, provider, model) else self.agent_route_label(project, provider, model)}"
                 f"{', chat-only: no tools' if provider in providers.CHAT_ONLY_PROVIDERS else ''}"
                 f"{', worktree ah/' + name if self.worktree(project, name) else ''})"
                 for name in self.agents(project)[1:]
@@ -2975,6 +3076,18 @@ class Workspace:
         elif resumed and self._sent_cursor(project, role, "parallel", provider, model):
             if self.changed(project, role, "parallel", PARALLEL_OFF, resumed, provider, model):
                 sections.append(PARALLEL_OFF)
+        enabled = self.setting("", "backlog", "on") != "off"
+        stalled = author == "System" and self.idle_wakes.get(project, 0) > BACKLOG_STALL
+        backlog = role == "coordinator" and message != SUMMARIZE and enabled and not stalled
+        if backlog:
+            # Sent every turn, wakes included: the running list changes and the rule must not fade.
+            self.changed(project, role, "backlog", BACKLOG_RULE, resumed, provider, model)
+            running = [name for name in self.agents(project)[1:] if (project, name) in self.active]
+            sections.append(f"{BACKLOG_RULE}\nRunning workers: {', '.join(running) or 'none'}")
+        elif (role == "coordinator" and not enabled and resumed
+              and self._sent_cursor(project, role, "backlog", provider, model)):
+            if self.changed(project, role, "backlog", BACKLOG_OFF, resumed, provider, model):
+                sections.append(BACKLOG_OFF)
         pending = self.delegation_requests(project, status="pending")
         owned = [request for request in pending if request["owner"] == role]
         if owned:
@@ -2999,12 +3112,14 @@ class Workspace:
                 for request in mine))
         todo = self.tasks(project, include_done=False)
         if todo:
-            shown = sorted(todo, reverse=True)[:10]
+            shown = sorted(todo, reverse=True)[:None if backlog else 10]
             lines = "\n".join(f"#{task_id} [{status}] {title} ({owner})"
                               for task_id, status, title, owner, *_ in shown)
             if len(todo) > len(shown):
                 lines += f"\n+{len(todo) - len(shown)} older open tasks; F7 lists them"
-            if self.changed(project, role, "tasks", lines, resumed, provider, model):
+            # A wake repeats the whole list when working through it, even if unchanged.
+            if self.changed(project, role, "tasks", lines, resumed, provider, model) or (
+                    backlog and author == "System"):
                 sections.append("Open tasks:\n" + lines + "\nManage tasks with " + TASKS_SYNTAX)
         elif self._sent_cursor(project, role, "tasks", provider, model):
             # Once delivered, an empty list is announced so stale tasks are not assumed.
@@ -3080,8 +3195,8 @@ class Workspace:
             with self.lock:
                 if self.stop.is_set():
                     return
-                if key in self.cut:
-                    self.incoming.put((key, "error", "Turn interrupted."))
+                if key in self.cut or key in self.refused:
+                    self.incoming.put((key, "error", self.refused.pop(key, "Turn interrupted.")))
                     return
                 self.launched.add(key)
                 process = subprocess.Popen(
@@ -3136,6 +3251,9 @@ class Workspace:
         try:
             with self.lock:
                 if self.stop.is_set():
+                    return
+                if key in self.refused:
+                    self.incoming.put((key, "error", self.refused.pop(key)))
                     return
                 process = transport.spawn()
                 if process:
@@ -3331,6 +3449,8 @@ class Workspace:
         unconfirmed = list(self.redirects.pop(key, {}).values())
         self.pipes.pop(key, None)
         self.launched.discard(key)
+        self.gated.discard(key)
+        self.refused.pop(key, None)
         unsure = redirect.requeue(self, key, identity[2], unconfirmed)
         # Never lose a follow-up: one Codex certainly did not take goes first in the next turn. One it may
         # have taken is only shown back, because sending it again could run it twice.
@@ -3507,7 +3627,7 @@ class Workspace:
         if name == requester:
             raise ValueError(f"{requester} cannot delegate to itself")
         if provider not in providers.CHAT_ONLY_PROVIDERS:
-            self.effective_agent_model(project, provider, model)
+            self.worker_model(project, name, provider, model)
         if existing:
             if not self._is_live_agent(project, name):
                 raise ValueError(f"{name} is no longer a live agent")
@@ -3517,7 +3637,7 @@ class Workspace:
             if actual_provider != provider:
                 raise ValueError(f"{name}'s route changed; request a fresh approval")
             if provider not in providers.CHAT_ONLY_PROVIDERS:
-                actual_model = self.effective_agent_model(project, provider, actual_model)
+                actual_model = self.worker_model(project, name, provider, actual_model)
             if actual_model != model:
                 raise ValueError(f"{name}'s route changed; request a fresh approval")
         elif name in self._known_names(project):
@@ -3530,7 +3650,11 @@ class Workspace:
         """Create/bind and start one worker job for REQUESTER after revalidating the relationship."""
         name, provider, model, task, item = job
         self._validate_launch_target(project, requester, name, provider, model, not new)
-        busy = requester == "coordinator" and not new and (project, name) in self.active
+        granted = not new and self.frontier_grant(project, name, provider, model)
+        if granted:
+            self._check_frontier_reuse_options(project, name, item)
+        # A frontier turn takes no new instructions, so a granted follow-up waits for its own turn.
+        busy = requester == "coordinator" and not new and not granted and (project, name) in self.active
         if busy:
             redirect.check_unchanged(self, project, name, item)
         self._prepare_launch(project, name, item)
@@ -3545,7 +3669,8 @@ class Workspace:
                  f"{name} ({provider}): task={encode_untrusted(task)}{note}")
         if busy:
             return redirect.send(self, project, name, task)
-        author = "Coordinator" if requester == "coordinator" else requester.capitalize()
+        # "Agent " holds a space, so no worker name can make this the user's "You".
+        author = "Coordinator" if requester == "coordinator" else f"Agent {requester}"
         self.submit(project, name, task, author)
 
     def delegate(self, project, reply, requester="coordinator"):
@@ -3605,7 +3730,8 @@ class Workspace:
                             raise ValueError(f"Use a new name to change the route for {name}")
                         if kind == "blocked":
                             raise ValueError(error)
-                        if kind == "frontier":
+                        if kind == "frontier" and not (
+                                requester == "coordinator" and self.frontier_grant(project, name, provider, model)):
                             if requester != "coordinator":
                                 raise ValueError(error or providers.agent_model_error(provider, model))
                             try:
@@ -3615,7 +3741,7 @@ class Workspace:
                                 self.add(project, requester, "Error",
                                          f"Invalid delegation: {error} {reason_error}")
                                 continue
-                        elif provider not in providers.CHAT_ONLY_PROVIDERS:
+                        elif kind != "frontier" and provider not in providers.CHAT_ONLY_PROVIDERS:
                             model = self.checked_model(project, provider, model)
                     else:
                         collision = (name in known or name in reserved_names
@@ -4053,11 +4179,10 @@ class Workspace:
         for entry in self.pending[project, role]:
             self.discard_attachments(entry[3:] and entry[3])
         self.pending[project, role].clear()
+        self.manual_compact.discard((project, role))
         self.steering.pop((project, role), None)
         self.redirects.pop((project, role), None)
         self.cut.pop((project, role), None)
-        if role != "coordinator":
-            self._invalidate_frontier_requests(project, worker=role, statuses=("approved",))
         self.interrupt(project, role)
 
     def close_agent(self, project, name):

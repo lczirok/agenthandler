@@ -614,7 +614,7 @@ class DemoFlow(unittest.IsolatedAsyncioTestCase):
                         "reason": "deep reasoning needed", "task": "approved task"}))
                     second = workspace.frontier_requests(project)[-1]
                     await command(f"/frontier approve {second['id']}")
-                    self.assertEqual(workspace.frontier_requests(project)[-1]["status"], "consumed")
+                    self.assertEqual(workspace.frontier_requests(project)[-1]["status"], "approved")
                     self.assertEqual(workspace.route(project, "astro2"), ("codex", "gpt-6.3-astra"))
                     self.assertEqual(launched, [(project, "coordinator"), (project, "astro2")])
                     self.assertIn(("Coordinator", "approved task"), workspace.history(project, "astro2"))
@@ -623,23 +623,16 @@ class DemoFlow(unittest.IsolatedAsyncioTestCase):
                         commands.run(app, f"/frontier approve {second['id']}")
                     self.assertEqual(launched, [(project, "coordinator"), (project, "astro2")])
 
-                    # Approval queued behind an active turn is invalidated if the route changes first.
+                    # A follow-up needs no new request; revoking the grant stops it while still queued.
                     workspace.active[(project, "astro2")] = (str(project), "astro2", "demo", "")
-                    workspace.delegate(project, delegation({
-                        "worker": "astro2", "reason": "again", "task": "queued follow-up"}))
-                    third = workspace.frontier_requests(project)[-1]
-                    await command(f"/frontier approve {third['id']}")
-                    self.assertEqual(workspace.frontier_requests(project)[-1]["status"], "approved")
-                    self.assertEqual(len(launched), 2)
-                    with workspace.db:
-                        workspace.db.execute(
-                            "UPDATE workers SET model='sonnet' WHERE project=? AND name='astro2'",
-                            (str(project),))
+                    workspace.delegate(project, delegation({"worker": "astro2", "task": "queued follow-up"}))
+                    self.assertEqual(len(workspace.frontier_requests(project)), 2)
+                    await command(f"/frontier reject {second['id']}")
+                    self.assertEqual(workspace.frontier_requests(project)[-1]["status"], "rejected")
                     workspace.active.pop((project, "astro2"), None)
                     workspace.start(project, "astro2")
-                    self.assertEqual(workspace.frontier_requests(project)[-1]["status"], "invalidated")
                     self.assertEqual(len(launched), 2)
-                    self.assertIn("route", workspace.history(project, "astro2")[-1][1])
+                    self.assertIn("frontier", workspace.history(project, "astro2")[-1][1])
 
                     # A manually selected worker route still accepts plain user turns.
                     workspace.add_workers(project, [("manual", "claude", "opus")])

@@ -17,7 +17,7 @@ import unittest
 from unittest import mock
 
 from . import codex_transport, knowledge, providers
-from .workspace import PARALLEL_OFF, PARALLEL_RULE, SUMMARIZE, WAKE_PROMPT, WORKER_NAME, Workspace
+from .workspace import PARALLEL_OFF, BACKLOG_OFF, BACKLOG_RULE, PARALLEL_RULE, SUMMARIZE, WAKE_PROMPT, WORKER_NAME, Workspace
 
 
 _env_patcher = None
@@ -71,6 +71,7 @@ class Capture:
     def __init__(self, workspace):
         self.workspace = workspace
         self.launched = []
+        self.prompts = []
         self.real_submit = workspace.pool.submit
         self.patcher = mock.patch.object(workspace.pool, "submit", side_effect=self.submit)
         self.patcher.start()
@@ -79,6 +80,7 @@ class Capture:
         if getattr(fn, "__name__", "") == "run":
             key = args[0]
             self.launched.append(key)
+            self.prompts.append(args[3] or args[2][-1])
             # Tests finish simulated turns explicitly with reply(); don't leave a fake turn active.
             self.workspace.active.pop(key, None)
             future = Future()
@@ -643,6 +645,44 @@ class PromptSizeTest(WorkspaceTest):
             self.assertNotIn(PARALLEL_RULE, fresh)
             self.assertNotIn(PARALLEL_OFF, fresh)
 
+    def test_backlog_setting_controls_the_rule_and_the_full_task_list(self):
+        for number in range(12):
+            self.workspace.db.execute(
+                "INSERT INTO tasks(project, title, status, owner) VALUES (?, ?, 'open', 'x')",
+                (str(self.project), f"task-{number:02}"))
+        prompt = lambda resumed: self.workspace.prompt(
+            self.project, "coordinator", "System", WAKE_PROMPT, resumed, "deepseek", "")
+        on = prompt(False)
+        self.deliver("coordinator", provider="deepseek")
+        for text in (BACKLOG_RULE, "task-00"):
+            self.assertIn(text, on)
+            self.assertIn(text, prompt(True))  # repeated on a resumed wake
+        self.workspace.save_setting("", "backlog", "off")
+        self.assertIn(BACKLOG_OFF, prompt(True))
+        off = prompt(False)
+        self.assertNotIn(BACKLOG_RULE, off)
+        self.assertNotIn("task-00", off)  # only the newest ten, as before
+
+    def test_backlog_stops_after_wakes_that_close_no_task(self):
+        task = self.workspace.add_task(self.project, "stuck")
+        task = task if isinstance(task, int) else self.workspace.tasks(self.project)[0][0]
+        def wake():
+            self.workspace.wake_at[self.project] = 0
+            self.workspace.last_wake.clear()
+            self.workspace.add(self.project, "coordinator", "Worker w", "blocked")
+            self.workspace.wake_coordinators()
+            return self.workspace.prompt(self.project, "coordinator", "System", WAKE_PROMPT, False)
+        for _ in range(5):
+            self.assertIn(BACKLOG_RULE, wake())
+        self.assertNotIn(BACKLOG_RULE, wake())
+        self.assertIn("do not start or retry backlog work", self.capture.prompts[-1])
+        self.assertNotIn(BACKLOG_RULE, wake())
+        notices = [body for _, body in self.workspace.history(self.project, "coordinator")
+                   if body.startswith("Backlog paused")]
+        self.assertEqual(len(notices), 1)
+        self.workspace.update_task(self.project, task, status="done")
+        self.assertIn(BACKLOG_RULE, wake())
+
     def test_global_rules_in_a_fresh_prompt(self):
         rules = knowledge.global_memory()
         rules.parent.mkdir(parents=True, exist_ok=True)
@@ -775,6 +815,7 @@ class PromptSizeTest(WorkspaceTest):
         self.assertIn("- two", self.workspace.prompt(self.project, "lead", "You", "go", True, "claude", "sonnet"))
 
     def test_open_tasks_are_capped_at_ten_with_a_count(self):
+        self.workspace.save_setting("", "backlog", "off")
         with self.workspace.db:
             for number in range(13):
                 self.workspace.db.execute(
@@ -1402,7 +1443,7 @@ class ApprovalTest(WorkspaceTest):
         self.assertEqual(self.workspace.branch_owner(self.project, "deep"), "lead")
         self.assertEqual(self.workspace.route(self.project, "deep"), ("claude", "sonnet"))
         self.assertEqual(self.launches("deep"), 1)
-        self.assertIn(("Sub", "deep work"), self.workspace.history(self.project, "deep"))
+        self.assertIn(("Agent sub", "deep work"), self.workspace.history(self.project, "deep"))
 
         # Completion routes to the requesting parent, not the coordinator.
         reply(self.workspace, self.project, "deep", "deep finished")
@@ -1490,7 +1531,7 @@ class ApprovalTest(WorkspaceTest):
             {"id": request["id"], "decision": "approve"}))
         self.assertEqual(self.launches("deep"), 1)
         # Ordinary delegated chat still gives the real child the task unchanged.
-        self.assertIn(("Sub", malicious), self.workspace.history(self.project, "deep"))
+        self.assertIn(("Agent sub", malicious), self.workspace.history(self.project, "deep"))
 
     def test_untrusted_provider_and_model_are_encoded_in_owner_notification_and_prompt(self):
         self._lead_sub()
@@ -1574,7 +1615,7 @@ class ApprovalTest(WorkspaceTest):
         delegate(self.workspace, self.project,
                  {"worker": "other", "provider": "claude", "task": "hijack"}, requester="lead")
         self.assertEqual(self.workspace.parent_of(self.project, "other"), "coordinator")
-        self.assertNotIn(("Lead", "hijack"), self.workspace.history(self.project, "other"))
+        self.assertNotIn(("Agent lead", "hijack"), self.workspace.history(self.project, "other"))
         # A subagent cannot reuse its ancestor's name or its own name.
         delegate(self.workspace, self.project,
                  {"worker": "lead", "provider": "claude", "task": "up"}, requester="sub")
@@ -1599,7 +1640,7 @@ class ApprovalTest(WorkspaceTest):
         reply(self.workspace, self.project, "lead",
               approvals({"id": requests[-1]["id"], "decision": "approve"}))
         self.assertEqual(self.launches("deep"), 2)
-        self.assertIn(("Sub", "follow-up"), self.workspace.history(self.project, "deep"))
+        self.assertIn(("Agent sub", "follow-up"), self.workspace.history(self.project, "deep"))
 
         with self.assertRaisesRegex(ValueError, "cycle"):
             self.workspace._set_parent(self.project, "lead", "sub")
@@ -1719,7 +1760,7 @@ class FinishFlowTest(WorkspaceTest):
         self.assertEqual(self.workspace.parent_of(project, "deep"), "sub")
         self.assertEqual(self.workspace.branch_owner(project, "deep"), "lead")
         self.assertEqual(self.workspace.route(project, "deep"), ("claude", "haiku"))
-        self.assertIn(("Sub", "deep one"), self.workspace.history(project, "deep"))
+        self.assertIn(("Agent sub", "deep one"), self.workspace.history(project, "deep"))
         report = self.workspace.history(project, "coordinator")[-1]
         self.assertEqual(report[0], "Worker lead")
         self.assertIn("Approved.", report[1])
@@ -1743,7 +1784,7 @@ class FinishFlowTest(WorkspaceTest):
         self.assertEqual(self.launches("deep"), 1)  # replaying the old approval does nothing
         reply(self.workspace, project, "lead", approvals({"id": second["id"], "decision": "approve"}))
         self.assertEqual(self.launches("deep"), 2)
-        self.assertIn(("Sub", "deep two"), self.workspace.history(project, "deep"))
+        self.assertIn(("Agent sub", "deep two"), self.workspace.history(project, "deep"))
         self.workspace.apply_approvals(project, "lead",
                                        approvals({"id": second["id"], "decision": "approve"}))
         self.assertEqual(self.launches("deep"), 2)
@@ -2141,7 +2182,7 @@ class FrontierApprovalTest(WorkspaceTest):
 
         result = self.workspace.decide_frontier(self.project, request["id"], "approve")
         self.assertIn(f"#{request['id']}", result)
-        self.assertEqual(self.workspace.frontier_requests(self.project)[0]["status"], "consumed")
+        self.assertEqual(self.workspace.frontier_requests(self.project)[0]["status"], "approved")
         self.assertEqual(self.workspace.route(self.project, "astro"), ("codex", "gpt-6.3-astra"))
         self.assertEqual(self.launches("astro"), 1)
         self.assertIn(("Coordinator", "solve the bug"), self.workspace.history(self.project, "astro"))
@@ -2149,19 +2190,103 @@ class FrontierApprovalTest(WorkspaceTest):
         with self.assertRaises(ValueError):
             self.workspace.decide_frontier(self.project, request["id"], "approve")
         self.assertEqual(self.launches("astro"), 1)
-        # A follow-up without fresh user approval is blocked with a visible error.
-        self.workspace.submit(self.project, "astro", "unauthorized follow-up", "Coordinator")
-        self.assertEqual(self.launches("astro"), 1)
-        self.assertIn("frontier", self.last_error("astro").lower())
-        # Coordinator may request a fresh approval for the follow-up; it waits for the user.
-        follow = self.request(worker="astro", provider="codex", model="gpt-6.3-astra",
-                              reason="follow-up needs the same model", task="follow up")
-        self.assertEqual(follow[-1]["status"], "pending")
-        self.assertEqual(follow[-1]["task"], "follow up")
-        self.assertEqual(self.launches("astro"), 1)
-        self.workspace.decide_frontier(self.project, follow[-1]["id"], "approve")
+
+    def test_one_approval_covers_follow_ups_for_that_worker_and_model_only(self):
+        request = self.request()[0]
+        self.workspace.decide_frontier(self.project, request["id"], "approve")
+        follow = {"worker": "astro", "task": "follow up"}
+        self.workspace.delegate(self.project, delegation(follow))
         self.assertEqual(self.launches("astro"), 2)
-        self.assertIn(("Coordinator", "follow up"), self.workspace.history(self.project, "astro"))
+        # Still covered after an interrupt, and while it runs the follow-up is queued, not redirected.
+        self.workspace.halt(self.project, "astro")
+        self.workspace.active[self.project, "astro"] = (str(self.project), "astro", "codex", "gpt-6.3-astra")
+        self.workspace.delegate(self.project, delegation(follow))
+        self.assertEqual(self.workspace.queued(self.project, "astro"), 1)
+        self.workspace.active.pop((self.project, "astro"))
+        self.workspace.start(self.project, "astro")
+        self.assertEqual(self.launches("astro"), 3)
+        self.assertEqual(len(self.workspace.frontier_requests(self.project)), 1)
+        # Another worker on the same model needs its own approval.
+        self.workspace.add_workers(self.project, [("other", "codex", "gpt-6.3-astra")])
+        self.workspace.submit(self.project, "other", "sneak", "Coordinator")
+        self.workspace.delegate(self.project, delegation({"worker": "other", "task": "sneak"}))
+        self.assertEqual(self.launches("other"), 0)
+        self.workspace.decide_frontier(self.project, request["id"], "reject")
+        self.workspace.submit(self.project, "astro", "after revoke", "Coordinator")
+        self.assertEqual(self.launches("astro"), 3)
+
+    def test_model_change_and_close_revoke_the_grant(self):
+        for name, revoke in (("changed", lambda: self.workspace.set_route(
+                self.project, "changed", "codex", "gpt-6.2-astra")),
+                             ("closed", lambda: self.workspace.close_agent(self.project, "closed"))):
+            request = self.request(worker=name)[-1]
+            self.workspace.decide_frontier(self.project, request["id"], "approve")
+            revoke()
+            self.assertFalse(self.workspace.frontier_grant(self.project, name, "codex", "gpt-6.3-astra"))
+            self.assertEqual(self.workspace.frontier_requests(self.project)[-1]["status"], "invalidated")
+
+    def test_revoked_grant_stops_turns_that_have_not_launched(self):
+        request = self.request(provider="claude", model="opus")[0]
+        self.workspace.demo = False  # the real route decides, as outside tests
+        with mock.patch.object(self.workspace.pool, "submit") as queued:  # every executor slot is full
+            self.workspace.decide_frontier(self.project, request["id"], "approve")
+        self.workspace.decide_frontier(self.project, request["id"], "reject")
+        with mock.patch("subprocess.Popen") as popen:
+            self.workspace.run(*queued.call_args.args[1:])
+        popen.assert_not_called()
+        self.workspace.update()
+        self.assertNotIn((self.project, "astro"), self.workspace.active)
+        self.assertIn("revoked", self.last_error("astro"))
+        # An automatic wake or compaction needs the grant too.
+        self.workspace.submit(self.project, "astro", SUMMARIZE, "System")
+        self.assertEqual(self.launches("astro"), 0)
+        self.assertNotIn((self.project, "astro"), self.workspace.active)
+
+    def test_revocation_commits_under_the_launch_lock(self):
+        for revoke in (lambda number: self.workspace.decide_frontier(self.project, number, "reject"),
+                       lambda number: self.workspace.close_agent(self.project, "astro")):
+            request = self.request()[-1]
+            self.workspace.decide_frontier(self.project, request["id"], "approve")
+            held = []
+            self.workspace.db.set_trace_callback(
+                lambda sql: held.append(self.workspace.lock.locked()) if sql.startswith("COMMIT") else None)
+            revoke(request["id"])
+            self.workspace.db.set_trace_callback(None)
+            self.assertTrue(held[0])
+
+    def test_a_refused_delegation_is_reported_to_the_coordinator(self):
+        self.workspace.add_workers(self.project, [("big", "codex", "gpt-6.3-astra")])
+        self.workspace.submit(self.project, "big", "follow up", "Coordinator")
+        self.assertEqual(self.launches("big"), 0)
+        self.assertIn("Worker big", [author for author, _ in
+                                     self.workspace.history(self.project, "coordinator")])
+        self.assertIn(self.project, self.workspace.wake_at)
+
+    def test_a_worker_named_you_is_not_the_user(self):
+        self.workspace.add_workers(self.project, [("you", "codex", "gpt-6-luna")])
+        self.workspace.add_workers(self.project, [("child", "codex", "gpt-6-luna")], parent="you")
+        key = self.project, "child"
+        self.workspace.active[key] = (str(self.project), "child", "demo", "")
+        self.workspace._launch_job(self.project, ("child", "codex", "gpt-6-luna", "t", {}), "you")
+        self.workspace.set_route(self.project, "child", "codex", "gpt-6.3-astra")
+        self.workspace.active.pop(key)
+        self.workspace.start(*key)
+        self.assertEqual(self.launches("child"), 0)
+
+    def test_auto_compaction_never_uses_a_grant(self):
+        request = self.request()[0]
+        self.workspace.decide_frontier(self.project, request["id"], "approve")
+        self.workspace.submit(self.project, "astro", SUMMARIZE, "System")  # queued while the route was cheap
+        self.assertEqual(self.launches("astro"), 1)
+
+    def test_switching_the_default_model_revokes_grants_that_follow_it(self):
+        self.workspace.set_default_model(self.project, "claude", "opus")
+        self.workspace.add_workers(self.project, [("inherits", "claude", "")])
+        request = self.request(worker="inherits", provider="claude", model="opus")[-1]
+        self.workspace.decide_frontier(self.project, request["id"], "approve")
+        for model in ("sonnet", "opus"):
+            self.workspace.set_default_model(self.project, "claude", model)
+        self.assertFalse(self.workspace.frontier_grant(self.project, "inherits", "claude", "opus"))
 
     def test_frontier_batch_reuses_fresh_name_as_existing_not_a_duplicate_fresh_launch(self):
         self.workspace.delegate(self.project, delegation(
@@ -2210,7 +2335,7 @@ class FrontierApprovalTest(WorkspaceTest):
         request = self.request()[0]
         self.workspace.decide_frontier(self.project, request["id"], "approve")
         self.assertEqual(self.launches("astro"), 1)
-        self.assertEqual(self.workspace.frontier_requests(self.project)[0]["status"], "consumed")
+        self.assertEqual(self.workspace.frontier_requests(self.project)[0]["status"], "approved")
         # Context above the limit would normally trigger an automatic System compaction turn.
         self.workspace.context[(self.project, "astro")] = 200000
         reply(self.workspace, self.project, "astro", "Done.")
@@ -2220,7 +2345,7 @@ class FrontierApprovalTest(WorkspaceTest):
         # Explicit user turns and an explicit /compact still run, and coordinator wakes still work.
         self.workspace.submit(self.project, "astro", "please continue", "You")
         self.assertEqual(self.launches("astro"), 2)
-        self.workspace.submit(self.project, "astro", SUMMARIZE, "System")
+        self.workspace.compact(self.project, "astro")
         self.assertEqual(self.launches("astro"), 3)
         self.workspace.set_route(self.project, "coordinator", "claude", "opus")
         self.workspace.submit(self.project, "coordinator", WAKE_PROMPT, "System")
@@ -2239,7 +2364,7 @@ class FrontierApprovalTest(WorkspaceTest):
         self.assertNotIn("Auto-compacting", "\n".join(
             body for _, body in self.workspace.history(self.project, "astra-worker")))
         # Manual /compact still runs on that worker.
-        self.workspace.submit(self.project, "astra-worker", SUMMARIZE, "System")
+        self.workspace.compact(self.project, "astra-worker")
         self.assertEqual(self.launches("astra-worker"), 2)
         # Coordinator auto-compaction behavior is unchanged.
         self.workspace.set_route(self.project, "coordinator", "codex", "gpt-6.4-astra")
@@ -2251,7 +2376,7 @@ class FrontierApprovalTest(WorkspaceTest):
         self.assertIn("Auto-compacting", "\n".join(
             body for _, body in self.workspace.history(self.project, "coordinator")))
 
-    def test_frontier_approval_expires_after_ten_minutes_at_approval_and_dispatch(self):
+    def test_pending_frontier_request_expires_after_ten_minutes_but_a_grant_does_not(self):
         expired = self.request(worker="oldreq", provider="claude", model="opus", task="old")[-1]
         with self.workspace.db:
             self.workspace.db.execute(
@@ -2267,25 +2392,14 @@ class FrontierApprovalTest(WorkspaceTest):
         self.assertIn("expired", shown[1].lower())
         self.assertIn(f"#{expired['id']}", shown[1])
 
-        # An approved authorization queued longer than ten minutes expires before dispatch.
-        self.workspace.add_workers(self.project, [("queuedfront", "claude", "opus")])
-        key = self.project, "queuedfront"
-        self.workspace.active[key] = (str(self.project), "queuedfront", "demo", "")
-        approved = self.request(worker="queuedfront", provider="claude", model="opus",
-                                reason="r", task="late dispatch")[-1]
+        # An approved grant does not expire.
+        approved = self.request(worker="kept", provider="claude", model="opus", task="kept")[-1]
         self.workspace.decide_frontier(self.project, approved["id"], "approve")
-        self.assertEqual(self.launches("queuedfront"), 0)
-        self.assertEqual(self.workspace.frontier_requests(self.project)[-1]["status"], "approved")
         with self.workspace.db:
-            self.workspace.db.execute(
-                "UPDATE frontier_requests SET decided=? WHERE id=?",
-                (time.time() - 601, approved["id"]))
-        self.workspace.active.pop(key, None)
-        self.workspace.start(self.project, "queuedfront")
-        self.assertEqual(self.launches("queuedfront"), 0)
-        self.assertEqual(self.workspace.frontier_requests(self.project)[-1]["status"], "expired")
-        self.assertIn("expired", self.last_error("queuedfront").lower())
-        self.assertIn("expired", self.workspace.history(self.project, "coordinator")[-1][1].lower())
+            self.workspace.db.execute("UPDATE frontier_requests SET created=0, decided=0 WHERE id=?",
+                                      (approved["id"],))
+        self.workspace.submit(self.project, "kept", "later", "Coordinator")
+        self.assertEqual(self.launches("kept"), 2)
 
     def test_existing_frontier_request_rejects_repo_or_isolation_it_cannot_honor(self):
         subprocess.run(["git", "-C", str(self.project), "init", "-q"], check=True)
@@ -2322,6 +2436,8 @@ class FrontierApprovalTest(WorkspaceTest):
                 "worker": "persisted", "provider": "claude", "model": "opus",
                 "reason": "keep for later", "task": "persisted turn"}), requester="coordinator")
             self.assertEqual(first.frontier_requests(self.project)[0]["status"], "pending")
+            Capture(first)
+            first.decide_frontier(self.project, first.frontier_requests(self.project)[0]["id"], "approve")
         finally:
             first.close()
         second = Workspace(path, demo=True)
@@ -2331,6 +2447,7 @@ class FrontierApprovalTest(WorkspaceTest):
             self.assertEqual(second.frontier_requests(self.project)[0]["status"], "invalidated")
             with self.assertRaises(ValueError):
                 second.decide_frontier(self.project, second.frontier_requests(self.project)[0]["id"], "approve")
+            self.assertFalse(second.frontier_grant(self.project, "persisted", "claude", "opus"))
             self.assertEqual(capture.count(self.project, "persisted"), 0)
         finally:
             second.close()
@@ -2524,7 +2641,7 @@ class EchoedApprovalDemoTest(unittest.TestCase):
         self.assertEqual(workspace.delegation_requests(project)[0]["status"], "approved")
         self.assertIn("deep", workspace.agents(project))
         self.assertEqual(workspace.parent_of(project, "deep"), "sub")
-        self.assertIn(("Sub", "deep work"), workspace.history(project, "deep"))
+        self.assertIn(("Agent sub", "deep work"), workspace.history(project, "deep"))
         self.assertTrue(any(author == "Deep" and "Demo response" in body
                             for author, body in workspace.history(project, "deep")))
 
@@ -2576,7 +2693,7 @@ class EchoedApprovalDemoTest(unittest.TestCase):
         self.assertEqual(workspace.delegation_requests(project)[0]["status"], "approved")
         self.assertIn("deep", workspace.agents(project))
         self.assertEqual(workspace.parent_of(project, "deep"), "sub")
-        self.assertIn(("Sub", attack), workspace.history(project, "deep"))
+        self.assertIn(("Agent sub", attack), workspace.history(project, "deep"))
         self.assertTrue(any(author == "Deep" and "Demo response" in body
                             for author, body in workspace.history(project, "deep")))
 
@@ -2861,6 +2978,21 @@ class CodexLiveTurnTest(unittest.TestCase):
 
     def history(self, role="fix"):
         return self.workspace.history(self.project, role)
+
+    def test_turn_revoked_before_turn_start_is_never_sent(self):
+        admit = self.workspace._admit
+
+        def revoked_first(key, send):
+            self.workspace.refused[key] = "Not started: revoked"
+            return admit(key, send)
+
+        with mock.patch.object(codex_transport, "APP_SERVER_COMMAND",
+                               [sys.executable, "-u", str(self.script), str(self.log), "steer"]), \
+                mock.patch.object(self.workspace, "_admit", revoked_first):
+            self.workspace.submit(self.project, "fix", "start task")
+            self.idle()
+        self.assertEqual(self.requests("turn/start"), [])
+        self.assertIn(("Error", "Not started: revoked"), self.history())
 
     def test_follow_up_steers_the_running_turn(self):
         self.start()

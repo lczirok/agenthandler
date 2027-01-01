@@ -90,7 +90,7 @@ class Pipe:
 
 
 def check_redirectable(workspace, project, name):
-    """A frontier approval is bound to one task: no new instruction may ride on such a turn."""
+    """The user approved a frontier task as shown: no new instruction may ride on a running turn."""
     key = project, name
     identity = workspace.active.get(key)
     if not identity:
@@ -103,7 +103,7 @@ def check_redirectable(workspace, project, name):
         refused = ("frontier", "blocked")  # not reported or not recognized
     if providers.agent_model_kind(provider, model)[0] in refused:
         raise ValueError(f"{name} is running on a frontier or unknown model and cannot be redirected, "
-                         "only stopped; a new task needs its own approval")
+                         "only stopped; delegate again after it ends")
 
 
 def queued(workspace, key):
@@ -172,7 +172,7 @@ def stop(workspace, project, name):
     queue.clear()
     queue.extend(kept)
     workspace.redirects.pop(key, None)
-    workspace._invalidate_frontier_requests(project, worker=name, statuses=("pending", "approved"))
+    workspace._invalidate_frontier_requests(project, worker=name, statuses=("pending",))
     workspace.add(project, "coordinator", "System", f"Stopping {name}.")
     if key in workspace.active:
         _cut(workspace, key, "stop")

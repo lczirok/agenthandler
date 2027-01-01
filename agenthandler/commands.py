@@ -7,7 +7,7 @@ from pathlib import Path
 from . import config, knowledge
 from .ollama import DEFAULT_BASE_URL, resolve_ollama_url, sanitized_endpoint
 from .providers import ACCESS, AUTH_COMMANDS, CHAT_ONLY_PROVIDERS
-from .workspace import PROVIDERS, SUMMARIZE, WORKER_NAME
+from .workspace import PROVIDERS, WORKER_NAME
 
 COMMANDS = {
     "new": ("/new NAME [PROVIDER] [MODEL]", "start a new agent in this project you talk to directly"),
@@ -37,7 +37,7 @@ COMMANDS = {
     "settings": ("/settings", "connections, default models, coordinator"),
     "usage": ("/usage [today|7d|all]", "local token usage summary grouped by provider and model"),
     "interrupt": ("/interrupt", "stop the selected agent's current turn"),
-    "frontier": ("/frontier approve|reject ID", "user-only decision on one pending frontier-model launch"),
+    "frontier": ("/frontier approve|reject ID", "user-only: approve a frontier-model request, or reject/revoke it"),
     "refresh-models": ("/refresh-models [PROVIDER|all]", "refresh the model catalog (24h auto; cached last-good kept)"),
 }
 REQUIRED = {"merge": 1, "new": 1, "rename": 2, "model": 1, "provider": 1, "default": 1, "login": 1, "skill": 2,
@@ -63,11 +63,12 @@ def options(app, head, done):
     if head == "clean" and not done:
         return [("stopped-agents", "close stopped workers and clear finished tasks and jobs")]
     if head == "frontier" and not done:
-        return [("approve", "allow one exact pending frontier turn"), ("reject", "deny it")]
+        return [("approve", "allow that worker on that model until closed or restart"), ("reject", "deny or revoke it")]
     if head == "frontier" and len(done) == 1:
         return [(str(request["id"]),
                  f"{request['worker']} {request['provider']}/{request['model']}")
-                for request in app.workspace.frontier_requests(project, status="pending")]
+                for request in app.workspace.frontier_requests(project)
+                if request["status"] == "pending" or (done[0] == "reject" and request["status"] == "approved")]
     if head == "merge" and not done:
         return [(name, "") for name in app.workspace.agents(project)[1:] if app.workspace.worktree(project, name)]
     if head == "login" and done == ["opencode"]:
@@ -346,7 +347,7 @@ def run(app, text):
         if not 1 <= len(args) <= 2 or args[0] not in PROVIDERS:
             raise ValueError("Usage: /default claude|codex|opencode|deepseek|ollama [MODEL]")
         model = "" if len(args) == 1 or args[1] == "default" else args[1]
-        workspace.save_setting(project, f"model:{args[0]}", model)
+        workspace.set_default_model(project, args[0], model)
         fallback = "no tag selected" if args[0] in CHAT_ONLY_PROVIDERS else "the CLI default"
         return f"New {args[0]} workers use {model or fallback}."
     if head == "coder":
@@ -380,7 +381,7 @@ def run(app, text):
             raise ValueError("Usage: /compact [NAME]")
         if (project, name) in workspace.active:
             raise ValueError(f"{name} is running. Wait for it or interrupt it first.")
-        workspace.submit(project, name, SUMMARIZE, "System")
+        workspace.compact(project, name)
         return ""
     if head == "autocompact":
         if not args:

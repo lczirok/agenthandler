@@ -38,3 +38,5 @@
 - 2026-12-27 (coordinator): For website work, bundle both Anthropic's frontend-design and Vercel's web design guidelines skills. WebSearch is permitted for research.
 - 2026-12-28 (coordinator): The agent list marks worktrees with uncommitted changes (*) and with commits not yet merged (↑N).
 - 2026-12-29 (coordinator): How many agents to start for several independent tasks is a global F3 setting (parallel delegation, on by default at the user's request); follow the rule in the prompt, not this line. Overlapping work is never run twice.
+- 2027-01-01 (coordinator): One /frontier approve covers that worker on that exact model, follow-ups included, until the worker is closed, its model changes or AgentHandler restarts (replaces one approval per turn).
+- 2027-01-01 (coordinator): Whether the coordinator keeps working through open tasks is a global F3 setting ('work through backlog', on by default at the user's request); follow the rule in the prompt, not this line. Releases, deploys, irreversible actions and product choices still need the user.
